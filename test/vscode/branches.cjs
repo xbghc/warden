@@ -37,23 +37,42 @@ exports.checkBranches = async (workbench, root, eventually) => {
   const follow = (name) => eventually(() => branch() === name && !workbench.branchTransition, 30_000);
   const configure = async (name) => {
     const api = workbench.api;
-    let listed = false;
-    workbench.api = async function (command, ...args) {
-      const result = await api.call(this, command, ...args);
-      if (command === 'workspaces.list' && !listed) {
-        listed = true;
-        // Exercise native confirmation without depending on renderer search timing.
-        if (name) return { ...result, branches: result.branches.filter((branch) => branch.name === name) };
+    // The native pick offers no signal for an active item. A confirmation sent before one exists is
+    // either ignored or closes the pick without a choice, so the keystroke repeats until the pick
+    // settles and the whole selection repeats until the branch was really configured.
+    for (let attempt = 0; ; attempt++) {
+      let listed = false;
+      let configured = false;
+      workbench.api = async function (command, ...args) {
+        const result = await api.call(this, command, ...args);
+        if (command === 'workflow.configure') configured = true;
+        if (command === 'workspaces.list' && !listed) {
+          listed = true;
+          // Exercise native confirmation without depending on renderer search timing.
+          if (name) return { ...result, branches: result.branches.filter((branch) => branch.name === name) };
+        }
+        return result;
+      };
+      let settled = false;
+      const choosing = workbench.configure().finally(() => {
+        settled = true;
+      });
+      try {
+        await eventually(() => listed);
+        const key = name ? 'workbench.action.acceptSelectedQuickOpenItem' : 'workbench.action.closeQuickOpen';
+        await Promise.all([
+          choosing,
+          // Configuring a branch also refreshes the preview, which may take longer than a pick.
+          eventually(async () => {
+            if (!settled) await vscode.commands.executeCommand(key);
+            return settled;
+          }, 120_000),
+        ]);
+      } finally {
+        workbench.api = api;
       }
-      return result;
-    };
-    const choosing = workbench.configure();
-    try {
-      await eventually(() => listed);
-      await vscode.commands.executeCommand(name ? 'workbench.action.acceptSelectedQuickOpenItem' : 'workbench.action.closeQuickOpen');
-      await choosing;
-    } finally {
-      workbench.api = api;
+      if (!name || configured) return;
+      assert(attempt < 20, `The branch pick closed without selecting ${name}`);
     }
   };
   const screenshot = async (name) => {

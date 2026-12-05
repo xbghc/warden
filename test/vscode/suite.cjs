@@ -213,14 +213,26 @@ exports.run = async () => {
     // A background composition can own the repository lock longer than the command's
     // wait budget. A reported refusal does not mean the requested version was published.
     const primaryGit = (...args) => execFileSync('git', ['-C', fixture.root, ...args], { encoding: 'utf8' }).trim();
-    await workbench.backend.store.withRepositoryLock(async () => {
-      // Only commits on the base branch reach the work folder; primary's files are not an input.
-      await fs.writeFile(path.join(fixture.root, 'human.txt'), 'Human code\n');
-      primaryGit('add', 'human.txt');
-      primaryGit('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Human development');
-      assert.equal(await vscode.commands.executeCommand('warden.refreshPreview'), undefined);
-      assert.equal(workbench.errors.get('repository')?.code, 'operation_locked');
-    });
+    // The same background composition can outlast this test's own wait for the lock, so only the
+    // acquisition is repeated; a refusal raised by the body is a real failure.
+    const lockDeadline = Date.now() + 60_000;
+    for (;;) {
+      let held = false;
+      try {
+        await workbench.backend.store.withRepositoryLock(async () => {
+          held = true;
+          // Only commits on the base branch reach the work folder; primary's files are not an input.
+          await fs.writeFile(path.join(fixture.root, 'human.txt'), 'Human code\n');
+          primaryGit('add', 'human.txt');
+          primaryGit('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Human development');
+          assert.equal(await vscode.commands.executeCommand('warden.refreshPreview'), undefined);
+          assert.equal(workbench.errors.get('repository')?.code, 'operation_locked');
+        });
+        break;
+      } catch (error) {
+        if (held || error?.code !== 'operation_locked' || Date.now() > lockDeadline) throw error;
+      }
+    }
     const refreshDeadline = Date.now() + 60_000;
     for (;;) {
       preview = await vscode.commands.executeCommand('warden.refreshPreview');
