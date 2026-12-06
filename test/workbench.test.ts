@@ -636,6 +636,41 @@ describe('saved baseline and preview runtime', () => {
     expect((await preview.get()).syncStatus).toBe('synced');
   });
 
+  it('recomposes when a source moves its delivery boundary without changing its files', async () => {
+    const a = await task('A');
+    const started = sourceHead(a);
+    await edit(a, 'task.txt', 'Task change\n', true);
+    await fx.write('feature.txt', 'Feature\n');
+    fx.git('add', 'feature.txt');
+    fx.git('commit', '-qm', 'Add feature');
+    const feature = head();
+    fx.git('revert', '--no-edit', 'HEAD');
+    // Rebased onto the feature commit, the task carries it as primary history: it is not a task
+    // change, and primary's revert keeps it out of the work folder.
+    fx.git('-C', a.worktree, 'fetch', '--quiet', fx.root, feature);
+    fx.git('-C', a.worktree, 'rebase', '--quiet', feature);
+    const first = await preview.set([a.id]);
+    expect(first.syncStatus).toBe('synced');
+    await expect(file(first.worktree!, 'feature.txt')).rejects.toMatchObject({ code: 'ENOENT' });
+    // Moving HEAD back leaves every file in place, so the snapshot is the same tree, but the
+    // feature file is now a change of the task and is what a delivery would carry.
+    fx.git('-C', a.worktree, 'reset', '--soft', started);
+    await preview.tick();
+    expect((await preview.get()).sources![0]!.status).toBe('pending');
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+    try {
+      await preview.tick();
+    } finally {
+      now.mockRestore();
+    }
+    expect((await preview.get()).syncStatus).toBe('synced');
+    expect(await file(first.worktree!, 'feature.txt')).toBe('Feature\n');
+    expect(await file(first.worktree!, 'task.txt')).toBe('Task change\n');
+    // The applied boundary is remembered, so the settled state asks for nothing more.
+    await preview.tick();
+    expect((await preview.get()).syncStatus).toBe('synced');
+  });
+
   it('debounces actual content changes and reports whether each captured source has reached preview', async () => {
     const a = await task('A');
     await edit(a, 'a.txt', 'one\n');

@@ -313,7 +313,14 @@ export interface PreviewResponse {
   files: { path: string; changeIds: string[] }[];
   conflicts?: string[];
   syncStatus?: 'pending' | 'updating' | 'synced' | 'conflict' | 'error';
-  sources?: { changeId: string; observedTree: string; appliedTree?: string; status: 'pending' | 'updating' | 'synced' | 'conflict' | 'error' }[];
+  /** `appliedBase` is the delivery boundary the applied tree was compared against: the same files are a different change from another boundary. */
+  sources?: {
+    changeId: string;
+    observedTree: string;
+    appliedTree?: string;
+    appliedBase?: string;
+    status: 'pending' | 'updating' | 'synced' | 'conflict' | 'error';
+  }[];
   setup?: PreviewSetup;
 }
 

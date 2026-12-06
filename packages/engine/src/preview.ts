@@ -159,7 +159,11 @@ export class PreviewService {
         const unchanged =
           saved.developmentBranch === state.workflow?.developmentBranch &&
           saved.developmentHead === inputs.head &&
-          inputs.sources.every((source) => saved.sources?.some((s) => s.changeId === source.change.id && s.appliedTree === source.tree));
+          // A source that moved HEAD without touching a file has the same tree but another delivery
+          // boundary, and so contributes a different change.
+          inputs.sources.every((source) =>
+            saved.sources?.some((s) => s.changeId === source.change.id && s.appliedTree === source.tree && s.appliedBase === source.from),
+          );
         if (unchanged && saved.status !== 'stale' && (!command || (saved.setup?.command === command && !['pending', 'running'].includes(saved.setup.status))))
           return;
         if (this.observed?.key !== key) {
@@ -306,13 +310,14 @@ export class PreviewService {
     return { primary, head, sources };
   }
   private sourceStates(inputs: Inputs, previous: ReviewState['connectionPreview'], status: 'pending' | 'updating'): NonNullable<PreviewResponse['sources']> {
-    return inputs.sources.map(({ change, tree }) => {
-      const appliedTree = previous?.sources?.find((s) => s.changeId === change.id)?.appliedTree;
+    return inputs.sources.map(({ change, from, tree }) => {
+      const applied = previous?.sources?.find((s) => s.changeId === change.id);
       return {
         changeId: change.id,
         observedTree: tree,
-        appliedTree,
-        status: appliedTree === tree && previous?.developmentHead === inputs.head ? 'synced' : status,
+        appliedTree: applied?.appliedTree,
+        appliedBase: applied?.appliedBase,
+        status: applied?.appliedTree === tree && applied.appliedBase === from && previous?.developmentHead === inputs.head ? 'synced' : status,
       };
     });
   }
@@ -427,7 +432,13 @@ export class PreviewService {
         syncStatus: 'synced',
         updatedAt: new Date().toISOString(),
         files: [],
-        sources: inputs.sources.map(({ change, tree }) => ({ changeId: change.id, observedTree: tree, appliedTree: tree, status: 'synced' })),
+        sources: inputs.sources.map(({ change, from, tree }) => ({
+          changeId: change.id,
+          observedTree: tree,
+          appliedTree: tree,
+          appliedBase: from,
+          status: 'synced',
+        })),
         setup: needsSetup ? { command: command!, status: 'pending' } : previous.setup,
       };
       // Source edits after capture will be observed in the next batch. An edit saved in the folder

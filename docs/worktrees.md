@@ -156,7 +156,8 @@ commands, including copy-path and output. Tasks are top-level sidebar items, and
 There is no Work Folder editor page. Synchronization and setup failures remain visible above the task list.
 
 One extension session owns background work folder synchronization; it checks content each second and
-debounces saved edits. Other windows observe shared state and can take over when the owner closes. Initial conflicts fail
+debounces saved edits. A task whose delivery boundary moves without a file changing, such as a soft reset
+behind a primary commit it had rebased onto, is recomposed too: the same files are a different change from another boundary. Other windows observe shared state and can take over when the owner closes. Initial conflicts fail
 the connection attempt and preserve the previous set and files. A later conflict preserves the last
 composition in the work folder and marks it stale. Adjust the source edits, your edits or the selection, then choose *Sync Work Folder*.
 The same sources, base commit and folder content are not composed again automatically; a change to any
