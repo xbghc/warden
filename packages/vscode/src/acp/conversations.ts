@@ -75,7 +75,8 @@ export class AcpConversations {
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly review: (binding: AcpBinding, reference: string) => Promise<void>,
-    private readonly changed: () => void,
+    /** `streamed`: only the text of a conversation changed, nothing the workbench shows. */
+    private readonly changed: (streamed?: boolean) => void,
     private readonly report: (error: unknown) => void,
     private readonly configureAgents: () => Promise<void>,
     private readonly connectionFailed: (profile: AcpProfile, message: string) => void,
@@ -206,8 +207,8 @@ export class AcpConversations {
         const roots = await engine.execute('repository.readRoots', undefined);
         return autoApproveRepositoryReads() ? roots : [];
       },
-      changed: () => {
-        this.changed();
+      changed: (streamed) => {
+        this.changed(streamed);
         this.scheduleRender(entry);
       },
       connectionFailed: this.connectionFailed,
@@ -240,6 +241,7 @@ export class AcpConversations {
           } catch (error) {
             // A missing or busy checkout must not hide an existing connection's stop controls.
             previous.error = error instanceof Error ? error.message : String(error);
+            this.changed();
             return previous;
           }
           if (binding.identity === previous.binding.identity) return previous;
@@ -248,6 +250,7 @@ export class AcpConversations {
           if (previous.connecting || previous.session.process() || ['connecting', 'resetting'].includes(previous.session.currentStatus())) {
             previous.error =
               'The task workspace was replaced. End the original agent process in Settings › Agent Processes, then reopen the task conversation.';
+            this.changed();
             return previous;
           }
           // Old transcripts remain under their original allocation identity.

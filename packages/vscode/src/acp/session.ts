@@ -289,12 +289,14 @@ export class AcpSession {
     this.streamed.clear();
   }
 
-  private emit() {
-    if (this.status !== this.loggedStatus) {
+  private emit(streamed = false) {
+    // A status that moved since the last notification is never reported as content only.
+    const moved = this.status !== this.loggedStatus;
+    if (moved) {
       (this.runtime?.log ?? this.log).write('debug', 'acp.session.state', { previous: this.loggedStatus, status: this.status });
       this.loggedStatus = this.status;
     }
-    this.options.changed();
+    this.options.changed(streamed && !moved);
   }
 
   private reportFailure(stage: string, error: unknown, runtime = this.runtime, log = runtime?.log ?? this.log) {
@@ -396,7 +398,7 @@ export class AcpSession {
     if (touched && epoch === this.transcript.epoch) {
       this.transcript = { epoch, sequence: this.transcript.sequence + 1 };
       this.streamed.set(touched, this.transcript.sequence);
-      this.emit();
+      this.emit(true);
     } else this.notify();
     if (this.flush) return;
     this.flush = setTimeout(() => {

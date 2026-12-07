@@ -258,6 +258,11 @@ only the messages changed since the transcript position it holds; it replaces th
 them. A view that cannot apply an update, because it holds another position or panel, asks for a
 whole model again. A hidden view drops messages, so the host sends the next one whole.
 
+The sidebar, Settings and workbench panels show a conversation's status, never its text. A streamed
+update that changes only message content therefore redraws Task Chat alone; the workbench redraws
+when the session's status, error, permissions or controls change. Every update, streamed or not,
+still lets the workbench retry automatic rebase for tasks that were busy at their last check.
+
 The webview receives a finite, validated action vocabulary. Repository/session identity comes from
 the host-owned view binding, not arbitrary message fields. View-state messages contain only bounded
 reading positions and profile IDs; they cannot change the binding or execute commands. Agent content

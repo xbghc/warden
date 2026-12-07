@@ -363,6 +363,36 @@ const checkChats = async (workbench, extension, fixture, eventually) => {
     chat.session.snapshot().record.messages.some((item) => item.role === 'thought'),
     'the packaged host retains streamed thoughts',
   );
+  // A reply arrives in thousands of chunks. The sidebar, Settings and panels show a conversation's
+  // status, never its text, so only the turn's own transitions redraw the workbench.
+  const renderWorkbench = workbench.render;
+  let workbenchRenders = 0;
+  const activities = new Set();
+  const resumeAutoRebase = workbench.resumeAutoRebase;
+  let rebaseRetries = 0;
+  workbench.resumeAutoRebase = function (...args) {
+    rebaseRetries++;
+    return resumeAutoRebase.apply(this, args);
+  };
+  workbench.render = function (...args) {
+    workbenchRenders++;
+    activities.add(conversations.activity(chat.binding.repository, chat.binding.taskId));
+    return renderWorkbench.apply(this, args);
+  };
+  try {
+    await conversations.handle(chat, { type: 'send', profileId: 'fixture', ...edit('stream-long') });
+  } finally {
+    workbench.render = renderWorkbench;
+    workbench.resumeAutoRebase = resumeAutoRebase;
+  }
+  const streamedReply = chat.session.snapshot().record.messages.find((item) => item.role === 'agent' && item.text.startsWith('plain text '));
+  assert(streamedReply?.text.length > 15_000, 'the whole streamed reply is kept');
+  if (process.env.WARDEN_RENDER_COUNT) await fs.writeFile(process.env.WARDEN_RENDER_COUNT, String(workbenchRenders));
+  assert(workbenchRenders < 50, `a 3000-chunk reply redrew the workbench ${workbenchRenders} times`);
+  // A task that was busy at its last rebase check is retried on any conversation activity.
+  assert(rebaseRetries > 2_900, `streamed chunks retried automatic rebase ${rebaseRetries} times`);
+  assert(activities.has('Agent: Responding'), 'the sidebar still shows the task responding during the reply');
+  assert.equal(conversations.activity(chat.binding.repository, chat.binding.taskId), undefined, 'and idle once the reply ends');
   await openWork(workbench, fixture.root);
   assert.equal(chat.binding.taskId, newTask.id, 'workbench navigation does not retarget the conversation');
   assert.equal(chat.session.snapshot().status, 'connected');

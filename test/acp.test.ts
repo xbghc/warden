@@ -1240,6 +1240,28 @@ describe('ACP subprocess conversations', () => {
     expect(transcript(reopened)).toEqual(transcript(restored));
   });
 
+  it('marks notifications that carry only streamed content, and never a status change', async () => {
+    const f = await fixture();
+    const seen: { streamed: boolean; status: string; busy: boolean }[] = [];
+    const session = f.create(undefined, undefined, {
+      changed: (streamed?: boolean) => {
+        seen.push({ streamed: !!streamed, status: session.currentStatus(), busy: session.isBusy() });
+      },
+    });
+    await session.initialize();
+    await session.connect(f.profile, { resume: false });
+    seen.length = 0;
+    await session.send('stream-long');
+    // 3000 chunks reach the client; nearly all of them say nothing a status display reads.
+    expect(seen.filter((row) => row.streamed).length).toBeGreaterThan(2_900);
+    expect(seen.filter((row) => !row.streamed).length).toBeLessThan(20);
+    // What a status display read at the last full notification still holds at every streamed one.
+    const stale = seen.filter((row, index) => row.streamed && (row.status !== seen[index - 1]?.status || row.busy !== seen[index - 1]?.busy));
+    expect(stale).toEqual([]);
+    expect(seen.at(-1)).toEqual({ streamed: false, status: 'connected', busy: false });
+    await session.close();
+  });
+
   it.each([
     ['stream-long', false],
     ['stream-capped', true],

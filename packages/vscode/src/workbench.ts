@@ -132,8 +132,11 @@ export class Workbench {
     this.conversations = new AcpConversations(
       context,
       (binding, reference) => this.reviewConversation(binding, reference),
-      () => {
-        this.render();
+      (streamed) => {
+        // The sidebar, Settings and panels show a conversation's status, never its text. A reply
+        // can arrive in thousands of chunks, and each would otherwise rebuild all of them.
+        if (!streamed) this.render();
+        // Any conversation activity is a chance to rebase a task that was busy at its last check.
         this.resumeAutoRebase();
       },
       (error) => this.log.write('error', 'conversation.failed', { diagnostic: acpErrorDiagnostic(error) }),

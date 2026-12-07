@@ -34,7 +34,11 @@ export interface AcpSessionOptions {
   };
   validate(): Promise<void>;
   readRoots?(): Promise<EngineOutput<'repository.readRoots'>>;
-  changed(): void;
+  /**
+   * `streamed` marks a notification that follows only new content in one named message: the
+   * session's status, error, permissions and controls are as they were at the last notification.
+   */
+  changed(streamed?: boolean): void;
   report?(diagnostic: string): void;
   log?: DiagnosticLog;
   connectionFailed?(profile: AcpProfile, message: string): void;
