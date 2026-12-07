@@ -26,7 +26,7 @@ To build a local VSIX:
 ```sh
 pnpm install
 pnpm package:vscode
-code --install-extension packages/vscode/warden-0.27.16.vsix
+code --install-extension packages/vscode/warden-0.27.17.vsix
 ```
 
 ## Development workflow
