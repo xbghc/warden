@@ -29,6 +29,7 @@ import { AcpStderr, acpDiagnosticSecrets, acpErrorMessage, acpFailureLog } from 
 import { approveRepositoryRead, repositoryReadRequest } from './read-permissions.js';
 import { rebaseNotice, workspaceContext, workspaceContextFallback } from './workspace-context.js';
 import { sameAcpBinding } from './binding.js';
+import { appendedJsonBytes, endsWithHighSurrogate } from './encoded-size.js';
 import { describeProcesses, type ProcessIdentity, processTree, reapSurvivors } from './process-tree.js';
 
 declare const __WARDEN_VERSION__: string;
@@ -126,7 +127,7 @@ export class AcpSession {
   private turn?: Turn;
   private history: History;
   private toolDisplays = new WeakMap<AcpMessage, ToolDisplay>();
-  private measured = new WeakMap<AcpMessage, { size: number; bytes: number }>();
+  private measured = new WeakMap<AcpMessage, { size: number; bytes: number; openPair: boolean }>();
   private transcript: AcpTranscriptPosition = { epoch: 0, sequence: 0 };
   /** Messages named by streamed updates in this epoch, in the order they first appeared, with their latest sequence. */
   private streamed = new Map<AcpMessage, number>();
@@ -328,16 +329,26 @@ export class AcpSession {
   // their last measurement instead of being serialized again for every chunk. Every other caller,
   // including each save, measures the whole history, which keeps the stored record within its
   // limits even when a message changed without being named.
-  private boundHistory(history: History, touched?: AcpMessage) {
+  private boundHistory(history: History, touched?: AcpMessage, appended?: string) {
     const currentUser = history === this.history && this.turn?.record === this.record ? this.turn.user : undefined;
     let size = 0;
     let bytes = 0;
     const encodedSizes: number[] = [];
     for (const item of history.messages) {
       let measured = touched && item !== touched ? this.measured.get(item) : undefined;
-      if (!measured) {
+      const before = appended !== undefined && item === touched ? this.measured.get(item) : undefined;
+      if (before) {
+        // Encoding the whole message again for every chunk costs its full length each time: a
+        // long reply arriving in small pieces would be encoded thousands of times over.
+        measured = {
+          size: before.size + appended!.length,
+          bytes: before.bytes + appendedJsonBytes(before.openPair, appended!),
+          openPair: appended ? endsWithHighSurrogate(appended) : before.openPair,
+        };
+        this.measured.set(item, measured);
+      } else if (!measured) {
         item.text = text(item.text);
-        measured = { size: item.text.length, bytes: Buffer.byteLength(JSON.stringify(item), 'utf8') + 1 };
+        measured = { size: item.text.length, bytes: Buffer.byteLength(JSON.stringify(item), 'utf8') + 1, openPair: endsWithHighSurrogate(item.text) };
         this.measured.set(item, measured);
       }
       size += measured.size;
@@ -379,9 +390,9 @@ export class AcpSession {
     return save;
   }
 
-  private changed(touched?: AcpMessage) {
+  private changed(touched?: AcpMessage, appended?: string) {
     const epoch = this.transcript.epoch;
-    this.boundHistory(this.history, touched);
+    this.boundHistory(this.history, touched, appended);
     if (touched && epoch === this.transcript.epoch) {
       this.transcript = { epoch, sequence: this.transcript.sequence + 1 };
       this.streamed.set(touched, this.transcript.sequence);
@@ -1169,6 +1180,8 @@ export class AcpSession {
     if (!history) return;
     const update = notification.update;
     let touched: AcpMessage | undefined;
+    // Set only when the chunk was appended whole to a message that was already measured.
+    let appended: string | undefined;
     if (
       update.sessionUpdate === 'agent_message_chunk' ||
       update.sessionUpdate === 'agent_thought_chunk' ||
@@ -1179,7 +1192,13 @@ export class AcpSession {
       const key = `${role}:${update.messageId ?? ''}`;
       const previous = history.lastChunk?.key === key ? history.messages.find((item) => item.id === history.lastChunk!.id) : undefined;
       if (previous) {
-        previous.text = text(previous.text + value);
+        const length = previous.text.length;
+        // A message cut at the limit keeps its first characters and the notice, whatever follows.
+        if (length === MAX_TEXT && previous.text.endsWith(TRUNCATION)) appended = '';
+        else {
+          previous.text = text(previous.text + value);
+          if (previous.text.length === length + value.length) appended = value;
+        }
         touched = previous;
       } else {
         touched = { id: randomUUID(), role, text: text(value) };
@@ -1194,8 +1213,8 @@ export class AcpSession {
       history.lastChunk = undefined;
     }
     // changed() bounds the live history itself.
-    if (runtime.replay) this.boundHistory(history, touched);
-    else this.changed(touched);
+    if (runtime.replay) this.boundHistory(history, touched, appended);
+    else this.changed(touched, appended);
   }
 
   private compaction(history: History, update: CompactionUpdate | CompactionSummaryChunk) {

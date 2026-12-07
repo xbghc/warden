@@ -464,6 +464,21 @@ async function handle(message) {
     answer(id, 'Stream complete');
     return;
   }
+  if (text === 'stream-long' || text === 'stream-capped') {
+    // One long message in small pieces, with escapes, multi-byte characters and a surrogate pair
+    // split across two chunks: the client must not encode the whole message again for each piece.
+    const pieces = ['plain text ', 'line\n"quoted"\t', 'caf\u00e9 \u4e2d\u6587 ', '\ud83d', '\ude00 ', '\u0000\u001f '];
+    const chunk = (value) =>
+      write({
+        method: 'session/update',
+        params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', messageId: 'long', content: { type: 'text', text: value } } },
+      });
+    // The capped variant first passes the client's per-message limit, then keeps streaming.
+    if (text === 'stream-capped') for (let index = 0; index < 26; index++) chunk('plain text '.repeat(1000));
+    for (let index = 0; index < 3000; index++) chunk(pieces[index % pieces.length]);
+    answer(id, 'Long stream complete');
+    return;
+  }
   if (text === 'expanded-controls') {
     // Each wire line stays below the stream limit, but JSON escaping makes the
     // combined history exceed storage's byte limit despite a modest text length.

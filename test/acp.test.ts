@@ -1240,6 +1240,52 @@ describe('ACP subprocess conversations', () => {
     expect(transcript(reopened)).toEqual(transcript(restored));
   });
 
+  it.each([
+    ['stream-long', false],
+    ['stream-capped', true],
+  ])('measures a long streamed message by what each chunk adds: %s', async (command, capped) => {
+    const f = await fixture();
+    const storage = new AcpSessionStorage(path.join(directory, 'data'), f.binding);
+    // Read after every chunk, before a turn boundary or checkpoint measures everything afresh.
+    const encode = JSON.stringify;
+    type Internals = { measured: WeakMap<object, { size: number; bytes: number }>; history: { messages: { role: string; text: string }[] } };
+    let checked = 0;
+    const wrong: string[] = [];
+    const session = f.create(storage, undefined, {
+      changed: () => {
+        const internals = session as unknown as Internals;
+        const live = internals.history.messages.find((item) => item.role === 'agent' && item.text.startsWith('plain text '));
+        const measured = live && internals.measured.get(live);
+        if (!live || !measured) return;
+        checked++;
+        const expected = { size: live.text.length, bytes: Buffer.byteLength(encode(live), 'utf8') + 1 };
+        if (measured.size !== expected.size || measured.bytes !== expected.bytes) wrong.push(`${encode(measured)} for ${encode(expected)}`);
+      },
+    });
+    await session.initialize();
+    await session.connect(f.profile, { resume: false });
+    const stringify = vi.spyOn(JSON, 'stringify');
+    let encoded = 0;
+    try {
+      await session.send(command);
+      for (const [value] of stringify.mock.calls)
+        if (value && typeof value === 'object' && 'role' in value && 'text' in value) encoded += (value as { text: string }).text.length;
+    } finally {
+      stringify.mockRestore();
+    }
+    const pieces = ['plain text ', 'line\n"quoted"\t', 'caf\u00e9 \u4e2d\u6587 ', '\ud83d', '\ude00 ', '\u0000\u001f '];
+    const whole = (capped ? 'plain text '.repeat(26_000) : '') + Array.from({ length: 3000 }, (_, index) => pieces[index % pieces.length]).join('');
+    const stored = capped ? `${whole.slice(0, 256_000 - '\n[Content truncated]'.length)}\n[Content truncated]` : whole;
+    expect(session.snapshot().record.messages.at(-2)!.text).toBe(stored);
+    // The running total is what a full encoding reports, escapes and the split pair included.
+    expect(checked).toBeGreaterThan(2500);
+    expect(wrong.slice(0, 3)).toEqual([]);
+    // Encoding the message again for each of the 3000 small chunks read it about 1500 times over,
+    // and a message already cut at the limit was read in full for every chunk that followed.
+    expect(encoded).toBeLessThan(20 * stored.length);
+    expect((await storage.load())?.messages.at(-2)?.text).toBe(stored);
+  });
+
   it('gives an up-to-date view only the streamed messages, and the same transcript as a whole snapshot', async () => {
     const f = await fixture('task', 'load-without-replay');
     await f.session.connect(f.profile, { resume: false });
