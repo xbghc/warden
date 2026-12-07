@@ -109,6 +109,29 @@ const REPOSITORY_ENV = new Set([
   'GIT_CONFIG_COUNT',
 ]);
 
+/**
+ * `git worktree list --porcelain`, the same for every caller. Git reads `worktrees/` entry by entry
+ * without a lock, so a listing that overlaps another process adding or removing a linked worktree
+ * can die on an entry, on one of its files, or on the directory itself once its last entry goes. Warden's own rebase
+ * trials and compositions add and remove such worktrees in the background, and another window can
+ * do so at any time, so the listing is read again instead of failing the operation that asked.
+ */
+export async function listGitWorktrees(cwd: string, nul = false): Promise<string> {
+  const args = ['worktree', 'list', '--porcelain', ...(nul ? ['-z'] : [])];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return (await runGit(args, { cwd })).stdout;
+    } catch (error) {
+      if (attempt >= 4 || !(error instanceof GitError) || !VANISHED_WORKTREE_ENTRY.test(error.stderr)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
+    }
+  }
+}
+// Git 2.47 reports the overlap in several ways, depending on which read lost the entry: the
+// directory or entry path itself, or the entry's `commondir` or `locked` file, once with the
+// error number already cleared.
+const VANISHED_WORKTREE_ENTRY = /^fatal: (?:Invalid path|failed to read) '?[^'\n]*\bworktrees\b[^'\n]*?'?: (?:No such file or directory|Success)$/m;
+
 /** The inherited environment without overrides that would point Git at another repository. */
 export function repositoryEnvironment(): NodeJS.ProcessEnv {
   const env = { ...process.env };

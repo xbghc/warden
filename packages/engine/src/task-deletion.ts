@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { TaskDeleteCheck, TaskDeleteResult, TaskDeletion, WorktreeDetail } from '@warden/shared';
 import { isValidRef } from '@warden/shared';
 import { WardenError, badRequest, notFound } from './errors.js';
-import { refExists, runGit, runGitWrite } from './git.js';
+import { listGitWorktrees, refExists, runGit, runGitWrite } from './git.js';
 import type { RepoContext } from './repo.js';
 import { listWorktreesDetailed } from './worktrees.js';
 import { forgetWorktreeTargets, type StateStore } from './state.js';
@@ -312,8 +312,8 @@ export class TaskDeletionService {
     if (!(await refExists(cwd, ref))) return undefined;
     if (!details.check.deleteBranch) return task.branch;
     const current = (await runGit(['rev-parse', '--verify', ref], { cwd })).stdout.trim();
-    const worktrees = await runGit(['worktree', 'list', '--porcelain', '-z'], { cwd });
-    if (current !== details.branchTip || worktrees.stdout.split('\0').includes(`branch ${ref}`)) return task.branch;
+    const worktrees = await listGitWorktrees(cwd, true);
+    if (current !== details.branchTip || worktrees.split('\0').includes(`branch ${ref}`)) return task.branch;
     await runGitWrite(['update-ref', '-d', ref, current], { cwd });
     return undefined;
   }

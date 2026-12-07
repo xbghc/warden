@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { lstat, mkdir, mkdtemp, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
-import { DIFF_OUTPUT_ARGS, LONG_GIT_TIMEOUT_MS, runGit, runGitBuffer, runGitWrite, type SnapshotEnv } from './git.js';
+import { DIFF_OUTPUT_ARGS, LONG_GIT_TIMEOUT_MS, listGitWorktrees, runGit, runGitBuffer, runGitWrite, type SnapshotEnv } from './git.js';
 import type { StateStore } from './state.js';
 import type { DevelopmentChange } from '@warden/shared';
 import { importSharedCommit, isSharedCheckout, sharedRepositoryPath, validatedSharedRepository } from './shared-repository.js';
@@ -158,9 +158,9 @@ export class GitSandbox {
   }
 
   private async registered(repository: string) {
-    const listed = await runGit(['worktree', 'list', '--porcelain', '-z'], { cwd: repository });
+    const listed = await listGitWorktrees(repository, true);
     const wanted = await realpath(this.path).catch(() => path.resolve(this.path));
-    for (const field of listed.stdout.split('\0')) {
+    for (const field of listed.split('\0')) {
       if (!field.startsWith('worktree ')) continue;
       const location = field.slice('worktree '.length);
       if ((await realpath(location).catch(() => path.resolve(location))) === wanted) return true;

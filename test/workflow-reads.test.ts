@@ -175,9 +175,11 @@ describe('shared workflow reads', () => {
     checkouts.push(`${fx.root}-work`);
     expect(await preview.set([tasks[0]!.id])).toMatchObject({ syncStatus: 'synced' });
     const reads = vi.spyOn(git, 'runGit');
+    const listings = vi.spyOn(git, 'listGitWorktrees');
     await preview.tick();
     const calls = reads.mock.calls.map(([args, options]) => ({ args: args.join(' '), cwd: options.cwd }));
-    expect(calls.filter((call) => call.cwd === fx.root && call.args.startsWith('worktree list'))).toHaveLength(1);
+    expect(listings.mock.calls.filter(([cwd]) => cwd === fx.root)).toHaveLength(1);
+    listings.mockRestore();
     // The unfinished-operation probe marks a verified checkout: primary and the connected task,
     // not the two unconnected tasks or the work folder.
     expect(

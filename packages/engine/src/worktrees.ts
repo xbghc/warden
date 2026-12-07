@@ -14,7 +14,7 @@ import type {
 } from '@warden/shared';
 import { isValidRef } from '@warden/shared';
 import { badRequest, WardenError } from './errors.js';
-import { GitError, LONG_GIT_TIMEOUT_MS, refExists, runGit, runGitWrite } from './git.js';
+import { GitError, LONG_GIT_TIMEOUT_MS, listGitWorktrees, refExists, runGit, runGitWrite } from './git.js';
 import { detectDefaultBase, isCloneOf, listWorktrees, listWorktreesAll, remoteDefault, slotOf, slotPath, type RepoContext } from './repo.js';
 import { clonedBranch, discardClone, dropCloneBranch, fetchClone, makeClone, removeClone } from './clones.js';
 import { assertSafetyBackupCurrent, createSafetyBackup } from './backups.js';
@@ -526,8 +526,8 @@ async function dropSharedBranch(ctx: RepoContext, branch: string): Promise<void>
     throw new WardenError(409, `Branch ${branch} is not fully merged into the target and has been preserved.`, 'branch_not_merged');
   // Public inventory excludes internal and manually placed worktrees, but all registered
   // checkouts protect their branch, just as they do for Git's ordinary branch deletion.
-  const worktrees = await runGit(['worktree', 'list', '--porcelain', '-z'], { cwd: repository });
-  if (worktrees.stdout.split('\0').includes(`branch ${ref}`))
+  const worktrees = await listGitWorktrees(repository, true);
+  if (worktrees.split('\0').includes(`branch ${ref}`))
     throw new WardenError(409, `Branch ${branch} is still checked out in a workspace and has been preserved.`, 'branch_in_use');
   await runGitWrite(['update-ref', '-d', ref, head], { cwd: repository });
 }

@@ -352,6 +352,11 @@ system aliases such as macOS `/var` share the same claims and locks. The ACP dir
 remain an ordinary, unredirected directory. Conversation archive cleanup uses that same validated
 canonical directory; allowing a parent alias does not permit an ACP-directory symlink.
 
+Git lists linked worktrees without a lock, so `git worktree list` can fail while another process
+adds or removes one: a background rebase check disposing its trial worktree, or another window.
+Every listing is therefore read again, up to five times, when Git reports that a `worktrees` entry,
+one of its files or the directory itself vanished; any other failure is reported at once.
+
 Workflow reads share one checkout inventory per request instead of rebuilding every workspace's
 inventory for each task. Each checkout of an inventory is compared with primary's own Git
 directories, which are read once per inventory rather than once per checkout. Rebase checks and the guards of rebase and delivery use an inventory

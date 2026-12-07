@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import type { WorktreeInfo } from '@warden/shared';
-import { refExists, runGit } from './git.js';
+import { listGitWorktrees, refExists, runGit } from './git.js';
 import { WardenError } from './errors.js';
 import { sharedRepositoryOwner, validatedSharedRepository } from './shared-repository.js';
 
@@ -246,7 +246,7 @@ async function listCloneSlots(ctx: RepoContext, listed: Set<string>, onlyPath?: 
  * including those whose directory is gone (`prunable`) — then the clone slots.
  */
 async function listedWorktrees(cwd: string): Promise<(WorktreeInfo & { prunable: boolean })[]> {
-  const r = await runGit(['worktree', 'list', '--porcelain'], { cwd });
+  const listed = await listGitWorktrees(cwd);
   const out: (WorktreeInfo & { prunable: boolean })[] = [];
   let cur: (Partial<WorktreeInfo> & { prunable?: boolean }) | null = null;
   const flush = () => {
@@ -263,7 +263,7 @@ async function listedWorktrees(cwd: string): Promise<(WorktreeInfo & { prunable:
     }
     cur = null;
   };
-  for (const line of r.stdout.split('\n')) {
+  for (const line of listed.split('\n')) {
     if (!line.trim()) {
       flush();
       continue;
