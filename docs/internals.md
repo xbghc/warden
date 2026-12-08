@@ -364,7 +364,8 @@ without `git status`: it identifies checkouts and their unfinished operations, a
 the status of the one workspace it acts on. Work folder composition and its once-a-second observation
 list checkouts once and read no status at all: only primary and the connected workspaces are
 identified, so an observation costs the same however many tasks exist, and connected workspaces and
-the work folder are compared by snapshot. The extension follows observed primary checkout branch changes only for
+the work folder are compared by snapshot. The clone workspaces of tasks that are not connected are left
+out of that inventory unexamined; no Git process runs in them. The extension follows observed primary checkout branch changes only for
 `workflow.trackedBranches`, through `workflow.configure` with its existing integration and connection
 guards. Untracked branches and detached HEAD project an empty workbench without changing saved workflow
 or work folder state. Explicit branch selection pins the stored engine context even while the visible

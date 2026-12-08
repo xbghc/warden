@@ -285,8 +285,11 @@ export class PreviewService {
   /** `validated` holds the shared repository a tick validated just before, under the same repository lock. */
   private async inputs(state: ReviewState, ids: string[], validated?: { shared: string | undefined }) {
     const workflow = state.workflow!;
-    // One inventory answers for primary and every source: this runs once a second.
-    const listed = await listWorktreesAll(this.repo, undefined, validated);
+    // One inventory answers for primary and every source: this runs once a second. Git lists the
+    // linked checkouts in one read, but each clone slot costs two Git processes to identify, so
+    // only the slots of the tasks asked for are looked at; the other tasks answer nothing here.
+    const wanted = ids.flatMap((id) => workflow.changes.find((c) => c.id === id)?.worktree ?? []);
+    const listed = await listWorktreesAll(this.repo, undefined, validated, wanted);
     const directories = primaryDirectories(this.repo);
     const primary = await primaryCheckout(this.repo, workflow.developmentBranch, listed, directories);
     // Primary only carries commits to and from the remote; its working files are not an input.

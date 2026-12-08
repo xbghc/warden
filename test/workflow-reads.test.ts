@@ -169,6 +169,37 @@ describe('shared workflow reads', () => {
     expect((await listCheckoutIdentities(await resolveRepo(fx.root))).find((row) => row.path === tasks[0]!.worktree)?.foreign).toBeUndefined();
   });
 
+  it('runs no Git process in the workspace of a task that is not connected to keep the work folder current', { timeout: longGitTimeout }, async () => {
+    const tasks = [await task('clone'), await task('clone'), await task('clone'), await task('clone')];
+    const preview = new PreviewService(await resolveRepo(fx.root), store, 0);
+    checkouts.push(`${fx.root}-work`);
+    expect(await preview.set([tasks[0]!.id])).toMatchObject({ syncStatus: 'synced' });
+    await preview.tick();
+    const reads = [vi.spyOn(git, 'runGit'), vi.spyOn(git, 'runGitBuffer'), vi.spyOn(git, 'runGitSnapshot')];
+    await preview.tick();
+    const visited = new Set(reads.flatMap((spy) => spy.mock.calls.map(([, options]) => (options as { cwd: string }).cwd)));
+    for (const spy of reads) spy.mockRestore();
+    // Identifying a clone slot takes two Git processes, and this runs every second for every task.
+    expect(visited).toContain(tasks[0]!.worktree);
+    expect(tasks.slice(1).filter((row) => visited.has(row.worktree))).toEqual([]);
+
+    // A task left out of that inventory is found the moment it is connected, and followed after.
+    await writeFile(path.join(tasks[2]!.worktree, 'later.txt'), 'Connected later\n');
+    expect(await preview.set([tasks[0]!.id, tasks[2]!.id])).toMatchObject({ syncStatus: 'synced' });
+    expect(await readFile(path.join(`${fx.root}-work`, 'later.txt'), 'utf8')).toBe('Connected later\n');
+    await writeFile(path.join(tasks[2]!.worktree, 'later.txt'), 'Edited after connecting\n');
+    await preview.tick();
+    await preview.tick();
+    expect(await readFile(path.join(`${fx.root}-work`, 'later.txt'), 'utf8')).toBe('Edited after connecting\n');
+    // A connected workspace replaced by another repository is still refused, even one that has a
+    // commit on the task's branch: only the clone ownership check tells it apart.
+    await rm(path.join(tasks[2]!.worktree, '.git'), { recursive: true });
+    fx.git('init', '-q', '-b', tasks[2]!.branch!, tasks[2]!.worktree);
+    fx.git('-C', tasks[2]!.worktree, 'commit', '-q', '--allow-empty', '-m', 'Foreign history');
+    await preview.tick();
+    expect(await preview.get()).toMatchObject({ syncStatus: 'error' });
+  });
+
   it('lists checkouts once and verifies only connected sources to keep the work folder current', { timeout: longGitTimeout }, async () => {
     const tasks = [await task(), await task(), await task('clone')];
     const preview = new PreviewService(await resolveRepo(fx.root), store, 0);

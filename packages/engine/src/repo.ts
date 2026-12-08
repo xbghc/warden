@@ -187,16 +187,17 @@ export async function resolveRepo(dir: string): Promise<RepoContext> {
  * there that is not a clone of this one is left out — it is not ours to write in — and its number
  * stays taken, as any directory with something in it does.
  */
-async function listCloneSlots(ctx: RepoContext, listed: Set<string>, onlyPath?: string): Promise<(WorktreeInfo & { prunable: boolean })[]> {
+async function listCloneSlots(ctx: RepoContext, listed: Set<string>, only?: readonly string[]): Promise<(WorktreeInfo & { prunable: boolean })[]> {
   const parent = path.dirname(ctx.commonRoot);
   let candidates: string[];
-  if (onlyPath) {
-    // A symlink is not a directory entry here: a slot is a directory beside the main worktree, not a way elsewhere.
-    const entry =
-      !listed.has(onlyPath) && path.dirname(onlyPath) === parent && slotOf(ctx, onlyPath) !== undefined
-        ? await lstat(onlyPath).catch(() => undefined)
-        : undefined;
-    candidates = entry?.isDirectory() ? [onlyPath] : [];
+  if (only) {
+    candidates = [];
+    for (const wanted of new Set(only)) {
+      // A symlink is not a directory entry here: a slot is a directory beside the main worktree, not a way elsewhere.
+      const entry =
+        !listed.has(wanted) && path.dirname(wanted) === parent && slotOf(ctx, wanted) !== undefined ? await lstat(wanted).catch(() => undefined) : undefined;
+      if (entry?.isDirectory()) candidates.push(wanted);
+    }
   } else {
     const entries = await readdir(parent, { withFileTypes: true }).catch(() => []);
     candidates = entries
@@ -288,16 +289,19 @@ async function listedWorktrees(cwd: string): Promise<(WorktreeInfo & { prunable:
 
 /**
  * `validated` carries the shared repository a caller has just validated under the same lock, or
- * `undefined` inside it when there is none, so the ownership check is not repeated.
+ * `undefined` inside it when there is none, so the ownership check is not repeated. `cloneSlots`
+ * names the only clone slots a caller will read; every other slot is left out unexamined, since
+ * identifying one takes two Git processes. Checkouts Git lists itself are always included.
  */
 export async function listWorktreesAll(
   ctx: RepoContext,
   onlyPath?: string,
   validated?: { shared: string | undefined },
+  cloneSlots?: readonly string[],
 ): Promise<(WorktreeInfo & { prunable: boolean })[]> {
   if (onlyPath && onlyPath !== ctx.commonRoot && slotOf(ctx, onlyPath) !== undefined) {
     const git = await lstat(path.join(onlyPath, '.git')).catch(() => undefined);
-    if (git?.isDirectory()) return listCloneSlots(ctx, new Set([ctx.commonRoot]), onlyPath);
+    if (git?.isDirectory()) return listCloneSlots(ctx, new Set([ctx.commonRoot]), [onlyPath]);
   }
   // Internal preview and replay worktrees are deliberately absent from the public task inventory.
   const [primary, repository] = await Promise.all([listedWorktrees(ctx.commonRoot), validated ? validated.shared : validatedSharedRepository(ctx.commonRoot)]);
@@ -307,7 +311,7 @@ export async function listWorktreesAll(
     : [];
   const out = [...primary, ...shared.filter((wt) => !primary.some((other) => other.path === wt.path))];
   if (onlyPath && out.some((w) => w.path === onlyPath)) return out;
-  return [...out, ...(await listCloneSlots(ctx, new Set(out.map((w) => w.path)), onlyPath))];
+  return [...out, ...(await listCloneSlots(ctx, new Set(out.map((w) => w.path)), onlyPath ? [onlyPath] : cloneSlots))];
 }
 
 /**
