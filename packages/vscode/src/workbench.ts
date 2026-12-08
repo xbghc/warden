@@ -591,7 +591,7 @@ export class Workbench {
     // Navigation may reuse a repository read that already published the previous layout.
     await this.updateContext();
   }
-  /** A task skipped while its agent was busy qualifies once the turn ends, without a new check. */
+  /** A task skipped while its agent or setup script was busy qualifies once that ends, without a new check. */
   private resumeAutoRebase() {
     const checks = this.checks;
     if (!checks || this.checkingRebase || this.closing || !this.agentReady) return;
@@ -612,6 +612,9 @@ export class Workbench {
     // Never surface the gates of an explicit action: no focus change, busy or switching error.
     if (!this.autoRebaseEnabled() || this.closing || session !== this.session || !this.backend) return;
     if (!vscode.workspace.isTrusted || !this.agentReady || this.initializing || this.switching || this.branchTransition) return;
+    // A setup script runs inside the repository lock. A request sent now would wait, fail as
+    // locked and use up this check result for every idle task; the next read after it ends retries.
+    if (this.tasks().some((task) => 'workspaceHook' in task && task.workspaceHook?.status === 'running')) return;
     const repository = this.backend.root;
     const eligible = () =>
       result.checks.filter((check) => {
@@ -792,6 +795,9 @@ export class Workbench {
         if (!currentRepository()) return;
 
         this.scheduleChecks(engine, checkSignature, !!trace);
+        // A finished setup script changes no check input, so no new check follows. The task rows
+        // just read are the only sign that tasks which waited for it can be rebased now.
+        this.resumeAutoRebase();
         if (branchProblem) {
           if (this.errors.get('branch')?.message !== branchProblem.message)
             this.log.write('warn', 'repository.branch.blocked', { code: branchProblem.code, diagnostic: branchProblem.message });

@@ -290,6 +290,41 @@ const checkAutoRebase = async (workbench, root, eventually) => {
       open();
       await reconnecting?.catch(() => {});
     }
+
+    // A check that finishes while a task's setup script runs skips that task. No conversation is
+    // open for it, so reading the finished script's state has to be what rebases it.
+    const scripts = (await workbench.backend.execute('workflow.context', undefined)).workspaceConfig;
+    await workbench.backend.execute('config.save', { hooks: { create: 'sleep 20' } });
+    try {
+      const creating = workbench.handleAction({ type: 'task.create', title: 'Rebased after setup' }, workbench.session);
+      let setup;
+      await eventually(async () => {
+        await workbench.refresh(true);
+        setup = workbench.tasks().find((row) => row.title === 'Rebased after setup' && row.worktree && row.workspaceHook?.status === 'running');
+        return !!setup;
+      });
+      await commit(setup.worktree, 'setup.txt', 'Rebased after setup\n');
+      const seventh = await advance('auto-7.txt');
+      await eventually(() => checked(seventh) && !workbench.autoRebasing, 60_000);
+      const hook = () => workbench.tasks().find((row) => row.id === setup.id)?.workspaceHook?.status;
+      assert.equal(hook(), 'running', 'the check finished while the setup script was still running');
+      assert.equal(workbench.checks.checks.find((row) => row.changeId === setup.id)?.status, 'ready');
+      assert.notEqual(parent(setup), seventh, 'a task is not rebased while its setup script runs');
+      assert.notEqual(parent(idle), seventh, 'no rebase is requested while a setup script holds the repository lock');
+      await creating;
+      await workbench.refresh(true);
+      assert.equal(hook(), 'succeeded');
+      await eventually(() => parent(setup) === seventh && !workbench.autoRebasing, 30_000).catch((error) => {
+        throw new Error('A task skipped during its setup script was not rebased when the script finished', { cause: error });
+      });
+      // The script held the repository lock: idle tasks waited for it instead of failing as locked.
+      await eventually(() => parent(idle) === seventh && parent(live) === seventh && !workbench.autoRebasing, 30_000).catch((error) => {
+        throw new Error('Idle tasks were not rebased after another task finished its setup script', { cause: error });
+      });
+      assert.equal(workbench.errors.get('rebase'), undefined, 'waiting for a setup script reports no error');
+    } finally {
+      await workbench.backend.execute('config.save', scripts ?? { hooks: {} });
+    }
   } finally {
     workbench.conversations.isBusy = isBusy;
     workbench.api = run;

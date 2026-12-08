@@ -230,7 +230,7 @@ With `warden.autoRebase` on (the default), Warden rebases a workspace by itself 
 reports **Can Rebase**, using the same engine path and guards as an explicit rebase. Only idle tasks
 qualify: the workspace is clean with no Git operation in progress, no setup script or deletion is
 running, and its Task Chat has no turn, permission wait, cancellation, reset or connection in
-progress. A task skipped while its agent was busy qualifies once the turn ends. Each check result is
+progress. A task skipped while its agent or setup script was busy qualifies once that ends. While any task's setup script runs, automatic rebase waits for it. Each check result is
 acted on at most once. A cancellation timeout or a live connection with an uncertain result remains
 busy. The owning window reserves an idle conversation while rebase queues and runs, preventing a
 new turn or connection from starting in that interval. Other windows skip that task's live connection;
