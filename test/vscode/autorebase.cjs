@@ -255,7 +255,8 @@ const checkAutoRebase = async (workbench, root, eventually) => {
     assert.notEqual(parent(live), fifth, 'a task is not rebased during its own turn');
     await liveChat.session.cancel();
     await held;
-    await eventually(() => parent(live) === fifth && !workbench.autoRebasing, 30_000).catch((error) => {
+    // One request rebases every eligible task; on Windows that has taken over 30 seconds.
+    await eventually(() => parent(live) === fifth && !workbench.autoRebasing, 120_000).catch((error) => {
       throw new Error('A task skipped during its own turn was not rebased when the turn ended', { cause: error });
     });
 
@@ -282,7 +283,7 @@ const checkAutoRebase = async (workbench, root, eventually) => {
       delete liveChat.session.connect;
       open();
       await reconnecting;
-      await eventually(() => parent(live) === sixth && !workbench.autoRebasing, 30_000).catch((error) => {
+      await eventually(() => parent(live) === sixth && !workbench.autoRebasing, 120_000).catch((error) => {
         throw new Error('A task skipped while connecting was not rebased when the connection finished', { cause: error });
       });
     } finally {
@@ -314,11 +315,11 @@ const checkAutoRebase = async (workbench, root, eventually) => {
       await creating;
       await workbench.refresh(true);
       assert.equal(hook(), 'succeeded');
-      await eventually(() => parent(setup) === seventh && !workbench.autoRebasing, 30_000).catch((error) => {
+      await eventually(() => parent(setup) === seventh && !workbench.autoRebasing, 120_000).catch((error) => {
         throw new Error('A task skipped during its setup script was not rebased when the script finished', { cause: error });
       });
       // The script held the repository lock: idle tasks waited for it instead of failing as locked.
-      await eventually(() => parent(idle) === seventh && parent(live) === seventh && !workbench.autoRebasing, 30_000).catch((error) => {
+      await eventually(() => parent(idle) === seventh && parent(live) === seventh && !workbench.autoRebasing, 120_000).catch((error) => {
         throw new Error('Idle tasks were not rebased after another task finished its setup script', { cause: error });
       });
       assert.equal(workbench.errors.get('rebase'), undefined, 'waiting for a setup script reports no error');
