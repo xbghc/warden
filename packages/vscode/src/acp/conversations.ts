@@ -817,6 +817,10 @@ export class AcpConversations {
         await this.review(entry.binding, action.reference);
         break;
     }
+    // The session reported the end of its turn, connection or authentication while this
+    // conversation still counted as busy. Report again now that it is idle: an automatic rebase
+    // waits for exactly this. A failed action is reported by the caller.
+    this.changed();
     this.render(entry);
   }
 

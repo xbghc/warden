@@ -237,6 +237,59 @@ const checkAutoRebase = async (workbench, root, eventually) => {
       requests.some((request) => request.items.some((item) => item.changeId === live.id && item.connectionToken)),
       'the shipped host passes its claim token',
     );
+
+    // The check for a new primary HEAD finishes during this task's own turn. Nothing else in the
+    // window changes afterwards, so the end of that turn has to be what rebases the task.
+    const draft = liveChat.draft.snapshot();
+    const held = workbench.conversations.handle(liveChat, {
+      type: 'send',
+      profileId: liveChat.session.snapshot().record.profileId,
+      text: 'hold',
+      version: draft.draftVersion,
+      revision: draft.draftRevision + 1,
+    });
+    await eventually(() => liveChat.session.hasOpenTurn());
+    const fifth = await advance('auto-5.txt');
+    await eventually(() => checked(fifth) && !workbench.autoRebasing, 60_000);
+    assert.equal(workbench.checks.checks.find((row) => row.changeId === live.id)?.status, 'ready');
+    assert.notEqual(parent(live), fifth, 'a task is not rebased during its own turn');
+    await liveChat.session.cancel();
+    await held;
+    await eventually(() => parent(live) === fifth && !workbench.autoRebasing, 30_000).catch((error) => {
+      throw new Error('A task skipped during its own turn was not rebased when the turn ended', { cause: error });
+    });
+
+    // The same holds for a check that finishes while a connection requested from the chat is in flight.
+    const profileId = liveChat.session.snapshot().record.profileId;
+    await liveChat.session.disconnect();
+    let open;
+    const slow = new Promise((resolve) => {
+      open = resolve;
+    });
+    const connect = liveChat.session.connect;
+    liveChat.session.connect = async function (...args) {
+      await slow;
+      return connect.apply(this, args);
+    };
+    let reconnecting;
+    try {
+      reconnecting = workbench.conversations.handle(liveChat, { type: 'connect', profileId });
+      await eventually(() => workbench.conversations.isBusy(root, live.id));
+      const sixth = await advance('auto-6.txt');
+      await eventually(() => checked(sixth) && !workbench.autoRebasing, 60_000);
+      assert.equal(workbench.checks.checks.find((row) => row.changeId === live.id)?.status, 'ready');
+      assert.notEqual(parent(live), sixth, 'a task is not rebased while its agent connects');
+      delete liveChat.session.connect;
+      open();
+      await reconnecting;
+      await eventually(() => parent(live) === sixth && !workbench.autoRebasing, 30_000).catch((error) => {
+        throw new Error('A task skipped while connecting was not rebased when the connection finished', { cause: error });
+      });
+    } finally {
+      delete liveChat.session.connect;
+      open();
+      await reconnecting?.catch(() => {});
+    }
   } finally {
     workbench.conversations.isBusy = isBusy;
     workbench.api = run;
