@@ -403,6 +403,28 @@ async function handle(message) {
     answer(id, 'Large compaction completed');
     return;
   }
+  if (text === 'stream-compaction') {
+    // A summary streamed in small pieces behind a long reply: the client must not measure and
+    // resend the rest of the conversation for each piece.
+    write({
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', messageId: 'before', content: { type: 'text', text: 'earlier reply '.repeat(15_000) } },
+      },
+    });
+    for (let index = 0; index < 300; index++)
+      write({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: { sessionUpdate: 'compaction_summary_chunk', compactionId: 'streamed', content: { type: 'text', text: `piece ${index % 10} "q"\n` } },
+        },
+      });
+    write({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'compaction_update', compactionId: 'streamed', status: 'completed' } } });
+    answer(id, 'Compaction stream complete');
+    return;
+  }
   if (text === 'compaction-followup') {
     toolUpdate({ sessionUpdate: 'compaction_update', compactionId: 'first', status: 'failed', error: 'Follow-up failure' });
     answer(id, 'Compaction patched');

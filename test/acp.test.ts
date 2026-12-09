@@ -1308,6 +1308,44 @@ describe('ACP subprocess conversations', () => {
     expect((await storage.load())?.messages.at(-2)?.text).toBe(stored);
   });
 
+  it('measures and reports only the summary while a compaction summary streams', async () => {
+    const f = await fixture();
+    const storage = new AcpSessionStorage(path.join(directory, 'data'), f.binding);
+    let whole = 0;
+    let streamed = 0;
+    const session = f.create(storage, undefined, { changed: (content?: boolean) => (content ? streamed++ : whole++) });
+    await session.initialize();
+    await session.connect(f.profile, { resume: false });
+    whole = 0;
+    streamed = 0;
+    // Count as each call happens: a periodic save during a slow turn encodes the reply too, but
+    // only once a second.
+    const encode = JSON.stringify;
+    let encodedReply = 0;
+    const stringify = vi.spyOn(JSON, 'stringify').mockImplementation((...args: Parameters<typeof JSON.stringify>) => {
+      const [value] = args;
+      if (value && typeof value === 'object' && typeof value.text === 'string' && value.text.startsWith('earlier reply ')) encodedReply++;
+      return encode(...args);
+    });
+    try {
+      await session.send('stream-compaction');
+    } finally {
+      stringify.mockRestore();
+    }
+    const summary = Array.from({ length: 300 }, (_, index) => `piece ${index % 10} "q"\n`).join('');
+    const messages = session.snapshot().record.messages;
+    const item = messages.find((message) => message.compactionId === 'streamed')!;
+    expect(item).toMatchObject({ text: `Context Compaction\n${summary}`, status: 'completed', compaction: { summary } });
+    const before = messages.find((message) => message.text.startsWith('earlier reply '))!;
+    expect(before.text).toHaveLength(210_000);
+    // Each of the 300 pieces had the 210,000-character reply before it encoded twice and sent
+    // every view the whole transcript again.
+    expect(encodedReply).toBeLessThan(100);
+    expect(streamed).toBeGreaterThanOrEqual(300);
+    expect(whole).toBeLessThan(20);
+    expect((await storage.load())?.messages.find((message) => message.compactionId === 'streamed')?.compaction?.summary).toBe(summary);
+  });
+
   it('gives an up-to-date view only the streamed messages, and the same transcript as a whole snapshot', async () => {
     const f = await fixture('task', 'load-without-replay');
     await f.session.connect(f.profile, { resume: false });

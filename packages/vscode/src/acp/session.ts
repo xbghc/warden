@@ -1167,8 +1167,11 @@ export class AcpSession {
       });
       this.controls.notices = this.controls.notices.slice(-32);
     } else if (update.sessionUpdate === 'compaction_update' || update.sessionUpdate === 'compaction_summary_chunk') {
-      this.compaction(runtime.replay ?? this.history, update);
-      if (!runtime.replay) this.changed();
+      // Naming the one message a summary piece changed keeps the rest of the conversation from
+      // being measured again, and sent to every view again, for each piece.
+      const item = this.compaction(runtime.replay ?? this.history, update);
+      if (runtime.replay) this.boundHistory(runtime.replay, item);
+      else this.changed(item);
       return;
     } else {
       this.historyUpdate(runtime, notification);
@@ -1245,7 +1248,7 @@ export class AcpSession {
     } else display.summary = text((display.summary ?? '') + content(update.content));
     item.text = text(['Context Compaction', display.summary, display.error].filter(Boolean).join('\n'));
     history.lastChunk = undefined;
-    this.boundHistory(history);
+    return item;
   }
 
   private tool(history: History, update: ToolCallUpdate) {
