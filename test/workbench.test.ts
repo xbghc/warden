@@ -671,6 +671,31 @@ describe('saved baseline and preview runtime', () => {
     expect((await preview.get()).syncStatus).toBe('synced');
   });
 
+  it('reads each connected workspace HEAD with its snapshot when a tick finds nothing changed', async () => {
+    const a = await task('A');
+    const b = await task('B');
+    await edit(a, 'a.txt', 'one\n');
+    await edit(b, 'b.txt', 'one\n');
+    expect((await preview.set([a.id, b.id])).syncStatus).toBe('synced');
+    await preview.tick();
+    // A separate process per connected workspace, every second, only to read the commit that the
+    // snapshot's own first read can report.
+    const reads = vi.spyOn(git, 'runGit');
+    try {
+      await preview.tick();
+      const calls = reads.mock.calls.map(([args, options]) => [args.join(' '), options?.cwd]);
+      for (const source of [a, b]) {
+        const own = calls.filter(([, cwd]) => cwd === source.worktree).map(([call]) => call);
+        expect(own.filter((call) => call!.startsWith('rev-parse'))).toEqual([
+          'rev-parse --show-toplevel --git-common-dir HEAD --symbolic-full-name HEAD',
+          'rev-parse HEAD --git-path objects --git-path index --show-object-format',
+        ]);
+      }
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
   it('debounces actual content changes and reports whether each captured source has reached preview', async () => {
     const a = await task('A');
     await edit(a, 'a.txt', 'one\n');

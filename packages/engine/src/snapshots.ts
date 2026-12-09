@@ -19,13 +19,18 @@ async function repoObjects(cwd: string): Promise<string> {
   return path.resolve(cwd, r.stdout.trim());
 }
 
-/** The objects directory and the index of a checkout, with its object format, from one Git read. */
-async function repoLocations(cwd: string) {
-  const r = await runGit(['rev-parse', '--git-path', 'objects', '--git-path', 'index', '--show-object-format'], { cwd });
-  const [objects, index, format] = r.stdout.trim().split('\n');
-  if (!objects || !index || (format !== 'sha1' && format !== 'sha256'))
+/**
+ * The objects directory and the index of a checkout, with its object format, from one Git read.
+ * `withHead` adds the checked-out commit to the same read; a checkout without one fails as Git does.
+ */
+async function repoLocations(cwd: string, withHead = false) {
+  const r = await runGit(['rev-parse', ...(withHead ? ['HEAD'] : []), '--git-path', 'objects', '--git-path', 'index', '--show-object-format'], { cwd });
+  const lines = r.stdout.trim().split('\n');
+  const head = withHead ? lines.shift() : undefined;
+  const [objects, index, format] = lines;
+  if (!objects || !index || (format !== 'sha1' && format !== 'sha256') || (withHead && !/^[0-9a-f]{40,64}$/.test(head ?? '')))
     throw new WardenError(409, 'Unable to identify the Git index location or object format.', 'snapshot_index_invalid');
-  return { objects: path.resolve(cwd, objects), index: { path: path.resolve(cwd, index), format, hashBytes: format === 'sha256' ? 32 : 20 } };
+  return { head, objects: path.resolve(cwd, objects), index: { path: path.resolve(cwd, index), format, hashBytes: format === 'sha256' ? 32 : 20 } };
 }
 
 /** Locate only the split-index link; Git itself expands entries and validates the copied indexes.
@@ -82,11 +87,11 @@ export async function snapshotObjects(cwd: string, store: string): Promise<Snaps
  * would pass off entries git was still unsure of (a file written in the same second as the index)
  * as clean; dated earlier, git looks at their content instead.
  */
-async function withIndexCopy<T>(cwd: string, store: string, fn: (env: Required<SnapshotEnv>) => Promise<T>): Promise<T> {
+async function withIndexCopy<T>(cwd: string, store: string, fn: (env: Required<SnapshotEnv>, head?: string) => Promise<T>, withHead = false): Promise<T> {
   const tmp = path.join(store, 'tmp');
   await mkdir(path.join(store, 'objects'), { recursive: true });
   await mkdir(tmp, { recursive: true });
-  const located = await repoLocations(cwd);
+  const located = await repoLocations(cwd, withHead);
   const objects: SnapshotEnv = { objects: path.join(store, 'objects'), alternates: located.objects };
   const index = located.index;
   const directory = await mkdtemp(path.join(tmp, 'index-'));
@@ -125,7 +130,7 @@ async function withIndexCopy<T>(cwd: string, store: string, fn: (env: Required<S
       }
       await utimes(copy, earlier, earlier);
     }
-    return await fn({ ...objects, index: copy });
+    return await fn({ ...objects, index: copy }, located.head);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -164,22 +169,40 @@ async function seedIndexedBlobs(cwd: string, snapshot: Required<SnapshotEnv>) {
 
 /** Writes the working tree of `cwd` into the store as a tree, tracked and untracked files alike; returns its sha. */
 export async function snapshotWorktree(cwd: string, store: string): Promise<string> {
-  return withIndexCopy(cwd, store, async (snapshot) => {
-    await seedIndexedBlobs(cwd, snapshot);
-    // Hashing every new or changed file scales with the workspace, not with Git's startup cost.
-    await runGitSnapshot(['add', '--all'], { cwd, ...snapshot, timeoutMs: LONG_GIT_TIMEOUT_MS }).catch((error: unknown) => {
-      // Git records a nested repository by its commit and refuses one that has none. Its own
-      // message names the folder but not what to do, and this stops every review and connection.
-      const nested = error instanceof GitError ? /^(?:error|fatal): '(.+?)\/?' does not have a commit checked out$/m.exec(error.stderr)?.[1] : undefined;
-      if (!nested) throw error;
-      throw new WardenError(
-        409,
-        // The whole path, because the same snapshot serves every task workspace and the work folder.
-        `${path.join(cwd, nested)} is a Git repository without commits, which Git cannot record. Remove its .git folder to include its files, then try again.`,
-        'nested_repository_empty',
-      );
-    });
-    const r = await runGitSnapshot(['write-tree', '--missing-ok'], { cwd, ...snapshot });
-    return r.stdout.trim();
-  });
+  return (await snapshot(cwd, store, false)).tree;
+}
+
+/**
+ * The same snapshot with the commit checked out when it began, from the read that locates the
+ * index. A caller that needs both, every second for each connected workspace, saves a Git process.
+ */
+export async function snapshotCheckout(cwd: string, store: string): Promise<{ head: string; tree: string }> {
+  const taken = await snapshot(cwd, store, true);
+  return { head: taken.head!, tree: taken.tree };
+}
+
+async function snapshot(cwd: string, store: string, withHead: boolean): Promise<{ head?: string; tree: string }> {
+  return withIndexCopy(
+    cwd,
+    store,
+    async (snapshot, head) => {
+      await seedIndexedBlobs(cwd, snapshot);
+      // Hashing every new or changed file scales with the workspace, not with Git's startup cost.
+      await runGitSnapshot(['add', '--all'], { cwd, ...snapshot, timeoutMs: LONG_GIT_TIMEOUT_MS }).catch((error: unknown) => {
+        // Git records a nested repository by its commit and refuses one that has none. Its own
+        // message names the folder but not what to do, and this stops every review and connection.
+        const nested = error instanceof GitError ? /^(?:error|fatal): '(.+?)\/?' does not have a commit checked out$/m.exec(error.stderr)?.[1] : undefined;
+        if (!nested) throw error;
+        throw new WardenError(
+          409,
+          // The whole path, because the same snapshot serves every task workspace and the work folder.
+          `${path.join(cwd, nested)} is a Git repository without commits, which Git cannot record. Remove its .git folder to include its files, then try again.`,
+          'nested_repository_empty',
+        );
+      });
+      const r = await runGitSnapshot(['write-tree', '--missing-ok'], { cwd, ...snapshot });
+      return { head, tree: r.stdout.trim() };
+    },
+    withHead,
+  );
 }

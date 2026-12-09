@@ -1,5 +1,5 @@
 import type { DevelopmentChange, PreviewResponse, ReviewState, WorkFolderChanges } from '@warden/shared';
-import { snapshotObjects, snapshotStore, snapshotWorktree } from './snapshots.js';
+import { snapshotCheckout, snapshotObjects, snapshotStore } from './snapshots.js';
 import { WorkFolder, workFolderPath } from './work-folder.js';
 import { badRequest, WardenError } from './errors.js';
 import { runGit } from './git.js';
@@ -306,8 +306,10 @@ export class PreviewService {
       const checkout = row && (await checkoutIdentity(this.repo, row, directories));
       if (!checkout || checkout.foreign || checkout.busy || checkout.path === primary.path)
         conflict('The workspace is unavailable or has an unfinished Git operation.', 'preview_source_busy');
-      const from = await deliveryBase(change, await oid(checkout.path, 'HEAD'), head, this.repo.commonRoot);
-      const tree = await snapshotWorktree(checkout.path, snapshotStore(this.store.file));
+      // The snapshot reports the commit it started from, so the two describe the same moment.
+      const taken = await snapshotCheckout(checkout.path, snapshotStore(this.store.file));
+      const tree = taken.tree;
+      const from = await deliveryBase(change, taken.head, head, this.repo.commonRoot);
       sources.push({ change, from, tree });
     }
     return { primary, head, sources };
