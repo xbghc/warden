@@ -1,6 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Engine, PreviewService, WorkflowService } from '@warden/engine';
 import type { AcpBinding } from '@warden/shared';
@@ -405,5 +405,73 @@ describe('confirmed task deletion', () => {
     await remove(created.id);
     expect((await readdir(gitDir)).filter((name) => /^(BISECT_|MERGE_HEAD|CHERRY_PICK_HEAD)/.test(name))).toEqual([]);
     expect((await engine.execute('workspaces.list', undefined)).worktrees.find((row) => row.path === workspace)).toMatchObject({ free: true });
+  });
+
+  it.each(['cherry-pick', 'revert'])('ends a %s sequence whose stopped commit was already made', async (operation) => {
+    const created = await task();
+    const workspace = created.worktree!;
+    const git = (...args: string[]) => fixture.git('-C', workspace, ...args).trim();
+    const commit = async (file: string, text: string) => {
+      await writeFile(path.join(workspace, file), text);
+      git('add', file);
+      git('commit', '-qm', `${file} ${text.trim()}`);
+      return git('rev-parse', 'HEAD');
+    };
+    const start = git('rev-parse', 'HEAD');
+    const first = await commit('README.md', 'First\n');
+    const second = await commit('other.txt', 'Second\n');
+    if (operation === 'cherry-pick') git('reset', '-q', '--hard', start);
+    await commit('README.md', 'Task branch\n');
+    // The first commit conflicts; committing its resolution leaves only the rest of the sequence.
+    expect(() => git(operation, '--no-edit', first, second)).toThrow();
+    await writeFile(path.join(workspace, 'README.md'), 'Resolved\n');
+    git('add', 'README.md');
+    git('commit', '-qm', 'Resolved');
+    const gitDir = git('rev-parse', '--absolute-git-dir');
+    expect(await readdir(gitDir)).toContain('sequencer');
+    expect((await readdir(gitDir)).filter((name) => /^(CHERRY_PICK|REVERT)_HEAD$/.test(name))).toEqual([]);
+    await remove(created.id);
+    expect(await readdir(gitDir)).not.toContain('sequencer');
+    // The directory was listed as free either way; what the leftover broke was the next allocation.
+    const next = await task('Next task');
+    expect(next).toMatchObject({ worktree: workspace });
+    expect(next.workspaceError).toBeUndefined();
+  });
+
+  it('asks for a fresh confirmation when a sequence without its marker appears after the check', async () => {
+    const created = await task();
+    const gitDir = fixture.git('-C', created.worktree!, 'rev-parse', '--absolute-git-dir').trim();
+    const early = await engine.execute('task.deleteCheck', { taskId: created.id });
+    await mkdir(path.join(gitDir, 'sequencer'));
+    await writeFile(path.join(gitDir, 'sequencer', 'todo'), '');
+    await expect(engine.execute('task.delete', { taskId: created.id, confirmation: early.confirmation })).rejects.toMatchObject({
+      code: 'task_delete_changed',
+    });
+    await remove(created.id);
+    expect(await readdir(gitDir)).not.toContain('sequencer');
+  });
+
+  it.each(['sequencer', 'rebase-merge', 'rebase-apply'])('refuses a %s that is a link instead of emptying what it points at', async (marker) => {
+    const created = await task();
+    const gitDir = fixture.git('-C', created.worktree!, 'rev-parse', '--absolute-git-dir').trim();
+    const target = path.join(directory, 'precious');
+    await mkdir(path.join(target, 'nested'), { recursive: true });
+    await writeFile(path.join(target, 'nested', 'keep.txt'), 'Keep\n');
+    await symlink(target, path.join(gitDir, marker), process.platform === 'win32' ? 'junction' : 'dir');
+    await expect(engine.execute('task.deleteCheck', { taskId: created.id })).rejects.toMatchObject({ code: 'invalid_change_checkout' });
+    expect(await readFile(path.join(target, 'nested', 'keep.txt'), 'utf8')).toBe('Keep\n');
+    expect(await currentTasks()).toHaveLength(1);
+    await rm(path.join(gitDir, marker), { recursive: true });
+    expect(await readFile(path.join(target, 'nested', 'keep.txt'), 'utf8')).toBe('Keep\n');
+    await remove(created.id);
+    expect(await currentTasks()).toEqual([]);
+  });
+
+  it('ignores a sequencer that is not a directory', async () => {
+    const created = await task();
+    const gitDir = fixture.git('-C', created.worktree!, 'rev-parse', '--absolute-git-dir').trim();
+    await writeFile(path.join(gitDir, 'sequencer'), 'Not a sequence\n');
+    await remove(created.id);
+    expect(await currentTasks()).toEqual([]);
   });
 });

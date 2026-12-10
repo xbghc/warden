@@ -316,8 +316,9 @@ or deleting tasks. The journal reserves the physical allocation throughout failu
 
 Deletion first updates the work folder without the task, using its existing recovery journal. It
 then validates the checkout again, quits each stopped rebase, patch application, merge, cherry-pick
-and revert whose marker Git left (the confirmation covers each one; a bisect is left after the reset,
-with hooks disabled), runs `git clean -fd` under the
+and revert, including a sequence left without its marker (the confirmation covers each one, and a
+marker that is a symbolic link is refused, because Git would empty its target; a bisect is left after
+the reset, with hooks disabled), runs `git clean -fd` under the
 original ignore rules, detaches the exact observed HEAD with `update-ref --no-deref`, and runs
 `reset --hard` at that same commit. It never uses `clean -x`, recursively deletes the workspace folder,
 or creates a backup. Submodules and ignored-file collisions are rejected. Branch removal is limited

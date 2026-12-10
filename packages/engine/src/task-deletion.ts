@@ -20,7 +20,7 @@ function fail(message: string, code = 'task_delete_changed'): never {
   throw new WardenError(409, message, code);
 }
 /** What Git keeps in a checkout's own Git directory while an operation is stopped halfway. */
-const STOPPED = ['rebase-apply/applying', 'rebase-apply', 'rebase-merge', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG'];
+const STOPPED = ['rebase-apply/applying', 'rebase-apply', 'rebase-merge', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer', 'BISECT_LOG'];
 const absent = (error: NodeJS.ErrnoException) => {
   if (error.code !== 'ENOENT') throw error;
   return undefined;
@@ -182,7 +182,12 @@ export class TaskDeletionService {
         for (const file of [...new Set(current.paths)].sort()) files.push(await fileVersion(task.worktree!, file));
         // The listing names one stopped operation; release quits every one, so each is confirmed.
         const operations = [];
-        for (const marker of STOPPED) if (await lstat(path.join(gitDir, marker)).catch(absent)) operations.push(marker);
+        for (const marker of STOPPED) {
+          const info = await lstat(path.join(gitDir, marker)).catch(absent);
+          // Git empties whatever such a link points at when the operation is quit.
+          if (info?.isSymbolicLink()) fail('The workspace Git metadata was redirected.', 'invalid_change_checkout');
+          if (info) operations.push(marker);
+        }
         version = [current.statusFingerprint, index.stdout, files, ignored, checkout.busy, operations];
       }
     }
@@ -315,6 +320,9 @@ export class TaskDeletionService {
       ] as const)
         if (await stopped(marker)) await runGitWrite([command, '--quit'], { cwd });
     }
+    // Committing a stopped commit by hand removes its marker and leaves the rest of the sequence.
+    // No listing reports it, the directory still counts as free, and no later task can use it.
+    if ((await lstat(path.join(details.gitDir!, 'sequencer')).catch(absent))?.isDirectory()) await runGitWrite(['cherry-pick', '--quit'], { cwd });
     // Clean with the original ignore rules before resetting a task-edited .gitignore.
     // One -f preserves nested repositories. Never use -x or remove the slot directory.
     await runGitWrite(['clean', '-fd'], { cwd });
