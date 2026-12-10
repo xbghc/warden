@@ -334,4 +334,76 @@ describe('confirmed task deletion', () => {
     expect((await engine.execute('workspaces.list', undefined)).worktrees.find((row) => row.path === created.worktree)).toMatchObject({ free: true });
     expect(await readFile(path.join(fixture.root, 'README.md'), 'utf8')).toBe('Primary branch\n');
   });
+
+  it('discards a stopped patch application, which Git keeps where it keeps a rebase', async () => {
+    const created = await task();
+    const workspace = created.worktree!;
+    const start = fixture.git('-C', workspace, 'rev-parse', 'HEAD').trim();
+    await writeFile(path.join(workspace, 'README.md'), 'Patched\n');
+    fixture.git('-C', workspace, 'commit', '-qam', 'Patch');
+    const patch = path.join(directory, 'change.patch');
+    await writeFile(patch, `${fixture.git('-C', workspace, 'format-patch', '-1', '--stdout')}\n`);
+    fixture.git('-C', workspace, 'reset', '-q', '--hard', start);
+    await writeFile(path.join(workspace, 'README.md'), 'Task branch\n');
+    fixture.git('-C', workspace, 'commit', '-qam', 'Task commit');
+    expect(() => fixture.git('-C', workspace, 'am', patch)).toThrow();
+    const gitDir = fixture.git('-C', workspace, 'rev-parse', '--absolute-git-dir').trim();
+    expect(await readdir(path.join(gitDir, 'rebase-apply'))).toContain('applying');
+    await remove(created.id);
+    await expect(readdir(path.join(gitDir, 'rebase-apply'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await engine.execute('workspaces.list', undefined)).worktrees.find((row) => row.path === workspace)).toMatchObject({ free: true });
+    expect(await currentTasks()).toEqual([]);
+  });
+
+  it.each(['rebase', 'bisect'])('quits a stopped patch application together with the stopped %s around it', async (outer) => {
+    const created = await task();
+    const workspace = created.worktree!;
+    const start = fixture.git('-C', workspace, 'rev-parse', 'HEAD').trim();
+    await writeFile(path.join(workspace, 'README.md'), 'Patched\n');
+    fixture.git('-C', workspace, 'commit', '-qam', 'Patch');
+    const patch = path.join(directory, 'change.patch');
+    await writeFile(patch, `${fixture.git('-C', workspace, 'format-patch', '-1', '--stdout')}\n`);
+    fixture.git('-C', workspace, 'reset', '-q', '--hard', start);
+    await writeFile(path.join(workspace, 'README.md'), 'Task branch\n');
+    fixture.git('-C', workspace, 'commit', '-qam', 'Task commit');
+    if (outer === 'rebase') fixture.git('-C', workspace, '-c', 'sequence.editor=sed -i.bak 1s/pick/edit/', 'rebase', '-i', 'HEAD~1');
+    else fixture.git('-C', workspace, 'bisect', 'start');
+    expect(() => fixture.git('-C', workspace, 'am', patch)).toThrow();
+    const gitDir = fixture.git('-C', workspace, 'rev-parse', '--absolute-git-dir').trim();
+    const left = async () => (await readdir(gitDir)).filter((name) => ['rebase-apply', 'rebase-merge', 'BISECT_LOG'].includes(name));
+    expect(await left()).toEqual(outer === 'rebase' ? ['rebase-apply', 'rebase-merge'] : ['BISECT_LOG', 'rebase-apply']);
+    await remove(created.id);
+    expect(await left()).toEqual([]);
+    expect((await engine.execute('workspaces.list', undefined)).worktrees.find((row) => row.path === workspace)).toMatchObject({ free: true });
+  });
+
+  it.each(['merge', 'cherry-pick'])('leaves a bisect whose %s stopped on a conflict', async (operation) => {
+    const created = await task();
+    const workspace = created.worktree!;
+    const start = fixture.git('-C', workspace, 'rev-parse', 'HEAD').trim();
+    await writeFile(path.join(workspace, 'README.md'), 'Other\n');
+    fixture.git('-C', workspace, 'commit', '-qam', 'Other');
+    const other = fixture.git('-C', workspace, 'rev-parse', 'HEAD').trim();
+    fixture.git('-C', workspace, 'reset', '-q', '--hard', start);
+    await writeFile(path.join(workspace, 'README.md'), 'Task branch\n');
+    fixture.git('-C', workspace, 'commit', '-qam', 'Task commit');
+    const gitDir = fixture.git('-C', workspace, 'rev-parse', '--absolute-git-dir').trim();
+    // Leaving a bisect is a checkout; the task's own hook must not decide whether it succeeds.
+    for (const hooks of ['hooks', 'disabled-hooks']) {
+      await mkdir(path.join(gitDir, hooks), { recursive: true });
+      await writeFile(path.join(gitDir, hooks, 'post-checkout'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    }
+    expect(() => fixture.git('-C', workspace, operation, other)).toThrow();
+    expect(fixture.git('-C', workspace, 'status', '--porcelain')).toContain('UU README.md');
+    // A confirmation does not cover an operation begun after it was issued.
+    const early = await engine.execute('task.deleteCheck', { taskId: created.id });
+    fixture.git('-C', workspace, 'bisect', 'start');
+    await expect(engine.execute('task.delete', { taskId: created.id, confirmation: early.confirmation })).rejects.toMatchObject({
+      code: 'task_delete_changed',
+    });
+    expect(await readdir(gitDir)).toEqual(expect.arrayContaining(['BISECT_LOG', operation === 'merge' ? 'MERGE_HEAD' : 'CHERRY_PICK_HEAD']));
+    await remove(created.id);
+    expect((await readdir(gitDir)).filter((name) => /^(BISECT_|MERGE_HEAD|CHERRY_PICK_HEAD)/.test(name))).toEqual([]);
+    expect((await engine.execute('workspaces.list', undefined)).worktrees.find((row) => row.path === workspace)).toMatchObject({ free: true });
+  });
 });

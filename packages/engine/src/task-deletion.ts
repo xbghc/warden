@@ -19,6 +19,8 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 function fail(message: string, code = 'task_delete_changed'): never {
   throw new WardenError(409, message, code);
 }
+/** What Git keeps in a checkout's own Git directory while an operation is stopped halfway. */
+const STOPPED = ['rebase-apply/applying', 'rebase-apply', 'rebase-merge', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG'];
 const absent = (error: NodeJS.ErrnoException) => {
   if (error.code !== 'ENOENT') throw error;
   return undefined;
@@ -178,7 +180,10 @@ export class TaskDeletionService {
         const files = [];
         // Bound open files and memory even when deleting a task in a large repository.
         for (const file of [...new Set(current.paths)].sort()) files.push(await fileVersion(task.worktree!, file));
-        version = [current.statusFingerprint, index.stdout, files, ignored, checkout.busy];
+        // The listing names one stopped operation; release quits every one, so each is confirmed.
+        const operations = [];
+        for (const marker of STOPPED) if (await lstat(path.join(gitDir, marker)).catch(absent)) operations.push(marker);
+        version = [current.statusFingerprint, index.stdout, files, ignored, checkout.busy, operations];
       }
     }
     const deleteBranch =
@@ -296,9 +301,19 @@ export class TaskDeletionService {
     }
     if ((await checkoutIdentity(task.worktree)).identity !== details.identity) fail('The workspace identity changed.', 'invalid_change_checkout');
     const cwd = task.worktree;
+    const stopped = async (name: string) => !!(await lstat(path.join(details.gitDir!, name)).catch(absent));
     if (checkout?.busy) {
-      if (checkout.busy === 'bisect') await runGitWrite(['bisect', 'reset', head!], { cwd });
-      else await runGitWrite([checkout.busy, '--quit'], { cwd });
+      // One stopped operation can sit inside another, and the listing names only the first. Each
+      // is quit by its own command: a stopped patch application lives where a rebase does, yet
+      // `git rebase` refuses to touch it.
+      if (await stopped('rebase-apply/applying')) await runGitWrite(['am', '--quit'], { cwd });
+      if ((await stopped('rebase-merge')) || (await stopped('rebase-apply'))) await runGitWrite(['rebase', '--quit'], { cwd });
+      for (const [marker, command] of [
+        ['MERGE_HEAD', 'merge'],
+        ['CHERRY_PICK_HEAD', 'cherry-pick'],
+        ['REVERT_HEAD', 'revert'],
+      ] as const)
+        if (await stopped(marker)) await runGitWrite([command, '--quit'], { cwd });
     }
     // Clean with the original ignore rules before resetting a task-edited .gitignore.
     // One -f preserves nested repositories. Never use -x or remove the slot directory.
@@ -306,6 +321,12 @@ export class TaskDeletionService {
     // Detach without running checkout hooks or changing the task branch's tip.
     await runGitWrite(['update-ref', '--no-deref', 'HEAD', head!, head!], { cwd });
     await runGitWrite(['reset', '--hard', '--no-recurse-submodules', head!], { cwd });
+    // Leaving a bisect checks out a commit, which Git refuses while the conflict of a quit
+    // operation is still in the index. After the reset it only clears the bisect's own records.
+    // It is still a checkout, so a hook of the task's could run and fail it. The path lies beneath
+    // the HEAD file, so nothing the agent writes can put a hook there.
+    if (await stopped('BISECT_LOG'))
+      await runGitWrite(['-c', `core.hooksPath=${path.join(details.gitDir!, 'HEAD', 'disabled-hooks')}`, 'bisect', 'reset', head!], { cwd });
     const final = await readWorktreeState(cwd);
     if (final.branch || final.head !== head) fail('The workspace changed during release. Retry after inspecting it.');
     const ref = `refs/heads/${task.branch}`;

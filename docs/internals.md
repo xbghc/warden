@@ -315,7 +315,9 @@ inside that lock. Live or uncertain owners block deletion. Session record writes
 or deleting tasks. The journal reserves the physical allocation throughout failures and restart.
 
 Deletion first updates the work folder without the task, using its existing recovery journal. It
-then validates the checkout again, quits any stopped Git operation, runs `git clean -fd` under the
+then validates the checkout again, quits each stopped rebase, patch application, merge, cherry-pick
+and revert whose marker Git left (the confirmation covers each one; a bisect is left after the reset,
+with hooks disabled), runs `git clean -fd` under the
 original ignore rules, detaches the exact observed HEAD with `update-ref --no-deref`, and runs
 `reset --hard` at that same commit. It never uses `clean -x`, recursively deletes the workspace folder,
 or creates a backup. Submodules and ignored-file collisions are rejected. Branch removal is limited
