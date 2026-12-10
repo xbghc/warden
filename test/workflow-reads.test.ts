@@ -211,11 +211,12 @@ describe('shared workflow reads', () => {
     const calls = reads.mock.calls.map(([args, options]) => ({ args: args.join(' '), cwd: options.cwd }));
     expect(listings.mock.calls.filter(([cwd]) => cwd === fx.root)).toHaveLength(1);
     listings.mockRestore();
-    // The unfinished-operation probe marks a verified checkout: primary and the connected task,
-    // not the two unconnected tasks or the work folder.
+    // The ownership read marks a verified checkout: primary and the connected task, not the two
+    // unconnected tasks or the work folder. Its answer also locates the unfinished-operation markers.
+    expect(calls.filter((call) => call.args.includes('--git-path rebase-merge'))).toEqual([]);
     expect(
       calls
-        .filter((call) => call.args.includes('--git-path rebase-merge'))
+        .filter((call) => call.args === 'rev-parse --show-toplevel --git-common-dir --absolute-git-dir')
         .map((call) => call.cwd)
         .sort(),
     ).toEqual([fx.root, tasks[0]!.worktree].sort());

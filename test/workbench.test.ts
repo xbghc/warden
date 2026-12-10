@@ -696,6 +696,54 @@ describe('saved baseline and preview runtime', () => {
     }
   });
 
+  it('finds an unfinished Git operation in primary and its linked checkouts, and asks Git no path for primary on a tick', async () => {
+    const a = await task('A');
+    await edit(a, 'a.txt', 'one\n');
+    expect((await preview.set([a.id])).syncStatus).toBe('synced');
+    await preview.tick();
+    // Git keeps these markers in the checkout's own Git directory, which the ownership check has
+    // just read. Asking for their paths was one more process for primary every second.
+    const reads = vi.spyOn(git, 'runGit');
+    try {
+      await preview.tick();
+      const calls = reads.mock.calls.map(([args]) => args.join(' '));
+      expect(calls.length).toBeGreaterThan(0);
+      expect(calls.filter((call) => call.includes('--git-path rebase-merge'))).toEqual([]);
+    } finally {
+      reads.mockRestore();
+    }
+    const linked = `${fx.root}-linked`;
+    fx.git('worktree', 'add', '-q', '-b', 'linked', linked);
+    try {
+      const markers = [
+        ['rebase-merge', 'rebase'],
+        ['rebase-apply', 'rebase'],
+        ['MERGE_HEAD', 'merge'],
+        ['CHERRY_PICK_HEAD', 'cherry-pick'],
+        ['REVERT_HEAD', 'revert'],
+        ['BISECT_LOG', 'bisect'],
+      ] as const;
+      for (const directory of [fx.root, linked]) {
+        for (const [name, operation] of markers) {
+          // Where Git itself says the marker of this checkout lives.
+          const marker = path.resolve(directory, fx.git('-C', directory, 'rev-parse', '--git-path', name).trim());
+          await writeFile(marker, '');
+          try {
+            const rows = await listWorktreesDetailed(await resolveRepo(fx.root));
+            expect(rows.find((row) => row.path === directory)?.busy).toBe(operation);
+            expect(rows.find((row) => row.path === (directory === linked ? fx.root : linked))?.busy).toBeUndefined();
+            if (directory === fx.root) await expect(preview.set([a.id])).rejects.toMatchObject({ code: 'development_busy' });
+          } finally {
+            await rm(marker);
+          }
+        }
+      }
+      expect((await listWorktreesDetailed(await resolveRepo(fx.root))).find((row) => row.path === fx.root)?.busy).toBeUndefined();
+    } finally {
+      fx.git('worktree', 'remove', '--force', linked);
+    }
+  });
+
   it('debounces actual content changes and reports whether each captured source has reached preview', async () => {
     const a = await task('A');
     await edit(a, 'a.txt', 'one\n');

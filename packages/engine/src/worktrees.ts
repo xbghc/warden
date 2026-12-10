@@ -125,6 +125,7 @@ export async function checkoutState(
   primary?: PrimaryDirectories,
 ): Promise<{ foreign: boolean; busy?: string }> {
   const dir = wt.path;
+  let privateDirectory: string | undefined;
   if (wt.clone) {
     if (!cloneVerified && !(await isCloneOf(ctx.commonRoot, dir))) return { foreign: true };
   } else if (wt.shared) {
@@ -135,11 +136,16 @@ export async function checkoutState(
     const [ours, theirs] = await Promise.all([known(), dir === ctx.commonRoot ? known() : checkoutDirectories(dir)]);
     if (!ours || !theirs || ours.common !== theirs.common) return { foreign: true };
     if (wt.isMain ? theirs.private !== ours.common : !(await registeredLinkedCheckout(dir, ours.common, theirs.private))) return { foreign: true };
+    privateDirectory = theirs.private;
   }
+  // Git keeps every one of these in the checkout's own Git directory. Where that directory was
+  // just read or is known by construction, asking Git for the six paths is a process for nothing.
   const paths =
     wt.clone && cloneVerified
       ? IN_PROGRESS.map(([f]) => path.join(dir, '.git', f))
-      : (await runGit(['rev-parse', ...IN_PROGRESS.flatMap(([f]) => ['--git-path', f])], { cwd: dir })).stdout.trim().split('\n');
+      : privateDirectory
+        ? IN_PROGRESS.map(([f]) => path.join(privateDirectory, f))
+        : (await runGit(['rev-parse', ...IN_PROGRESS.flatMap(([f]) => ['--git-path', f])], { cwd: dir })).stdout.trim().split('\n');
   const exists = await Promise.all(
     IN_PROGRESS.map((_, i) => {
       const p = paths[i];
