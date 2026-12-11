@@ -111,8 +111,8 @@ describe('shared workflow reads', () => {
     expect(tasks.map((change) => second.workflow!.changes.find((row) => row.id === change.id)!.base)).toEqual([target, target, started]);
   });
 
-  it('runs no history read for a task whose branch lost its commits', { timeout: longGitTimeout }, async () => {
-    const change = await task('worktree');
+  it.each(['worktree', 'shared'] as const)('runs no history read for a %s task whose branch lost its commits', { timeout: longGitTimeout }, async (kind) => {
+    const change = await task(kind);
     const base = (await workflow.get()).workflow!.changes.find((row) => row.id === change.id)!.base;
     fx.git('-C', change.worktree, 'update-ref', '-d', `refs/heads/${change.branch}`);
     const reads = vi.spyOn(git, 'runGit');
