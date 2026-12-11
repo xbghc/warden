@@ -82,6 +82,47 @@ describe('shared workflow reads', () => {
     for (const change of tasks) expect(response.workflow!.changes.find((row) => row.id === change.id)!.base).not.toBe(target);
   });
 
+  it('takes each task HEAD from the checkout listing and follows it when the workspace moves', { timeout: longGitTimeout }, async () => {
+    const tasks = [await task('worktree'), await task('clone'), await task('shared')];
+    for (const [index, change] of tasks.entries()) {
+      fx.git('-C', change.worktree, 'config', 'user.name', 'Fixture');
+      fx.git('-C', change.worktree, 'config', 'user.email', 'fixture@example.com');
+      await commit(change.worktree, `task-${index}.txt`, 'Task change\n');
+    }
+    const started = fx.git('rev-parse', 'HEAD').trim();
+    const reads = [vi.spyOn(git, 'runGit'), vi.spyOn(git, 'runGitBuffer'), vi.spyOn(git, 'runGitSnapshot')];
+    const first = await workflow.get();
+    const inTasks = reads.flatMap((read) => read.mock.calls).filter(([, options]) => tasks.some((change) => change.worktree === options.cwd));
+    for (const read of reads) read.mockRestore();
+    // The listing already resolved every HEAD, so each task only needs its ancestry check.
+    expect(inTasks.filter(([args]) => args.includes('HEAD') && args.includes('--verify'))).toEqual([]);
+    expect(inTasks.filter(([args]) => args[0] === 'merge-base')).toHaveLength(3);
+    for (const change of tasks) expect(first.workflow!.changes.find((row) => row.id === change.id)!.base).toBe(started);
+
+    // A later read lists again, so a workspace that took up a new primary commit moves its boundary.
+    await commit(fx.root, 'primary.txt', 'Primary change\n');
+    const target = fx.git('rev-parse', 'HEAD').trim();
+    for (const change of tasks.slice(0, 2)) {
+      fx.git('-C', change.worktree, 'fetch', '-q', fx.root, target);
+      fx.git('-C', change.worktree, 'merge', '-q', '--no-edit', target);
+    }
+    const second = await workflow.get();
+    expect(second.error).toBeUndefined();
+    expect(tasks.map((change) => second.workflow!.changes.find((row) => row.id === change.id)!.base)).toEqual([target, target, started]);
+  });
+
+  it('runs no history read for a task whose branch lost its commits', { timeout: longGitTimeout }, async () => {
+    const change = await task('worktree');
+    const base = (await workflow.get()).workflow!.changes.find((row) => row.id === change.id)!.base;
+    fx.git('-C', change.worktree, 'update-ref', '-d', `refs/heads/${change.branch}`);
+    const reads = vi.spyOn(git, 'runGit');
+    const response = await workflow.get();
+    expect(reads.mock.calls.filter(([args]) => args[0] === 'merge-base' || args[0] === 'rev-list')).toEqual([]);
+    reads.mockRestore();
+    expect(response.error).toBeUndefined();
+    expect(response.workflow!.changes.find((row) => row.id === change.id)!.base).toBe(base);
+  });
+
   it('keeps unsupported attribute lookups uncached even when system attributes are disabled', { timeout: longGitTimeout }, async () => {
     const change = await behind();
     const create = vi.spyOn(GitSandbox, 'create');

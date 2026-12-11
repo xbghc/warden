@@ -133,8 +133,10 @@ export class WorkflowService {
       for (const row of working) {
         try {
           const checkout = await this.checkout(row, checkouts);
+          // The listing read this HEAD for the same response. Git lists an unborn one as zeros.
+          if (!checkout.head || /^0+$/.test(checkout.head)) continue;
           // The effective boundary is what review, delivery, rebase and preview all compare from.
-          const boundary = await deliveryBase(row, await revParse(checkout.path, 'HEAD'), developmentHead, this.repo.commonRoot, primaryReads);
+          const boundary = await deliveryBase(row, checkout.head, developmentHead, this.repo.commonRoot, primaryReads);
           if (boundary !== (row.sourceBase ?? row.base)) {
             row.base = boundary;
             delete row.sourceBase;
