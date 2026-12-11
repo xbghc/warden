@@ -2,7 +2,7 @@ import type { DevelopmentChange, PreviewResponse, ReviewState, WorkFolderChanges
 import { snapshotCheckout, snapshotObjects, snapshotStore } from './snapshots.js';
 import { WorkFolder, workFolderPath } from './work-folder.js';
 import { badRequest, WardenError } from './errors.js';
-import { runGit } from './git.js';
+import { runGit, type SnapshotEnv } from './git.js';
 import { mirrorLocalSetup } from './clones.js';
 import { ensureSharedRepository, validatedSharedRepository } from './shared-repository.js';
 import { GitSandbox, gitMessage, oid, patchBetween, deliveryBase, deliveryContentBase, deliveredTree } from './git-sandbox.js';
@@ -27,6 +27,22 @@ export async function primaryCheckout(repo: RepoContext, branch: string, listed?
   const state = await checkoutState(repo, row, false, primary);
   if (state.foreign || state.busy) return conflict('Finish the Git operation in the primary folder first.', 'development_busy');
   return row;
+}
+
+/** What a tree holds at each of the given file paths: mode, type and object ID. A path that is absent, or a directory there, has no entry. */
+async function treeEntries(cwd: string, tree: string, paths: string[], snapshot?: SnapshotEnv): Promise<Map<string, string>> {
+  const entries = new Map<string, string>();
+  for (let offset = 0; offset < paths.length; offset += 100) {
+    const listed = await runGit(['ls-tree', '-r', '-z', tree, '--', ...paths.slice(offset, offset + 100).map((file) => `:(literal)${file}`)], {
+      cwd,
+      snapshot,
+    });
+    for (const record of listed.stdout.split('\0')) {
+      const tab = record.indexOf('\t');
+      if (tab > 0) entries.set(record.slice(tab + 1), record.slice(0, tab));
+    }
+  }
+  return entries;
 }
 
 type Inputs = Awaited<ReturnType<PreviewService['inputs']>>;
@@ -405,21 +421,46 @@ export class PreviewService {
       const from = await folder.snapshot();
       let merged = snapshot;
       let mergedTree = tree;
-      if (from !== previous.tree) {
+      // A folder that already holds exactly the new composition has no edit left: that is how the
+      // edits come back once they were committed from the folder, whatever their paths look like.
+      if (from !== previous.tree && from !== tree) {
         // The user's edits are replayed on the new composition before the folder is touched, so a
         // conflict leaves every file as it is.
         const objects = await folder.objects();
         await sandbox.fetch(folder.path, previous.snapshot!);
-        try {
-          await sandbox.apply(await patchBetween(folder.path, previous.tree!, from, objects), true, true, { cwd: folder.path, snapshot: objects });
-        } catch (error) {
-          const conflicts = await sandbox.conflicts();
-          conflict(
-            `Your edits in the work folder conflict with the connected changes${conflicts.length ? `: ${conflicts.join(', ')}` : `: ${gitMessage(error)}`}. The work folder is unchanged.`,
-          );
+        // A path the new composition already holds as the folder does has nothing to replay, such
+        // as a file that a task or the base branch deleted as well. Git refuses to apply a deletion
+        // to a file already gone.
+        const edited = [...(await folder.differing(previous.tree!, from))];
+        // Selecting a path also selects what lies beneath it, so edits that swapped a file and a
+        // directory are not picked apart; that is cautious, some of them could be. A name that is
+        // not UTF-8 does not survive decoding and can be neither looked up nor selected. Beyond a
+        // thousand paths the lookups cost more than they are likely to save. In each case the whole
+        // patch, which stays bytes, is replayed, as it always was.
+        const names = new Set(edited);
+        const nested = (file: string) => file.split('/').some((_part, index) => index > 0 && names.has(file.split('/').slice(0, index).join('/')));
+        const exact = edited.length <= 1000 && !edited.some((file) => file.includes('\uFFFD') || nested(file));
+        let open = edited;
+        if (exact) {
+          // The composition lives in the sandbox and the folder's content in its snapshot store, so each side lists its own tree.
+          const [composed, saved] = await Promise.all([treeEntries(sandbox.path, tree, edited), treeEntries(folder.path, from, edited, objects)]);
+          open = edited.filter((file) => composed.get(file) !== saved.get(file));
         }
-        merged = await sandbox.commit('Warden temporary composition with work folder edits');
-        mergedTree = await oid(sandbox.path, 'HEAD^{tree}');
+        if (open.length) {
+          try {
+            await sandbox.apply(await patchBetween(folder.path, previous.tree!, from, objects, open.length < edited.length ? open : undefined), true, true, {
+              cwd: folder.path,
+              snapshot: objects,
+            });
+          } catch (error) {
+            const conflicts = await sandbox.conflicts();
+            conflict(
+              `Your edits in the work folder conflict with the connected changes${conflicts.length ? `: ${conflicts.join(', ')}` : `: ${gitMessage(error)}`}. The work folder is unchanged.`,
+            );
+          }
+          merged = await sandbox.commit('Warden temporary composition with work folder edits');
+          mergedTree = await oid(sandbox.path, 'HEAD^{tree}');
+        }
       }
       const command = state.workspaceConfig?.previewSetup;
       const needsSetup =

@@ -413,8 +413,13 @@ has been unchanged for thirty seconds, since the user runs Git there too. Patche
 `PUT /preview` and the refresh timer snapshot the selected workspaces and the work folder into
 Warden's external snapshot store. Binary patches compose with `apply --index --3way` in a temporary
 worktree of the external shared repository, on the base branch commit; the user's edits in the work
-folder are then replayed there the same way. Each task has its own HEAD and index. Primary's files,
-index, branches and base-branch HEAD are not touched.
+folder are then replayed there the same way, unless the folder's snapshot already equals the new
+composition. Before the replay, `ls-tree -r` reads the edited paths
+from the composition in the temporary worktree and from the folder's snapshot; a path both hold alike
+is left out of the replayed patch, since Git cannot apply a deletion to a file that is already gone.
+When an edited file name is not UTF-8 or contains U+FFFD, the edits replaced a file with a directory or the reverse, or more than a thousand paths are edited, the whole patch is replayed instead: such a name cannot be passed back to Git, and selecting a path selects everything beneath it.
+Each task has its own HEAD and index. Primary's files, index, branches and base-branch HEAD are not
+touched.
 
 The work folder is created with `git worktree add --detach` in primary at `<primary>-work`, and is
 validated on every use as a linked worktree of primary at exactly that path. Warden writes there with

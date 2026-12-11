@@ -72,9 +72,15 @@ export async function deliveredTree(change: DevelopmentChange, target: string, p
 /** Patches stay bytes end to end: `--binary` only armours files containing NUL, so text in a
  * legacy encoding appears raw and a UTF-8 round trip would replace it with U+FFFD.
  */
-export async function patchBetween(cwd: string, from: string, to: string, snapshot?: SnapshotEnv): Promise<Buffer> {
+export async function patchBetween(cwd: string, from: string, to: string, snapshot?: SnapshotEnv, paths?: string[]): Promise<Buffer> {
   const args = ['diff', ...DIFF_OUTPUT_ARGS, '--binary', '--full-index', '--no-renames', from, to, '--'];
-  return (await runGitBuffer(args, { cwd, snapshot })).stdout;
+  if (!paths) return (await runGitBuffer(args, { cwd, snapshot })).stdout;
+  // Per-file patches concatenate into one; batches keep a long list within the command line limit.
+  // A selected path also selects everything beneath it, so no path may lie beneath another.
+  const parts: Buffer[] = [];
+  for (let offset = 0; offset < paths.length; offset += 100)
+    parts.push((await runGitBuffer([...args, ...paths.slice(offset, offset + 100).map((file) => `:(literal)${file}`)], { cwd, snapshot })).stdout);
+  return Buffer.concat(parts);
 }
 
 /** Server-generated patches only. No shell, no partial/reject application, no automatic stash. */

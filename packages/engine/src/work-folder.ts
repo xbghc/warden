@@ -97,7 +97,7 @@ export class WorkFolder {
   }
 
   /** Paths whose content differs between two trees; either may live in Warden's snapshot store. */
-  private async differing(from: string, to: string): Promise<Set<string>> {
+  async differing(from: string, to: string): Promise<Set<string>> {
     const listed = await runGit(['diff', '--name-only', '--no-renames', '-z', from, to, '--'], { cwd: this.path, snapshot: await this.objects() });
     return new Set(listed.stdout.split('\0').filter(Boolean));
   }

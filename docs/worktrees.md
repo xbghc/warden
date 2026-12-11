@@ -129,8 +129,13 @@ stops connecting and disconnecting every task, while review and delivery continu
 
 The work folder's HEAD is that composition, so everything `git status` shows there is the user's own
 edit. A new composition is merged into those edits: Warden replays them on the new composition in the
-temporary worktree first, and writes to the folder only the paths the merge changed. An edit that
-conflicts with a connected change leaves the folder exactly as it is and reports the conflicting
+temporary worktree first, and writes to the folder only the paths the merge changed. A folder whose
+content equals the new composition has no edit left, which is how edits committed from the folder
+settle. Otherwise a path the new composition already holds as the folder does is not replayed, so a
+file deleted both there and by a task or the base branch is no longer an edit. This per-path rule
+does not apply while the edits replace a file with a directory, include a file name that is not
+UTF-8 or cover more than a thousand paths; such edits, once committed, still conflict if a connected
+task changes before the folder updates. An edit that conflicts with a connected change leaves the folder exactly as it is and reports the conflicting
 paths; ask the agent to make the change in its workspace, or undo the edit. The index is reset to the
 composition on every update, so staging in the work folder does not last. Ignored dependencies and
 caches persist.

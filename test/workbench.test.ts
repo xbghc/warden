@@ -844,6 +844,125 @@ describe('committing work folder edits', () => {
     expect(fx.git('diff', '--name-only', 'HEAD^', 'HEAD').trim().split('\n')).toEqual(['README.md', 'notes.txt']);
   });
 
+  it('settles the folder after committing a deleted and a renamed file', { timeout: longGitTimeout }, async () => {
+    const { a, folder } = await editedFolder();
+    // A rename is a deletion and an addition here; the composition on the new commit lacks both old paths.
+    await rm(path.join(folder, 'src/a.ts'));
+    await rename(path.join(folder, 'src/b.ts'), path.join(folder, 'src/moved.ts'));
+    const after = await workflow.commitWorkFolder({ ...(await review()), message: 'Remove and move files' });
+    expect(after.files).toEqual([]);
+    expect(fx.git('diff', '--name-status', '--no-renames', 'HEAD^', 'HEAD').trim().split('\n')).toEqual([
+      'M\tREADME.md',
+      'A\tnotes.txt',
+      'D\tsrc/a.ts',
+      'D\tsrc/b.ts',
+      'A\tsrc/moved.ts',
+    ]);
+    expect(await preview.get()).toMatchObject({ status: 'current', syncStatus: 'synced', connectedIds: [a.id] });
+    expect(fx.git('-C', folder, 'status', '--porcelain').trim()).toBe('');
+    expect(await file(folder, 'a.txt')).toBe('A\n');
+    await expect(file(folder, 'src/a.ts')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps a deletion in the folder when a connected task or the base branch deletes the same file', { timeout: longGitTimeout }, async () => {
+    const { a, folder } = await editedFolder();
+    await rm(path.join(folder, 'src/a.ts'));
+    await rm(path.join(folder, 'src/b.ts'));
+    // The task deletes one of them too; both sides now agree about it.
+    await rm(path.join(a.worktree, 'src/a.ts'));
+    expect(await preview.refresh()).toMatchObject({ status: 'current', syncStatus: 'synced' });
+    expect((await preview.changes()).files).toEqual([
+      { path: 'README.md', status: 'modified' },
+      { path: 'notes.txt', status: 'added' },
+      { path: 'src/b.ts', status: 'deleted' },
+    ]);
+    // The base branch deletes the other one.
+    fx.git('rm', '-q', 'src/b.ts');
+    fx.git('commit', '-qm', 'Delete b on the base branch');
+    expect(await preview.refresh()).toMatchObject({ status: 'current', syncStatus: 'synced' });
+    expect((await preview.changes()).files).toEqual([
+      { path: 'README.md', status: 'modified' },
+      { path: 'notes.txt', status: 'added' },
+    ]);
+    await expect(file(folder, 'src/a.ts')).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(file(folder, 'src/b.ts')).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await file(folder, 'README.md')).not.toBe(await file(fx.root, 'README.md'));
+  });
+
+  // macOS and Windows file systems refuse a name that is not Unicode.
+  it.skipIf(process.platform !== 'linux')('replays edits whole when a file name in the folder is not UTF-8', { timeout: longGitTimeout }, async () => {
+    const { a, folder } = await editedFolder();
+    const odd = Buffer.concat([Buffer.from(`${folder}/caf`), Buffer.from([0xe9]), Buffer.from('.txt')]);
+    await writeFile(odd, 'latin1 name\n');
+    await edit(a, 'a.txt', 'A again\n');
+    expect(await preview.refresh()).toMatchObject({ status: 'current', syncStatus: 'synced' });
+    expect(await file(folder, 'a.txt')).toBe('A again\n');
+    expect(await readFile(odd, 'utf8')).toBe('latin1 name\n');
+    expect((await preview.changes()).files).toHaveLength(3);
+  });
+
+  it('replays a directory replaced by a file among a hundred other edits', { timeout: longGitTimeout }, async () => {
+    const { a, folder } = await editedFolder();
+    // The swapped directory and the file beneath it would fall on either side of a batch; nothing is left out here, so the patch stays whole.
+    for (let i = 0; i < 97; i++) await writeFile(path.join(folder, `m${String(i).padStart(3, '0')}`), `${i}\n`);
+    await rm(path.join(folder, 'src/util'), { recursive: true });
+    await writeFile(path.join(folder, 'src/util'), 'now a file\n');
+    await edit(a, 'a.txt', 'A again\n');
+    expect(await preview.refresh()).toMatchObject({ status: 'current', syncStatus: 'synced' });
+    expect(await file(folder, 'src/util')).toBe('now a file\n');
+    expect(await file(folder, 'a.txt')).toBe('A again\n');
+    expect((await preview.changes()).files).toHaveLength(101);
+  });
+
+  it('replays many edits in batches', { timeout: longGitTimeout }, async () => {
+    const { a, folder } = await editedFolder();
+    for (let i = 0; i < 230; i++) await writeFile(path.join(folder, `m${String(i).padStart(3, '0')}`), `${i}\n`);
+    await rm(path.join(folder, 'src/a.ts'));
+    await rm(path.join(a.worktree, 'src/a.ts'));
+    expect(await preview.refresh()).toMatchObject({ status: 'current', syncStatus: 'synced' });
+    expect((await preview.changes()).files).toHaveLength(232);
+    expect(await file(folder, 'm229')).toBe('229\n');
+  });
+
+  it('settles the folder after committing a directory replaced by a file', { timeout: longGitTimeout }, async () => {
+    const { a, folder } = await editedFolder();
+    await rm(path.join(folder, 'src/util'), { recursive: true });
+    await writeFile(path.join(folder, 'src/util'), 'now a file\n');
+    const after = await workflow.commitWorkFolder({ ...(await review()), message: 'Replace a directory' });
+    expect(after.files).toEqual([]);
+    expect(await preview.get()).toMatchObject({ status: 'current', syncStatus: 'synced', connectedIds: [a.id] });
+    expect(fx.git('-C', folder, 'status', '--porcelain').trim()).toBe('');
+    expect(await file(folder, 'src/util')).toBe('now a file\n');
+    expect(await file(folder, 'a.txt')).toBe('A\n');
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    'settles the folder after committing a deletion beside a name that is not UTF-8',
+    { timeout: longGitTimeout },
+    async () => {
+      const { a, folder } = await editedFolder();
+      const odd = Buffer.concat([Buffer.from(`${folder}/caf`), Buffer.from([0xe9]), Buffer.from('.txt')]);
+      await writeFile(odd, 'latin1 name\n');
+      await rm(path.join(folder, 'src/a.ts'));
+      const after = await workflow.commitWorkFolder({ ...(await review()), message: 'Odd name' });
+      expect(after.files).toEqual([]);
+      expect(await preview.get()).toMatchObject({ status: 'current', syncStatus: 'synced', connectedIds: [a.id] });
+      expect(fx.git('-C', folder, 'status', '--porcelain').trim()).toBe('');
+      expect(await readFile(odd, 'utf8')).toBe('latin1 name\n');
+    },
+  );
+
+  it('still reports an edit to a file that a connected task deleted', { timeout: longGitTimeout }, async () => {
+    const { a, folder } = await editedFolder();
+    await writeFile(path.join(folder, 'src/a.ts'), 'export const a = "edited in the folder";\n');
+    await rm(path.join(folder, 'src/b.ts'));
+    await rm(path.join(a.worktree, 'src/a.ts'));
+    await rm(path.join(a.worktree, 'src/b.ts'));
+    expect(await preview.refresh()).toMatchObject({ status: 'stale', syncStatus: 'conflict' });
+    expect(await file(folder, 'src/a.ts')).toBe('export const a = "edited in the folder";\n');
+    await expect(file(folder, 'src/b.ts')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('commits only the user edits to the base branch and leaves connected task changes pending', { timeout: longGitTimeout }, async () => {
     const { a, folder } = await editedFolder();
     const before = head();
