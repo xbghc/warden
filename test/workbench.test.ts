@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { DevelopmentChange } from '@warden/shared';
 import { parseWorkbenchAction, taskReview } from '@warden/shared';
@@ -612,7 +612,11 @@ describe('connecting tasks that removed the same file', () => {
     await edit(b, 'README.md', '# changed\n', true);
     await preview.set([a.id]);
     const folder = (await preview.get()).worktree!;
-    await expect(preview.set([a.id, b.id])).rejects.toMatchObject({ status: 409, code: 'preview_conflict' });
+    await expect(preview.set([a.id, b.id])).rejects.toMatchObject({
+      status: 409,
+      code: 'preview_conflict',
+      message: 'Cannot connect B: its changes could not be combined: README.md. The work folder is unchanged.',
+    });
     expect(await preview.get()).toMatchObject({ connectedIds: [a.id] });
     expect(await exists(folder, 'README.md')).toBe(false);
     expect(await exists(folder, 'src/b.ts')).toBe(false);
@@ -1047,10 +1051,38 @@ describe('committing work folder edits', () => {
     await rm(path.join(folder, 'src/b.ts'));
     await rm(path.join(a.worktree, 'src/a.ts'));
     await rm(path.join(a.worktree, 'src/b.ts'));
-    expect(await preview.refresh()).toMatchObject({ status: 'stale', syncStatus: 'conflict' });
+    const refreshed = await preview.refresh();
+    expect(refreshed).toMatchObject({ status: 'stale', syncStatus: 'conflict' });
+    // The message names the file Git refused, not the progress Git printed before refusing it.
+    expect(refreshed.message).toBe('Your edits in the work folder conflict with the connected changes: src/a.ts. The work folder is unchanged.');
     expect(await file(folder, 'src/a.ts')).toBe('export const a = "edited in the folder";\n');
     await expect(file(folder, 'src/b.ts')).rejects.toMatchObject({ code: 'ENOENT' });
   });
+
+  it('names every conflicting file when Git refuses one of them outright', { timeout: longGitTimeout }, async () => {
+    const { a, folder } = await editedFolder();
+    await writeFile(path.join(folder, 'src/a.ts'), 'export const a = "edited in the folder";\n');
+    await rm(path.join(a.worktree, 'src/a.ts'));
+    await writeFile(path.join(a.worktree, 'README.md'), 'Edited by the task, differently\n');
+    const refreshed = await preview.refresh();
+    expect(refreshed).toMatchObject({ status: 'stale', syncStatus: 'conflict' });
+    expect(refreshed.message).toBe('Your edits in the work folder conflict with the connected changes: README.md, src/a.ts. The work folder is unchanged.');
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'names a file whose type a connected task changed, beside a mode-only edit',
+    { timeout: longGitTimeout },
+    async () => {
+      const { a, folder } = await editedFolder();
+      await chmod(path.join(folder, 'src/a.ts'), 0o755);
+      await writeFile(path.join(folder, 'src/b.ts'), 'export const b = "edited in the folder";\n');
+      await rm(path.join(a.worktree, 'src/b.ts'));
+      await symlink('../README.md', path.join(a.worktree, 'src/b.ts'));
+      const refreshed = await preview.refresh();
+      expect(refreshed).toMatchObject({ status: 'stale', syncStatus: 'conflict' });
+      expect(refreshed.message).toBe('Your edits in the work folder conflict with the connected changes: src/b.ts. The work folder is unchanged.');
+    },
+  );
 
   it('commits only the user edits to the base branch and leaves connected task changes pending', { timeout: longGitTimeout }, async () => {
     const { a, folder } = await editedFolder();

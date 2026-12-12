@@ -28,7 +28,7 @@ import { DIFF_OUTPUT_ARGS, GitError, LONG_GIT_TIMEOUT_MS, gitEnvironment, refExi
 import { listWorktreesAll, type RepoContext } from './repo.js';
 import { forgetWorktreeTargets, type StateStore } from './state.js';
 import { checkoutState, checkoutWorktree, dirtyCount, listCheckoutIdentities, listWorktreesDetailed, nextSlot, type CheckoutIdentity } from './worktrees.js';
-import { applyPatch, GitSandbox, oid, patchBetween, gitOid, deliveryBase, deliveryContentBase, deliveredTree } from './git-sandbox.js';
+import { applyPatch, GitSandbox, oid, patchBetween, gitOid, deliveryBase, deliveryContentBase, deliveredTree, refusedPatch } from './git-sandbox.js';
 import { PreviewService } from './preview.js';
 import { assertSafetyBackupCurrent, createSafetyBackup, discardOperationBackup } from './backups.js';
 import { retireWorkflowRefs } from './retention.js';
@@ -154,8 +154,16 @@ export class WorkflowService {
     }
   }
 
-  private developmentHead(branch: string) {
-    return revParse(this.repo.commonRoot, `refs/heads/${branch}`);
+  private async developmentHead(branch: string) {
+    try {
+      return await revParse(this.repo.commonRoot, `refs/heads/${branch}`);
+    } catch (error) {
+      // Renamed or deleted in primary: say which branch is gone instead of passing on Git's wording.
+      // Restoring it always works; another base branch cannot be selected while a task is connected.
+      if (error instanceof GitError && error.code === 'git_failed' && /Needed a single revision/.test(error.stderr))
+        fail(`The base branch ${branch} no longer exists. Restore it in the primary folder.`, 'development_branch_missing');
+      throw error;
+    }
   }
 
   /** Pin saved content without changing the task's files, real index or branch. */
@@ -1068,7 +1076,7 @@ export class WorkflowService {
         );
       } catch (error) {
         fail(
-          `The changes conflict with the base branch. Resolve them in the workspace first: ${(await sandbox.conflicts()).join(', ') || errorMessage(error)}`,
+          `The changes conflict with the base branch. Resolve them in the workspace first: ${(await sandbox.conflicts(error)).join(', ') || refusedPatch(error).message}`,
           'delivery_conflict',
         );
       }

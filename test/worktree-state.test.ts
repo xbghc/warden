@@ -4,7 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { gitEnvironment, runGit, runGitBuffer, runGitWrite } from '../packages/engine/src/git.js';
+import { GitError, gitEnvironment, runGit, runGitBuffer, runGitWrite } from '../packages/engine/src/git.js';
+import { refusedPatch } from '../packages/engine/src/git-sandbox.js';
 import { readWorktreeState } from '../packages/engine/src/worktree-state.js';
 import { makeFixtureRepo, type FixtureRepo } from './fixtures/make-repo.js';
 
@@ -208,5 +209,44 @@ describe('worktree state', () => {
         }
       }
     }
+  });
+});
+
+describe('refused patches', () => {
+  const refusal = (...lines: string[]) => refusedPatch(new GitError(lines[0]!, 1, `${lines.join('\n')}\n`, 500, 'git_failed'));
+
+  it('names the files Git refused or found conflicting, past the progress it printed first', () => {
+    expect(
+      refusal(
+        "Applied patch to 'README.md' cleanly.",
+        'error: src/a.ts: does not exist in index',
+        "Applied patch to 'src/m file.ts' with conflicts.",
+        'error: src/b.ts: wrong type',
+        'error: src/a.ts: does not exist in index',
+      ).files,
+    ).toEqual(['src/a.ts', 'src/m file.ts', 'src/b.ts']);
+    // Git for Windows may end its lines with a carriage return.
+    expect(refusedPatch(new GitError('x', 1, 'error: a.ts: already exists in index\r\n', 500, 'git_failed')).files).toEqual(['a.ts']);
+    // A command stopped by its timeout had not finished saying what it found.
+    expect(refusedPatch(new GitError('git apply timed out', null, "Applied patch to 'a.ts' with conflicts.\n", 504, 'git_timeout'))).toEqual({
+      files: [],
+      message: 'git apply timed out',
+    });
+  });
+
+  it('skips lines that are not a result and prefers an error it does not recognise to a partial list', () => {
+    const modeOnly = refusal(
+      'error: repository lacks the necessary blob to perform 3-way merge.',
+      'error: patch failed: src/c.ts:1',
+      'error: src/c.ts: patch does not apply',
+    );
+    expect(modeOnly).toEqual({ files: ['src/c.ts'], message: 'error: repository lacks the necessary blob to perform 3-way merge.' });
+    const unknown = refusal(
+      "Applied patch to 'README.md' cleanly.",
+      'error: src/a.ts: does not exist in index',
+      'error: unable to write file d/new.txt mode 100644: Not a directory',
+    );
+    expect(unknown).toEqual({ files: [], message: 'unable to write file d/new.txt mode 100644: Not a directory' });
+    expect(refusedPatch(new Error('spawn failed'))).toEqual({ files: [], message: 'spawn failed' });
   });
 });

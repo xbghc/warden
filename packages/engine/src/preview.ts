@@ -5,7 +5,7 @@ import { badRequest, WardenError } from './errors.js';
 import { runGit, type SnapshotEnv } from './git.js';
 import { mirrorLocalSetup } from './clones.js';
 import { ensureSharedRepository, validatedSharedRepository } from './shared-repository.js';
-import { GitSandbox, gitMessage, oid, patchBetween, deliveryBase, deliveryContentBase, deliveredTree } from './git-sandbox.js';
+import { GitSandbox, gitMessage, oid, refusedPatch, patchBetween, deliveryBase, deliveryContentBase, deliveredTree } from './git-sandbox.js';
 import { listWorktreesAll, type RepoContext } from './repo.js';
 import type { StateStore } from './state.js';
 import { checkoutIdentity, checkoutState, primaryDirectories, type PrimaryDirectories } from './worktrees.js';
@@ -430,9 +430,9 @@ export class PreviewService {
             if (open.length) await sandbox.apply(await patchBetween(change.worktree, contentBase, tree, objects, open), true, true, source);
           }
         } catch (error) {
-          const conflicts = await sandbox.conflicts();
+          const conflicts = await sandbox.conflicts(error);
           conflict(
-            `Cannot connect ${change.title}: its changes could not be combined${conflicts.length ? `: ${conflicts.join(', ')}` : `: ${gitMessage(error)}`}. The work folder is unchanged.`,
+            `Cannot connect ${change.title}: its changes could not be combined${conflicts.length ? `: ${conflicts.join(', ')}` : `: ${refusedPatch(error).message}`}. The work folder is unchanged.`,
           );
         }
       }
@@ -479,9 +479,9 @@ export class PreviewService {
               snapshot: objects,
             });
           } catch (error) {
-            const conflicts = await sandbox.conflicts();
+            const conflicts = await sandbox.conflicts(error);
             conflict(
-              `Your edits in the work folder conflict with the connected changes${conflicts.length ? `: ${conflicts.join(', ')}` : `: ${gitMessage(error)}`}. The work folder is unchanged.`,
+              `Your edits in the work folder conflict with the connected changes${conflicts.length ? `: ${conflicts.join(', ')}` : `: ${refusedPatch(error).message}`}. The work folder is unchanged.`,
             );
           }
           merged = await sandbox.commit('Warden temporary composition with work folder edits');

@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { lstat, mkdir, mkdtemp, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
-import { DIFF_OUTPUT_ARGS, LONG_GIT_TIMEOUT_MS, listGitWorktrees, runGit, runGitBuffer, runGitWrite, type SnapshotEnv } from './git.js';
+import { DIFF_OUTPUT_ARGS, GitError, LONG_GIT_TIMEOUT_MS, listGitWorktrees, runGit, runGitBuffer, runGitWrite, type SnapshotEnv } from './git.js';
 import type { StateStore } from './state.js';
 import type { DevelopmentChange } from '@warden/shared';
 import { importSharedCommit, isSharedCheckout, sharedRepositoryPath, validatedSharedRepository } from './shared-repository.js';
@@ -81,6 +81,40 @@ export async function patchBetween(cwd: string, from: string, to: string, snapsh
   for (let offset = 0; offset < paths.length; offset += 100)
     parts.push((await runGitBuffer([...args, ...paths.slice(offset, offset + 100).map((file) => `:(literal)${file}`)], { cwd, snapshot })).stdout);
   return Buffer.concat(parts);
+}
+
+const REFUSED_FILE =
+  /^error: (.+): (?:does not exist in index|already exists in index|does not match index|patch does not apply|already exists in working directory|No such file or directory|wrong type)$/;
+const CONFLICTING_FILE = /^Applied patch to '(.+)' with conflicts\.$/;
+// Printed on the way to a result, not as one: a mode-only change has no blob to merge and is applied
+// directly, and a failed hunk is reported again with its file.
+const NOT_A_RESULT = /^error: (?:repository lacks the necessary blob to perform 3-way merge\.|patch failed: .+)$/;
+
+/**
+ * What `git apply --3way` said when it refused a patch as a whole, which applies nothing and so
+ * leaves no file unmerged: the files it refused or found conflicting, and a message for when it
+ * names none. Git prints progress such as "Applied patch to 'a.ts' cleanly." first, so its first
+ * line is not the reason. Any error this does not recognise empties the list in favour of that
+ * error. The list is what Git named before it stopped: it checks every file before writing any, so
+ * a file that would only fail when written is not among them and is reported on the next attempt.
+ * A command that timed out or could not start said nothing reliable and names no file.
+ */
+export function refusedPatch(error: unknown): { files: string[]; message: string } {
+  const lines =
+    error instanceof GitError && error.code === 'git_failed'
+      ? error.stderr
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+      : [];
+  const files = new Set<string>();
+  let other: string | undefined;
+  for (const line of lines) {
+    const file = REFUSED_FILE.exec(line)?.[1] ?? CONFLICTING_FILE.exec(line)?.[1];
+    if (file) files.add(file);
+    else if (/^(?:error|fatal): /.test(line) && !NOT_A_RESULT.test(line)) other ??= line.replace(/^(?:error|fatal): /, '');
+  }
+  return { files: other ? [] : [...files], message: other ?? gitMessage(error) };
 }
 
 /** Server-generated patches only. No shell, no partial/reject application, no automatic stash. */
@@ -254,8 +288,10 @@ export class GitSandbox {
     await this.write(['commit', '--quiet', '--allow-empty', '-m', message]);
     return oid(this.path, 'HEAD');
   }
-  async conflicts() {
-    return (await runGit(['diff', '--name-only', '--diff-filter=U', '-z'], { cwd: this.path })).stdout.split('\0').filter(Boolean);
+  /** The files a failed patch could not be combined in: the ones left unmerged, or else the ones Git named when it refused the patch. */
+  async conflicts(error?: unknown) {
+    const unmerged = (await runGit(['diff', '--name-only', '--diff-filter=U', '-z'], { cwd: this.path })).stdout.split('\0').filter(Boolean);
+    return unmerged.length ? unmerged : refusedPatch(error).files;
   }
   async dispose() {
     const directory = await lstat(this.path).catch((error: NodeJS.ErrnoException) => {

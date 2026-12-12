@@ -223,6 +223,19 @@ describe('shared workflow reads', () => {
     }
   });
 
+  it('names a base branch that was renamed or deleted in primary', { timeout: longGitTimeout }, async () => {
+    const change = await task('worktree');
+    fx.git('switch', '-q', 'main');
+    fx.git('branch', '-qm', 'feature/order', 'feature/renamed');
+    const missing = 'The base branch feature/order no longer exists. Restore it in the primary folder.';
+    expect((await workflow.get()).error).toBe(missing);
+    await expect(workflow.rebaseChecks()).rejects.toMatchObject({ status: 409, code: 'development_branch_missing', message: missing });
+    // Restoring the branch is enough; nothing was recorded about its absence.
+    fx.git('branch', '-qm', 'feature/renamed', 'feature/order');
+    expect((await workflow.get()).error).toBeUndefined();
+    expect((await workflow.rebaseChecks()).checks.map((row) => row.changeId)).toEqual([change.id]);
+  });
+
   it('keeps unsupported attribute lookups uncached even when system attributes are disabled', { timeout: longGitTimeout }, async () => {
     const change = await behind();
     const create = vi.spyOn(GitSandbox, 'create');

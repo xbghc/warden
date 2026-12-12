@@ -406,6 +406,19 @@ describe('requirement development workflow', () => {
     );
   });
 
+  it('names the file when a delivery is refused over a file the base branch deleted too', { timeout: longGitTimeout }, async () => {
+    const a = await task('A');
+    gitAt(a, 'rm', '-q', 'README.md');
+    gitAt(a, 'commit', '-qm', 'Remove README');
+    fx.git('rm', '-q', 'README.md');
+    fx.git('commit', '-qm', 'Remove README in the base branch');
+    const ready = await workflow.ready(a.id);
+    await expect(workflow.prepare(a.id, { sourceHead: ready.submittedHead!, developmentHead: fx.git('rev-parse', 'HEAD').trim() })).rejects.toMatchObject({
+      code: 'delivery_conflict',
+      message: 'The changes conflict with the base branch. Resolve them in the workspace first: README.md',
+    });
+  });
+
   it('delivers only the final clone changes without importing source or trial commits', async () => {
     const clone = await task('Clone task', 'clone');
     await commit(clone);
