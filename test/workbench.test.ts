@@ -854,7 +854,9 @@ describe('saved baseline and preview runtime', () => {
     expect(await file(first.worktree!, 'a.txt')).toBe('three\n');
   });
 
-  it('keeps dependencies across updates and restarts, runs setup on changes, and exposes setup failures and retry output', async () => {
+  it('keeps dependencies across updates and restarts, runs setup on changes, and exposes setup failures and retry output', {
+    timeout: longGitTimeout,
+  }, async () => {
     await fx.write('.gitignore', 'node_modules/\n');
     fx.git('add', '.gitignore');
     fx.git('commit', '-qm', 'Ignore runtime dependencies');
