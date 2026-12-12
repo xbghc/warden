@@ -118,7 +118,10 @@ and the script keeps the inherited locale and pager settings.
 Use the connection switches in the left *Tasks* list to select one or more task workspaces. Warden snapshots their live committed and
 uncommitted changes relative to each workspace's undelivered baseline. It composes them with
 three-way patch application in a temporary worktree of the external shared repository, on top of the
-base branch commit. Only a complete, successful composition reaches the work folder. Primary files,
+base branch commit. A task whose changes do not apply whole is tried again without the paths the
+composition already holds as the task does, so tasks that deleted or moved the same file, or deleted
+a file the base branch deleted too, connect together; the limits of this per-path rule are the same
+as for work folder edits below. Only a complete, successful composition reaches the work folder. Primary files,
 index and HEAD are unchanged by connections, and primary's uncommitted files are not composed.
 
 A snapshot records a nested Git repository the way `git add` does: as a link to its current commit,

@@ -418,6 +418,7 @@ composition. Before the replay, `ls-tree -r` reads the edited paths
 from the composition in the temporary worktree and from the folder's snapshot; a path both hold alike
 is left out of the replayed patch, since Git cannot apply a deletion to a file that is already gone.
 When an edited file name is not UTF-8 or contains U+FFFD, the edits replaced a file with a directory or the reverse, or more than a thousand paths are edited, the whole patch is replayed instead: such a name cannot be passed back to Git, and selecting a path selects everything beneath it.
+A task's patch gets the same treatment only after it failed to apply: `write-tree` records the temporary worktree's index before each task, and after a failure `diff --name-only --no-renames -z` lists the task's changed paths in its workspace against its snapshot store, `ls-tree -r` compares them with that recorded tree, `read-tree --reset -u` and `clean -ffdxq` return the temporary worktree to it, and the patch is applied again without the paths both hold alike. The same exceptions apply, and a patch with no such path fails as before.
 Each task has its own HEAD and index. Primary's files, index, branches and base-branch HEAD are not
 touched.
 

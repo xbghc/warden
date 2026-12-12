@@ -45,6 +45,31 @@ async function treeEntries(cwd: string, tree: string, paths: string[], snapshot?
   return entries;
 }
 
+interface TreeAt {
+  cwd: string;
+  tree: string;
+  snapshot?: SnapshotEnv;
+}
+
+/**
+ * The changed paths that two trees hold differently, or `undefined` when the paths cannot be told
+ * apart one by one. Selecting a path also selects what lies beneath it, so changes that swapped a
+ * file and a directory are not picked apart; that is cautious, some of them could be. A name that
+ * is not UTF-8 does not survive decoding and can be neither looked up nor selected. Beyond a
+ * thousand paths the lookups cost more than they are likely to save.
+ */
+async function unsettled(changed: string[], one: TreeAt, other: TreeAt): Promise<string[] | undefined> {
+  const names = new Set(changed);
+  const nested = (file: string) => file.split('/').some((_part, index) => index > 0 && names.has(file.split('/').slice(0, index).join('/')));
+  if (changed.length > 1000 || changed.some((file) => file.includes('\uFFFD') || nested(file))) return undefined;
+  // The two trees may live in different object stores, so each side lists its own.
+  const [first, second] = await Promise.all([
+    treeEntries(one.cwd, one.tree, changed, one.snapshot),
+    treeEntries(other.cwd, other.tree, changed, other.snapshot),
+  ]);
+  return changed.filter((file) => first.get(file) !== second.get(file));
+}
+
 type Inputs = Awaited<ReturnType<PreviewService['inputs']>>;
 
 /**
@@ -383,15 +408,27 @@ export class PreviewService {
         });
       for (const { change, from, tree } of inputs.sources) {
         await sandbox.fetch(change.worktree, from);
+        // What the composition holds before this task, to return to if its patch fails halfway.
+        const before = (await sandbox.write(['write-tree'])).stdout.trim();
         try {
           const objects = await snapshotObjects(change.worktree, snapshotStore(this.store.file));
           const contentBase = deliveryContentBase(change, from, await deliveredTree(change, head, this.repo.commonRoot));
-          await sandbox.apply(
-            await patchBetween(change.worktree, contentBase, tree, objects),
-            true,
-            true,
-            contentBase !== from ? { cwd: change.worktree, snapshot: objects } : undefined,
-          );
+          const source = contentBase !== from ? { cwd: change.worktree, snapshot: objects } : undefined;
+          try {
+            await sandbox.apply(await patchBetween(change.worktree, contentBase, tree, objects), true, true, source);
+          } catch (error) {
+            // A path the composition already holds as the task does has nothing to combine, such as
+            // a file that another task or the base branch deleted as well: Git refuses to apply a
+            // deletion to a file already gone. Only a failed patch is picked apart, so a task that
+            // combines whole costs one `write-tree` and no other extra read.
+            const listed = await runGit(['diff', '--name-only', '--no-renames', '-z', contentBase, tree, '--'], { cwd: change.worktree, snapshot: objects });
+            const changed = listed.stdout.split('\0').filter(Boolean);
+            const open = await unsettled(changed, { cwd: sandbox.path, tree: before }, { cwd: change.worktree, tree, snapshot: objects });
+            if (!open || open.length === changed.length) throw error;
+            await sandbox.write(['read-tree', '--reset', '-u', before]);
+            await sandbox.write(['clean', '-ffdxq']);
+            if (open.length) await sandbox.apply(await patchBetween(change.worktree, contentBase, tree, objects, open), true, true, source);
+          }
         } catch (error) {
           const conflicts = await sandbox.conflicts();
           conflict(
@@ -432,20 +469,9 @@ export class PreviewService {
         // as a file that a task or the base branch deleted as well. Git refuses to apply a deletion
         // to a file already gone.
         const edited = [...(await folder.differing(previous.tree!, from))];
-        // Selecting a path also selects what lies beneath it, so edits that swapped a file and a
-        // directory are not picked apart; that is cautious, some of them could be. A name that is
-        // not UTF-8 does not survive decoding and can be neither looked up nor selected. Beyond a
-        // thousand paths the lookups cost more than they are likely to save. In each case the whole
-        // patch, which stays bytes, is replayed, as it always was.
-        const names = new Set(edited);
-        const nested = (file: string) => file.split('/').some((_part, index) => index > 0 && names.has(file.split('/').slice(0, index).join('/')));
-        const exact = edited.length <= 1000 && !edited.some((file) => file.includes('\uFFFD') || nested(file));
-        let open = edited;
-        if (exact) {
-          // The composition lives in the sandbox and the folder's content in its snapshot store, so each side lists its own tree.
-          const [composed, saved] = await Promise.all([treeEntries(sandbox.path, tree, edited), treeEntries(folder.path, from, edited, objects)]);
-          open = edited.filter((file) => composed.get(file) !== saved.get(file));
-        }
+        // Edits that cannot be told apart path by path are replayed whole, as they always were;
+        // the whole patch stays bytes.
+        const open = (await unsettled(edited, { cwd: sandbox.path, tree }, { cwd: folder.path, tree: from, snapshot: objects })) ?? edited;
         if (open.length) {
           try {
             await sandbox.apply(await patchBetween(folder.path, previous.tree!, from, objects, open.length < edited.length ? open : undefined), true, true, {

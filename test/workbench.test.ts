@@ -537,6 +537,93 @@ describe('persistent independent preview connections', () => {
   });
 });
 
+describe('connecting tasks that removed the same file', () => {
+  const exists = (root: string, name: string) =>
+    file(root, name).then(
+      () => true,
+      () => false,
+    );
+  async function remove(c: DevelopmentChange, name: string) {
+    fx.git('-C', c.worktree, 'rm', '-q', '--', name);
+    fx.git('-C', c.worktree, 'commit', '-qm', `Remove ${name}`);
+  }
+
+  it('connects two tasks that deleted the same file and keeps the rest of each', { timeout: longGitTimeout }, async () => {
+    const a = await task('A');
+    const b = await task('B');
+    await remove(a, 'README.md');
+    await remove(b, 'README.md');
+    await edit(b, 'src/b.ts', 'export const b = 20;\n', true);
+    await edit(b, 'unsaved.txt', 'Unsaved in B\n');
+    expect(await preview.set([a.id, b.id])).toMatchObject({ status: 'current', syncStatus: 'synced', connectedIds: [a.id, b.id] });
+    const folder = (await preview.get()).worktree!;
+    expect(await exists(folder, 'README.md')).toBe(false);
+    expect(await file(folder, 'src/b.ts')).toBe('export const b = 20;\n');
+    expect(await file(folder, 'unsaved.txt')).toBe('Unsaved in B\n');
+    // Either task alone still removes the file; without both it comes back.
+    expect(await preview.set([a.id])).toMatchObject({ status: 'current', syncStatus: 'synced' });
+    expect(await exists(folder, 'README.md')).toBe(false);
+    expect(await file(folder, 'src/b.ts')).toBe('export const b = 2;\n');
+    await preview.set([]);
+    expect(await file(folder, 'README.md')).toBe('# fixture\n');
+  });
+
+  it('connects a task whose deleted file the base branch deleted as well', { timeout: longGitTimeout }, async () => {
+    const a = await task('A');
+    await remove(a, 'README.md');
+    await edit(a, 'src/b.ts', 'export const b = 30;\n', true);
+    fx.git('rm', '-q', '--', 'README.md');
+    fx.git('commit', '-qm', 'Remove README in the base branch');
+    expect(await preview.set([a.id])).toMatchObject({ status: 'current', syncStatus: 'synced' });
+    const folder = (await preview.get()).worktree!;
+    expect(await exists(folder, 'README.md')).toBe(false);
+    expect(await file(folder, 'src/b.ts')).toBe('export const b = 30;\n');
+  });
+
+  it('keeps a connected task synced when the base branch deletes the file it deleted', { timeout: longGitTimeout }, async () => {
+    const a = await task('A');
+    await remove(a, 'README.md');
+    await preview.set([a.id]);
+    fx.git('rm', '-q', '--', 'README.md');
+    fx.git('commit', '-qm', 'Remove README in the base branch');
+    expect(await preview.refresh()).toMatchObject({ status: 'current', syncStatus: 'synced', connectedIds: [a.id] });
+    expect(await exists((await preview.get()).worktree!, 'README.md')).toBe(false);
+  });
+
+  it('connects two tasks that moved the same file to the same place', { timeout: longGitTimeout }, async () => {
+    const a = await task('A');
+    const b = await task('B');
+    for (const c of [a, b]) {
+      fx.git('-C', c.worktree, 'mv', 'README.md', 'docs.md');
+      fx.git('-C', c.worktree, 'commit', '-qm', 'Move README');
+    }
+    expect(await preview.set([a.id, b.id])).toMatchObject({ status: 'current', syncStatus: 'synced' });
+    const folder = (await preview.get()).worktree!;
+    expect(await exists(folder, 'README.md')).toBe(false);
+    expect(await file(folder, 'docs.md')).toBe('# fixture\n');
+  });
+
+  it('still refuses a task that changed a file another task deleted, and leaves the folder alone', { timeout: longGitTimeout }, async () => {
+    const a = await task('A');
+    const b = await task('B');
+    await remove(a, 'README.md');
+    await remove(a, 'src/b.ts');
+    await remove(b, 'src/b.ts');
+    await edit(b, 'README.md', '# changed\n', true);
+    await preview.set([a.id]);
+    const folder = (await preview.get()).worktree!;
+    await expect(preview.set([a.id, b.id])).rejects.toMatchObject({ status: 409, code: 'preview_conflict' });
+    expect(await preview.get()).toMatchObject({ connectedIds: [a.id] });
+    expect(await exists(folder, 'README.md')).toBe(false);
+    expect(await exists(folder, 'src/b.ts')).toBe(false);
+    // The refused attempt left nothing behind: the other order is refused the same way, and each task connects alone.
+    await expect(preview.set([b.id, a.id])).rejects.toMatchObject({ code: 'preview_conflict' });
+    expect(await preview.set([b.id])).toMatchObject({ status: 'current', syncStatus: 'synced' });
+    expect(await file(folder, 'README.md')).toBe('# changed\n');
+    expect(await exists(folder, 'src/b.ts')).toBe(false);
+  });
+});
+
 describe('saved baseline and preview runtime', () => {
   it('composes from the base branch commit and leaves uncommitted primary files out and untouched', async () => {
     const a = await task('A');
