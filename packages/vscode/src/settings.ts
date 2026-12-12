@@ -154,20 +154,29 @@ export class Settings implements vscode.TreeDataProvider<SettingsNode>, vscode.D
         agent.children.push(this.row('disconnect', 'Disconnect ACP', 'debug-disconnect', 'warden.cancelAgentCheck'));
     }
     agent.children.push(this.processGroup());
-    agent.children.push(
-      this.row('preset', configuration.status === 'invalid' ? 'Fix Agent Configuration' : 'Choose Agent Preset', 'list-selection', 'warden.chooseAgentPreset'),
-      this.row('profiles', 'Agent Profiles', 'settings-gear', 'workbench.action.openSettings', ['warden.acpAgents']),
-      this.row('example', 'Custom Agent Example', 'file-code', 'vscode.open', [vscode.Uri.joinPath(this.extensionUri, 'examples', 'acp-agents.jsonc')]),
-    );
-    const help = this.row('guide', 'ACP Setup Guide', 'book');
-    help.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
-    help.children = [
-      this.row('codex-guide', 'Codex ACP Adapter', 'link-external', 'vscode.open', [vscode.Uri.parse('https://github.com/agentclientprotocol/codex-acp')]),
-      this.row('opencode-guide', 'OpenCode ACP Guide', 'link-external', 'vscode.open', [vscode.Uri.parse('https://docs.opencode.ai/docs/acp/')]),
-    ];
-    help.tooltip =
-      'Install and authenticate on the workspace host, then choose a preset. Use User or Remote User settings for custom agents, arguments and environment variables. On Windows, use a native .exe or configure an explicit launcher.';
-    agent.children.push(help);
+    // Configuration is done once. While the agent is connected only its connection is shown;
+    // Disconnect ACP brings the configuration rows back.
+    if (readiness.status !== 'ready') {
+      agent.children.push(
+        this.row(
+          'preset',
+          configuration.status === 'invalid' ? 'Fix Agent Configuration' : 'Choose Agent Preset',
+          'list-selection',
+          'warden.chooseAgentPreset',
+        ),
+        this.row('profiles', 'Agent Profiles', 'settings-gear', 'workbench.action.openSettings', ['warden.acpAgents']),
+        this.row('example', 'Custom Agent Example', 'file-code', 'vscode.open', [vscode.Uri.joinPath(this.extensionUri, 'examples', 'acp-agents.jsonc')]),
+      );
+      const help = this.row('guide', 'ACP Setup Guide', 'book');
+      help.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
+      help.children = [
+        this.row('codex-guide', 'Codex ACP Adapter', 'link-external', 'vscode.open', [vscode.Uri.parse('https://github.com/agentclientprotocol/codex-acp')]),
+        this.row('opencode-guide', 'OpenCode ACP Guide', 'link-external', 'vscode.open', [vscode.Uri.parse('https://docs.opencode.ai/docs/acp/')]),
+      ];
+      help.tooltip =
+        'Install and authenticate on the workspace host, then choose a preset. Use User or Remote User settings for custom agents, arguments and environment variables. On Windows, use a native .exe or configure an explicit launcher.';
+      agent.children.push(help);
+    }
     const roots = [agent];
     if (!configured || readiness.status !== 'ready' || !model.repository || !model.workflow) return roots;
     const scripts = this.row('scripts', 'Scripts', 'terminal');

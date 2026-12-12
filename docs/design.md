@@ -254,6 +254,11 @@ The integration must send messages to a session bound to its assigned task works
 process ownership are implementation choices; an external chat window alone does not establish those
 capabilities. Task conversations remain workspace-bound independently of the startup connection.
 
+Agent configuration is done once, so Settings shows it only while no agent is connected: **Choose
+Agent Preset**, **Agent Profiles**, **Custom Agent Example** and **ACP Setup Guide** are hidden while the
+connection is ready, leaving the connection, **Reconnect ACP**, **Disconnect ACP** and Agent Processes.
+**Disconnect ACP** brings them back, as does a failed or missing connection.
+
 In Settings, **Choose Agent Preset** uses a native preset picker. Each preset appears once and has
 one stable profile ID. Codex and OpenCode choices show their actual ACP commands and installation
 requirements. A second native input confirms the executable; Enter saves the profile and Escape
