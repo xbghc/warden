@@ -225,6 +225,8 @@ exports.checkAgentSetup = async (workbench, extension, fixture, eventually) => {
       (await workbench.sidebar.getChildren()).map((node) => node.kind),
       hasBranch ? taskIds.map(() => 'task') : [],
     );
+    const acpRows = () => workbench.settings.getChildren(workbench.settings.getChildren()[0]).map((node) => node.id);
+    assert.deepEqual(acpRows(), ['connection', 'connect', 'disconnect', 'agent-processes'], 'a connected agent shows its connection, not its configuration');
     await screenshot(hasBranch ? 'verified-with-saved-work' : 'verified-before-branch');
 
     const events = async () => (await fs.readFile(`${fixture.journal}.check`, 'utf8')).trim().split('\n').map(JSON.parse);
@@ -233,6 +235,11 @@ exports.checkAgentSetup = async (workbench, extension, fixture, eventually) => {
     process.kill(connectedPid, 'SIGTERM');
     await eventually(() => workbench.model('settings').agentReadiness.status === 'error');
     await gate([]);
+    assert.deepEqual(
+      acpRows().filter((id) => ['preset', 'profiles', 'example', 'guide'].includes(id)),
+      ['preset', 'profiles', 'example', 'guide'],
+      'configuration rows return once the agent is no longer connected',
+    );
     assert.deepEqual(
       workbench.settings.getChildren().map((node) => node.id),
       ['acp'],

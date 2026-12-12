@@ -106,7 +106,8 @@ requires messaging and task-workspace binding, not ACP or ownership of the agent
 integrations must implement and verify those capabilities before they can unlock the workbench.
 
 Use **Configure ACP** to reveal the native **Settings** view below Workbench and expand its ACP section,
-including when it was previously collapsed or hidden. **Choose Agent Preset** opens the
+including when it was previously collapsed or hidden. The configuration rows below appear while no
+agent is connected; once one is, use **Disconnect ACP** to change the configuration. **Choose Agent Preset** opens the
 native Codex/OpenCode picker. Each preset has one stable profile ID; selecting an existing preset
 opens its settings without adding a duplicate. Saving connects automatically, using the new preset.
 At startup Warden uses the last successfully selected profile when available, otherwise the first
