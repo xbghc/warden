@@ -1,6 +1,7 @@
 import type { DevelopmentChange, PreviewResponse, ReviewState, WorkFolderChanges } from '@warden/shared';
 import { snapshotCheckout, snapshotObjects, snapshotStore } from './snapshots.js';
-import { WorkFolder, workFolderPath } from './work-folder.js';
+import { ObstructedError, WorkFolder, workFolderPath } from './work-folder.js';
+import { lstat } from 'node:fs/promises';
 import { badRequest, WardenError } from './errors.js';
 import { runGit, type SnapshotEnv } from './git.js';
 import { mirrorLocalSetup } from './clones.js';
@@ -80,6 +81,8 @@ export class PreviewService {
   private observed?: { key: string; since: number };
   /** Inputs whose automatic composition already failed; only new inputs or a request retry them. */
   private rejected?: string;
+  /** Inputs refused over an ignored file, which no input records: retried once that file is gone. */
+  private obstructed?: { key: string; file: string };
   constructor(
     private repo: RepoContext,
     private store: StateStore,
@@ -101,6 +104,7 @@ export class PreviewService {
       throw badRequest('Invalid work folder connection list.');
     return this.store.withRepositoryLock(async () => {
       this.rejected = undefined;
+      this.obstructed = undefined;
       try {
         return await this.compose(ids);
       } catch (error) {
@@ -128,6 +132,7 @@ export class PreviewService {
   refresh() {
     return this.store.withRepositoryLock(() => {
       this.rejected = undefined;
+      this.obstructed = undefined;
       return this.refreshLocked();
     });
   }
@@ -197,6 +202,14 @@ export class PreviewService {
         // The same sources, base commit and folder content would fail the same way. Retrying each
         // second would rebuild a whole worktree and hold the repository lock for nothing.
         if (key === this.rejected) return;
+        if (this.obstructed?.key === key) {
+          const standing = await lstat(this.obstructed.file).then(
+            () => true,
+            () => false,
+          );
+          if (standing) return;
+          this.obstructed = undefined;
+        }
         const unchanged =
           saved.developmentBranch === state.workflow?.developmentBranch &&
           saved.developmentHead === inputs.head &&
@@ -219,6 +232,7 @@ export class PreviewService {
         // Busy checkouts and locks clear without changing any observed input, so only failures
         // decided by content are remembered.
         if (key && error instanceof WardenError && ['preview_conflict', 'preview_interrupted', 'git_failed'].includes(error.code ?? '')) this.rejected = key;
+        if (key && error instanceof ObstructedError) this.obstructed = { key, file: error.file };
         await this.failed(error);
       }
     });
@@ -517,6 +531,7 @@ export class PreviewService {
       // since its snapshot would not be in `merged`; the next tick starts over from it.
       await folder.fetch(sandbox.path, merged);
       if ((await folder.snapshot()) !== from) conflict('The work folder changed while its update was prepared. It will be retried.', 'preview_source_busy');
+      await folder.assertPublishable(from, mergedTree);
       await this.store.update((s) => {
         s.connectionPreview = { ...previous!, pending: { from, merged, mergedTree, tree, sandbox: sandbox.path, snapshot, response } };
       });

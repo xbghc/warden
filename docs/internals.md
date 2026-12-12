@@ -433,7 +433,15 @@ HEAD reflog does not keep old compositions alive. It never resets or cleans the 
 `connectionPreview.directory` identifies the work folder. The record journals the folder content the
 update started from, the merged tree and the temporary worktree before any file is written, after the
 objects have been fetched. Recovery writes the remaining paths when each still holds its previous or
-merged content; any other content blocks the update for manual repair. A finished update disposes its
+merged content; any other content blocks the update for manual repair. A removed path that lies
+above or beneath a path the update writes (a file replaced by a directory, or a directory by a file) is
+deleted before the checkout; the other removed paths follow it, so a directory whose files were all
+renamed is never removed. Before the journal is written, and again before any write, Warden lists each
+directory that the update replaces with a file: when it holds anything the update does not itself
+remove, which can only be an ignored file that no snapshot records, the update is refused with
+`preview_obstructed` and the folder is left as it is. Automatic updates do not compose the same inputs
+again while that file still exists; an update that was already journaled is retried on each tick, which
+reads the folder and writes nothing. A finished update disposes its
 temporary worktree. The shared bare repository is persistent and is not removed with an operation
 worktree. A preview that an earlier version kept in the data directory is discarded and replaced.
 Initial conflicts preserve the previous selection; later failures expose stale status. Content hashes

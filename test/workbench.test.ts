@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { DevelopmentChange } from '@warden/shared';
 import { parseWorkbenchAction, taskReview } from '@warden/shared';
@@ -588,6 +588,84 @@ describe('connecting tasks that removed the same file', () => {
     fx.git('commit', '-qm', 'Remove README in the base branch');
     expect(await preview.refresh()).toMatchObject({ status: 'current', syncStatus: 'synced', connectedIds: [a.id] });
     expect(await exists((await preview.get()).worktree!, 'README.md')).toBe(false);
+  });
+
+  it('connects and disconnects a task that replaced a file with a directory', { timeout: longGitTimeout }, async () => {
+    const a = await task('A');
+    fx.git('-C', a.worktree, 'rm', '-q', '--', 'README.md');
+    await mkdir(path.join(a.worktree, 'README.md'));
+    await edit(a, 'README.md/inner.txt', 'inner\n', true);
+    expect(await preview.set([a.id])).toMatchObject({ status: 'current', syncStatus: 'synced', connectedIds: [a.id] });
+    const folder = (await preview.get()).worktree!;
+    expect(await file(folder, 'README.md/inner.txt')).toBe('inner\n');
+    expect(await preview.set([])).toMatchObject({ status: 'disconnected', connectedIds: [] });
+    expect(await file(folder, 'README.md')).toBe('# fixture\n');
+  });
+
+  it('connects and disconnects a task that replaced a directory with a file', { timeout: longGitTimeout }, async () => {
+    const a = await task('A');
+    fx.git('-C', a.worktree, 'rm', '-qr', '--', 'src');
+    await edit(a, 'src', 'now a file\n', true);
+    expect(await preview.set([a.id])).toMatchObject({ status: 'current', syncStatus: 'synced', connectedIds: [a.id] });
+    const folder = (await preview.get()).worktree!;
+    expect(await file(folder, 'src')).toBe('now a file\n');
+    expect(await preview.set([])).toMatchObject({ status: 'disconnected', connectedIds: [] });
+    expect(await file(folder, 'src/b.ts')).toBe('export const b = 2;\n');
+  });
+
+  it('keeps a directory whose only file a task renamed', { timeout: longGitTimeout }, async () => {
+    const a = await task('A');
+    const folder = (await preview.set([])).worktree!;
+    const before = (await stat(path.join(folder, 'src/util'))).ino;
+    fx.git('-C', a.worktree, 'mv', 'src/util/c.ts', 'src/util/d.ts');
+    fx.git('-C', a.worktree, 'commit', '-qm', 'Rename c');
+    expect(await preview.set([a.id])).toMatchObject({ status: 'current', syncStatus: 'synced' });
+    expect(await exists(folder, 'src/util/c.ts')).toBe(false);
+    expect(await exists(folder, 'src/util/d.ts')).toBe(true);
+    // A terminal or a watcher inside the directory would lose it if it were removed and recreated.
+    expect((await stat(path.join(folder, 'src/util'))).ino).toBe(before);
+  });
+
+  it('refuses to replace a directory that holds an ignored file, and leaves the folder alone', { timeout: longGitTimeout }, async () => {
+    const a = await task('A');
+    const folder = (await preview.set([])).worktree!;
+    await writeFile(path.join(fx.root, '.git', 'info', 'exclude'), '*.secret\n');
+    await writeFile(path.join(folder, 'src', 'keys.secret'), 'mine\n');
+    fx.git('-C', a.worktree, 'rm', '-qr', '--', 'src');
+    await edit(a, 'src', 'now a file\n', true);
+    await expect(preview.set([a.id])).rejects.toMatchObject({
+      code: 'preview_obstructed',
+      message:
+        'This update replaces the directory src with a file, and the work folder still holds src/keys.secret there. Move it out of the work folder and retry.',
+    });
+    expect(await file(folder, 'src/keys.secret')).toBe('mine\n');
+    expect(await file(folder, 'src/b.ts')).toBe('export const b = 2;\n');
+    expect(await preview.get()).toMatchObject({ connectedIds: [] });
+    // Refused before the journal: nothing is left for recovery to retry.
+    expect((await store.load()).connectionPreview?.pending).toBeUndefined();
+    // Once the file is out of the way the same connection goes through.
+    await rm(path.join(folder, 'src', 'keys.secret'));
+    expect(await preview.set([a.id])).toMatchObject({ status: 'current', syncStatus: 'synced', connectedIds: [a.id] });
+    expect(await file(folder, 'src')).toBe('now a file\n');
+  });
+
+  it('composes once while an ignored file obstructs an automatic update, and again once it is gone', { timeout: longGitTimeout }, async () => {
+    const a = await task('A');
+    const folder = (await preview.set([a.id])).worktree!;
+    await writeFile(path.join(fx.root, '.git', 'info', 'exclude'), '*.secret\n');
+    await writeFile(path.join(folder, 'src', 'keys.secret'), 'mine\n');
+    fx.git('-C', a.worktree, 'rm', '-qr', '--', 'src');
+    await edit(a, 'src', 'now a file\n', true);
+    const ticking = new PreviewService(await resolveRepo(fx.root), store, 0);
+    const compose = vi.spyOn(ticking as unknown as { compose(): Promise<unknown> }, 'compose');
+    for (let round = 0; round < 5; round++) await ticking.tick();
+    expect(compose).toHaveBeenCalledTimes(1);
+    expect(await ticking.get()).toMatchObject({ status: 'stale', syncStatus: 'error', message: expect.stringContaining('src/keys.secret') });
+    expect(await file(folder, 'src/keys.secret')).toBe('mine\n');
+    await rm(path.join(folder, 'src', 'keys.secret'));
+    for (let round = 0; round < 3; round++) await ticking.tick();
+    expect(await ticking.get()).toMatchObject({ status: 'current', syncStatus: 'synced' });
+    expect(await file(folder, 'src')).toBe('now a file\n');
   });
 
   it('connects two tasks that moved the same file to the same place', { timeout: longGitTimeout }, async () => {

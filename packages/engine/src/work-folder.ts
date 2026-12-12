@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { lstat, mkdir, realpath, rm, rmdir, stat } from 'node:fs/promises';
+import { lstat, mkdir, opendir, realpath, rm, rmdir, stat } from 'node:fs/promises';
 import { WardenError } from './errors.js';
 import { LONG_GIT_TIMEOUT_MS, runGit, runGitWrite, type SnapshotEnv } from './git.js';
 import { snapshotObjects, snapshotStore, snapshotWorktree } from './snapshots.js';
@@ -7,6 +7,23 @@ import { snapshotObjects, snapshotStore, snapshotWorktree } from './snapshots.js
 /** The folder the user works in: `<primary>-work`, beside the task workspaces. */
 export function workFolderPath(primary: string): string {
   return `${primary}-work`;
+}
+
+/** Every directory above a repository path, nearest first. */
+function ancestors(file: string): string[] {
+  const found: string[] = [];
+  for (let end = file.lastIndexOf('/'); end > 0; end = file.lastIndexOf('/', end - 1)) found.push(file.slice(0, end));
+  return found;
+}
+
+/** An ignored file stands where an update has to write. `file` is its absolute path. */
+export class ObstructedError extends WardenError {
+  constructor(
+    message: string,
+    readonly file: string,
+  ) {
+    super(409, message, 'preview_obstructed');
+  }
 }
 
 function interrupted(): never {
@@ -116,18 +133,72 @@ export class WorkFolder {
       const remaining = [...changed].filter((file) => offMerged.has(file));
       if (remaining.some((file) => offFrom.has(file))) interrupted();
       await this.clearStaleIndexLock();
-      const kept = new Set(
-        (await runGit(['ls-tree', '-r', '--name-only', '-z', mergedTree, '--', ...remaining.map((file) => `:(literal)${file}`)], { cwd: this.path })).stdout
-          .split('\0')
-          .filter(Boolean),
-      );
-      const present = remaining.filter((file) => kept.has(file));
+      const { present, removed } = await this.split(remaining, mergedTree);
+      await this.assertReplaceable(present, removed);
+      // A composition that replaced a file with a directory, or a directory with a file, removes
+      // one path and adds another beneath or above it. Those removals come first: written first,
+      // the new path would already stand where the old one is removed. The others follow the
+      // checkout, so a directory whose files were all renamed is never emptied and removed.
+      const added = new Set(present);
+      const above = new Set(present.flatMap(ancestors));
+      const inTheWay = removed.filter((file) => above.has(file) || ancestors(file).some((directory) => added.has(directory)));
+      const blocking = new Set(inTheWay);
+      for (const file of inTheWay) await this.remove(file);
       for (let offset = 0; offset < present.length; offset += 200)
         await this.write(['checkout', '--quiet', merged, '--', ...present.slice(offset, offset + 200).map((file) => `:(literal)${file}`)]);
-      for (const file of remaining) if (!kept.has(file)) await this.remove(file);
+      for (const file of removed) if (!blocking.has(file)) await this.remove(file);
       // Other paths may have been edited meanwhile and are the user's; the written ones must match.
       const written = await this.differing(await this.snapshot(), mergedTree);
       if ([...changed].some((file) => written.has(file))) interrupted();
+    }
+  }
+
+  /**
+   * Refuses an update that replaces a directory with a file while the directory holds files no
+   * snapshot records: `publish` could not write it without deleting them. Call it before
+   * journaling the update, while the folder still holds `from`.
+   */
+  async assertPublishable(from: string, mergedTree: string) {
+    const { present, removed } = await this.split([...(await this.differing(from, mergedTree))], mergedTree);
+    await this.assertReplaceable(present, removed);
+  }
+
+  /** The paths `mergedTree` holds, to check out, and those it does not, to remove. */
+  private async split(files: string[], mergedTree: string) {
+    const kept = new Set<string>();
+    for (let offset = 0; offset < files.length; offset += 200) {
+      const listed = await runGit(
+        ['ls-tree', '-r', '--name-only', '-z', mergedTree, '--', ...files.slice(offset, offset + 200).map((file) => `:(literal)${file}`)],
+        {
+          cwd: this.path,
+        },
+      );
+      for (const file of listed.stdout.split('\0')) if (file) kept.add(file);
+    }
+    return { present: files.filter((file) => kept.has(file)), removed: files.filter((file) => !kept.has(file)) };
+  }
+
+  /**
+   * Checking out a file where a directory stands makes Git delete the whole directory. Its saved
+   * files are in the snapshot and are removed by the update itself; anything else there is an
+   * ignored file, which no snapshot records and the user never agreed to lose.
+   */
+  private async assertReplaceable(present: string[], removed: string[]) {
+    const leaving = new Set(removed);
+    for (const file of present) {
+      const target = path.join(this.path, file);
+      const info = await lstat(target).catch(() => undefined);
+      if (!info?.isDirectory()) continue;
+      const directory = await opendir(target, { recursive: true });
+      for await (const entry of directory) {
+        if (entry.isDirectory()) continue;
+        const inside = path.relative(this.path, path.join(entry.parentPath, entry.name)).split(path.sep).join('/');
+        if (leaving.has(inside)) continue;
+        throw new ObstructedError(
+          `This update replaces the directory ${file} with a file, and the work folder still holds ${inside} there. Move it out of the work folder and retry.`,
+          path.join(entry.parentPath, entry.name),
+        );
+      }
     }
   }
 
