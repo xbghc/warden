@@ -123,6 +123,106 @@ describe('shared workflow reads', () => {
     expect(response.workflow!.changes.find((row) => row.id === change.id)!.base).toBe(base);
   });
 
+  it('reads only the reviewed workspace status when reviewing a task', { timeout: longGitTimeout }, async () => {
+    const [reviewed, second] = [await task('worktree'), await task('clone'), await task('shared')] as const;
+    fx.git('-C', reviewed.worktree, 'config', 'user.name', 'Fixture');
+    fx.git('-C', reviewed.worktree, 'config', 'user.email', 'fixture@example.com');
+    await commit(reviewed.worktree, 'reviewed.txt', 'Task change\n');
+    await writeFile(path.join(second.worktree, 'other.txt'), 'Unsaved elsewhere\n');
+    await writeFile(path.join(fx.root, 'primary.txt'), 'Unsaved in primary\n');
+    const statuses = async (id: string) => {
+      const reads = vi.spyOn(git, 'runGitBuffer');
+      const review = await workflow.review(id);
+      const read = reads.mock.calls.filter(([args]) => args[0] === 'status').map(([, options]) => options.cwd);
+      reads.mockRestore();
+      return { review, read };
+    };
+    // A committed, clean workspace is reviewed as a range; no other checkout decides anything about it.
+    const clean = await statuses(reviewed.id);
+    expect(clean.read).toEqual([reviewed.worktree]);
+    expect(clean.review).toMatchObject({ changeId: reviewed.id, sourceHead: fx.git('-C', reviewed.worktree, 'rev-parse', 'HEAD').trim() });
+    expect(clean.review!.sourceTree).toBeUndefined();
+
+    // Unsaved files are reviewed as a snapshot, guarded by a second status read of the same workspace.
+    await writeFile(path.join(reviewed.worktree, 'reviewed.txt'), 'Unsaved task change\n');
+    const dirty = await statuses(reviewed.id);
+    expect(new Set(dirty.read)).toEqual(new Set([reviewed.worktree]));
+    expect(dirty.review!.sourceTree).toMatch(/^[0-9a-f]{40,64}$/);
+    expect(dirty.review!.targetKey).toContain('snapshot');
+
+    const other = await statuses(second.id);
+    expect(new Set(other.read)).toEqual(new Set([second.worktree]));
+    expect(other.review!.sourceTree).toMatch(/^[0-9a-f]{40,64}$/);
+  });
+
+  it('refuses a review when the workspace commits between the listing and its status read', { timeout: longGitTimeout }, async () => {
+    for (const kind of ['worktree', 'clone', 'shared'] as const) {
+      const change = await task(kind);
+      fx.git('-C', change.worktree, 'config', 'user.name', 'Fixture');
+      fx.git('-C', change.worktree, 'config', 'user.email', 'fixture@example.com');
+      await writeFile(path.join(change.worktree, 'agent.txt'), 'Agent work\n');
+      const get = workflow.get.bind(workflow);
+      const racing = vi.spyOn(workflow, 'get').mockImplementation(async (inventory) => {
+        await inventory;
+        await commit(change.worktree, 'agent.txt', 'Agent work\n');
+        return get(inventory);
+      });
+      await expect(workflow.review(change.id)).rejects.toMatchObject({ code: 'review_changed' });
+      racing.mockRestore();
+      // The next read lists the new HEAD and reviews the commit.
+      expect(await workflow.review(change.id)).toMatchObject({ sourceHead: fx.git('-C', change.worktree, 'rev-parse', 'HEAD').trim() });
+    }
+  });
+
+  it('refuses a review when the workspace switches branches between the listing and its status read', { timeout: longGitTimeout }, async () => {
+    for (const kind of ['worktree', 'clone', 'shared'] as const) {
+      const change = await task(kind);
+      const get = workflow.get.bind(workflow);
+      const racing = vi.spyOn(workflow, 'get').mockImplementation(async (inventory) => {
+        await inventory;
+        fx.git('-C', change.worktree, 'switch', '-qc', `elsewhere-${kind}`);
+        return get(inventory);
+      });
+      await expect(workflow.review(change.id)).rejects.toMatchObject({ code: 'review_changed' });
+      racing.mockRestore();
+      // Listed on another branch, the workspace is reviewed from its base without a HEAD.
+      const moved = await workflow.review(change.id);
+      expect(moved!.sourceHead).toBeUndefined();
+      expect(moved!.targetKey).toContain(':base:');
+    }
+  });
+
+  it('reviews a workspace whose HEAD names a ref outside refs/heads from its base', { timeout: longGitTimeout }, async () => {
+    for (const kind of ['worktree', 'clone', 'shared'] as const) {
+      const change = await task(kind);
+      fx.git('-C', change.worktree, 'tag', `mark-${kind}`);
+      fx.git('-C', change.worktree, 'symbolic-ref', 'HEAD', `refs/tags/mark-${kind}`);
+      const review = await workflow.review(change.id);
+      expect(review!.sourceHead).toBeUndefined();
+      expect(review!.targetKey).toContain(':base:');
+    }
+  });
+
+  it('reviews an unborn task branch and a replaced workspace directory without refusing', { timeout: longGitTimeout }, async () => {
+    for (const kind of ['worktree', 'shared'] as const) {
+      // Git lists an unborn HEAD as zeros and status reports none; the two reads still agree.
+      const unborn = await task(kind);
+      fx.git('-C', unborn.worktree, 'update-ref', '-d', `refs/heads/${unborn.branch}`);
+      fx.git('-C', unborn.worktree, 'read-tree', '--empty');
+      fx.git('-C', unborn.worktree, 'clean', '-fdxq');
+      await expect(workflow.review(unborn.id)).resolves.toMatchObject({ changeId: unborn.id });
+
+      // Another repository on a branch of the same name is not compared with the listing.
+      const replaced = await task(kind);
+      await rm(replaced.worktree, { recursive: true, force: true });
+      await mkdir(replaced.worktree);
+      fx.git('-C', replaced.worktree, 'init', '-q', '-b', replaced.branch);
+      const review = await workflow.review(replaced.id);
+      expect(review!.sourceHead).toBeUndefined();
+      expect(review!.targetKey).toContain(':base:');
+    }
+  });
+
   it('keeps unsupported attribute lookups uncached even when system attributes are disabled', { timeout: longGitTimeout }, async () => {
     const change = await behind();
     const create = vi.spyOn(GitSandbox, 'create');

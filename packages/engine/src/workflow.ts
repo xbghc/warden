@@ -111,7 +111,7 @@ export class WorkflowService {
     private store: StateStore,
   ) {}
 
-  async get(inventory?: Promise<WorktreeDetail[]>): Promise<WorkflowResponse> {
+  async get(inventory?: Promise<CheckoutIdentity[]>): Promise<WorkflowResponse> {
     const state = await this.store.load();
     const workflow = state.workflow ?? null;
     const legacyTodos = state.todos;
@@ -160,12 +160,34 @@ export class WorkflowService {
 
   /** Pin saved content without changing the task's files, real index or branch. */
   async review(id: string) {
-    const inventory = listWorktreesDetailed(this.repo);
+    // `git status` reads a whole working tree, and only the reviewed workspace's status decides
+    // anything here: list the checkouts without it and ask this one workspace.
+    const inventory = listCheckoutIdentities(this.repo);
     const data = await this.get(inventory);
-    const checkouts = await inventory;
+    const identities = await inventory;
     const task = data.workflow?.changes.find((row) => row.id === id);
     if (!task?.worktree || task.deletion || task.developmentBranch !== data.workflow?.developmentBranch) return undefined;
-    const checkout = checkouts.find((row) => row.path === task.worktree);
+    const identity = identities.find((row) => row.path === task.worktree);
+    const state = identity && !identity.prunable && !identity.bare ? await readWorktreeState(identity.path).catch(() => undefined) : undefined;
+    // The listing and the status are two reads. A commit or a branch switch between them would pair
+    // the listed HEAD with the status of another one, and a clean status is reviewed without a snapshot.
+    // Only a workspace listed on its task branch is reviewed from its HEAD, so only that one is compared.
+    const listedHead = identity?.head && !/^0+$/.test(identity.head) ? identity.head : undefined;
+    if (
+      identity &&
+      state &&
+      !identity.foreign &&
+      !identity.busy &&
+      identity.branch === task.branch &&
+      (state.head !== listedHead || state.branch !== task.branch)
+    )
+      fail('The workspace changed while reading. Refresh and review the current changes.', 'review_changed');
+    const checkout: WorktreeDetail | undefined = identity && {
+      ...identity,
+      dirty: identity.prunable || identity.bare ? 0 : (state?.dirtyCount ?? -1),
+      free: false,
+    };
+    const checkouts = checkout ? [checkout] : [];
     const initial = taskReview(data, id, checkouts);
     if (initial?.preparation || !checkout || checkout.busy || checkout.foreign || checkout.prunable || checkout.branch !== task.branch) return initial;
     if (!checkout.dirty && !task.sourceTree) return initial;
