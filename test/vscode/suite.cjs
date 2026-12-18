@@ -221,7 +221,11 @@ exports.run = async () => {
   const todoTask = workbench.tasks.at(-1);
   assert.equal(todoTask.title, 'greet by name');
   const todoEntry = [...workbench.conversations.entries.values()].find((row) => row.binding.taskId === todoTask.id);
-  assert.match(todoEntry.draft.text, /greet\.js:2 and remove the comment:\n\n\/\/ TODO: greet by name$/, 'the draft points the agent at the comment');
+  assert.match(
+    todoEntry.draft.text,
+    /^Propose edits that implement the TODO comment at greet\.js:2 and remove the comment:\n\n\/\/ TODO: greet by name$/,
+    'the draft points the agent at the comment',
+  );
   assert.equal(await read(source), 'const TODO = 1;\n// TODO: greet by name\n', 'creating the task changes no file');
   // A lens that outlived its comment must not create a task for whatever now sits on that line.
   await fs.writeFile(source, 'const TODO = 1;\n');

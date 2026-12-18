@@ -29,6 +29,9 @@ Choose the channel in `warden.agent`. A task keeps the channel it was created wi
 
 Warden appends its instructions as the session's system prompt. For an agent without that
 capability it adds them to each message as visible text marked as provided by Warden.
+The instructions name the four edit tools as the only way to change anything and forbid the agent's
+own write tools and commands, including when the request says to implement or fix something. They
+are advice to a model, not enforcement: an agent that writes without asking can still ignore them.
 
 ## Permissions on the ACP channel
 

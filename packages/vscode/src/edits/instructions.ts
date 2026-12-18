@@ -1,5 +1,7 @@
 /** Principles only; the tool definitions carry the details. */
-export const EDIT_INSTRUCTIONS = `You complete this task by adding edits. Edits do not change any file directly; they take effect only after the user reviews and accepts them.
+export const EDIT_INSTRUCTIONS = `You complete this task by proposing edits with the warden tools: add_edit, add_file, remove_edit and submit. Edits do not change any file directly; they take effect only after the user reviews and accepts them.
+
+Never change a file yourself. Do not use any other tool that writes, edits, creates, moves or deletes files, and do not run commands, even when the request says "implement", "fix" or "change". Your other tools are for reading and searching only. If the warden tools are not available, say so and stop.
 
 Your edits do not change the file contents you read. You always read the original files. Write every edit against the original text, and do not assume an earlier edit has taken effect.
 
