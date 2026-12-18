@@ -1,9 +1,11 @@
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
+import { watch } from 'node:fs';
+import type { FSWatcher } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
-import { TaskStore, WardenError } from '@warden/engine';
+import { TaskStore, WardenError, checkedOut } from '@warden/engine';
 import { DiagnosticLog, findTodos } from '@warden/shared';
 import type { AcpBinding, Task } from '@warden/shared';
 import { AcpConversations } from './acp/conversations.js';
@@ -17,7 +19,7 @@ import { PerformanceLog } from './performance.js';
 import type { PerformanceSpan } from './performance.js';
 import { agentMenu, agentProblem, agentRemedy, processRow } from './agent-menu.js';
 import type { AgentMenuAction } from './agent-menu.js';
-import { Sidebar } from './sidebar.js';
+import { Sidebar, onBranch } from './sidebar.js';
 import type { SidebarNode } from './sidebar.js';
 import { TodoLens } from './todo-lens.js';
 
@@ -47,6 +49,8 @@ export class Workbench {
   private readonly contexts = new Map<string, unknown>();
   private store?: TaskStore;
   private tasks: Task[] = [];
+  private branch: string | null = null;
+  private head?: { directory: string; watcher: FSWatcher };
   private loading = true;
   private closing = false;
   private reading?: Promise<void>;
@@ -92,6 +96,7 @@ export class Workbench {
       // The zero-argument client reads the user's own Anthropic credentials from the environment.
       () => new Anthropic(),
       () => void this.refresh(),
+      (_repository, taskId) => this.elsewhere(this.tasks.find((task) => task.id === taskId)),
     );
     this.sidebar = new Sidebar(
       () => this.state(),
@@ -131,6 +136,7 @@ export class Workbench {
       deleteTask: (node) => this.deleteTask(node),
       moveTaskUp: (node) => this.moveTaskBy(node, -1),
       moveTaskDown: (node) => this.moveTaskBy(node, 1),
+      moveTaskToBranch: (node) => this.moveTaskToBranch(node),
       openDiff: (node) => this.openDiff(node),
       acceptEdits: (node) => this.decide(node, true),
       rejectEdits: (node) => this.decide(node, false),
@@ -187,7 +193,11 @@ export class Workbench {
 
   private state(): WorkbenchState {
     const folder = this.store?.folder;
-    const reviewing = folder ? this.conversations.reviews().flatMap((row) => (row.binding.repository === folder ? [row.binding.taskId] : [])) : [];
+    // A submission of another branch's task keeps waiting, but is offered for a decision only on its branch.
+    const here = new Set(this.tasks.filter((task) => onBranch(task, this.branch)).map((task) => task.id));
+    const reviewing = folder
+      ? this.conversations.reviews().flatMap((row) => (row.binding.repository === folder && here.has(row.binding.taskId) ? [row.binding.taskId] : []))
+      : [];
     const activity: Record<string, string> = {};
     for (const task of this.tasks) {
       const label = folder && this.conversations.activity(folder, task.id);
@@ -195,6 +205,7 @@ export class Workbench {
     }
     return {
       folder,
+      branch: this.branch,
       loading: this.loading,
       tasks: this.tasks,
       channel: this.channel,
@@ -230,7 +241,7 @@ export class Workbench {
     if (state.ready && state.folder)
       this.conversations.prewarm(
         state.folder,
-        state.tasks.filter((task) => task.status === 'open').map((task) => task.id),
+        state.tasks.filter((task) => task.status === 'open' && onBranch(task, state.branch)).map((task) => task.id),
       );
     if (state.reviewing.length) {
       this.status.text = `$(git-pull-request) Warden: ${state.reviewing.length} to review`;
@@ -278,7 +289,10 @@ export class Workbench {
   private refresh(): Promise<void> {
     this.reading ??= (async () => {
       try {
-        if (this.store) this.tasks = (await this.store.load()).tasks;
+        if (this.store) {
+          this.observe(await checkedOut(this.store.folder));
+          this.tasks = (await this.store.load()).tasks;
+        }
         this.errors.delete('load');
       } catch (error) {
         this.tasks = [];
@@ -294,6 +308,35 @@ export class Workbench {
       }
     })();
     return this.reading;
+  }
+
+  /** Follows checkouts. Git replaces HEAD by renaming, so the directory is watched, not the file. */
+  private observe({ branch, gitDirectory }: Awaited<ReturnType<typeof checkedOut>>) {
+    if (branch !== this.branch) this.log.write('info', 'branch.changed', { from: this.branch, to: branch });
+    this.branch = branch;
+    if (this.head?.directory === gitDirectory) return;
+    this.head?.watcher.close();
+    this.head = undefined;
+    if (!gitDirectory || this.closing) return;
+    try {
+      const watcher = watch(gitDirectory, (_event, name) => {
+        if (name === 'HEAD') void this.refresh();
+      });
+      // A watcher that fails leaves the refresh on window focus; the next read tries to watch again.
+      watcher.on('error', (error) => {
+        this.log.write('warn', 'branch.watch.failed', { diagnostic: acpErrorDiagnostic(error) });
+        watcher.close();
+        if (this.head?.watcher === watcher) this.head = undefined;
+      });
+      this.head = { directory: gitDirectory, watcher };
+    } catch (error) {
+      this.log.write('warn', 'branch.watch.failed', { diagnostic: acpErrorDiagnostic(error) });
+    }
+  }
+
+  /** Why a task cannot continue here: the agent reads, and accepting writes, the checked-out files. */
+  private elsewhere(task: Task | undefined) {
+    return task && !onBranch(task, this.branch) ? `Check out ${task.branch} to continue this task, or move the task to the current branch.` : undefined;
   }
 
   async initialize() {
@@ -380,7 +423,11 @@ export class Workbench {
     const store = this.requireStore();
     const title = await this.ask({ title: 'New Task', prompt: 'What should change?', ignoreFocusOut: true });
     if (!title?.trim()) return;
-    const task = await store.create({ title, agent: this.channel === 'anthropic' ? { kind: 'anthropic', model: this.model } : { kind: 'acp' } });
+    const task = await store.create({
+      title,
+      agent: this.channel === 'anthropic' ? { kind: 'anthropic', model: this.model } : { kind: 'acp' },
+      branch: (await checkedOut(store.folder)).branch,
+    });
     await this.refresh();
     await this.conversations.show(store.folder, task.id);
   }
@@ -401,7 +448,11 @@ export class Workbench {
     const relative = path.relative(store.folder, target.fsPath).split(path.sep).join('/');
     if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('This file is outside the folder Warden works in.');
     const title = (todo.text || `${todo.marker} in ${relative}`).slice(0, 120);
-    const task = await store.create({ title, agent: this.channel === 'anthropic' ? { kind: 'anthropic', model: this.model } : { kind: 'acp' } });
+    const task = await store.create({
+      title,
+      agent: this.channel === 'anthropic' ? { kind: 'anthropic', model: this.model } : { kind: 'acp' },
+      branch: (await checkedOut(store.folder)).branch,
+    });
     this.log.write('info', 'todo.task.created', { task: task.id, path: relative, line: todo.line + 1, unsaved: document.isDirty });
     await this.refresh();
     await this.conversations.append(
@@ -448,11 +499,31 @@ export class Workbench {
   private async moveTaskBy(node: Node | undefined, offset: -1 | 1) {
     const selected = node?.kind === 'task' ? node : this.sidebar.view.selection.find((row) => row.kind === 'task');
     if (selected?.kind !== 'task') return;
-    const index = this.tasks.findIndex((task) => task.id === selected.task.id);
+    const moving = this.tasks.find((task) => task.id === selected.task.id);
+    if (!moving) return;
+    // A task moves among the rows shown beside it: its own branch group, or the checked-out list.
+    const here = onBranch(moving, this.branch);
+    const rows = this.tasks.filter((task) => (here ? onBranch(task, this.branch) : task.branch === moving.branch));
+    const index = rows.indexOf(moving);
     const target = index + offset;
-    if (index < 0 || target < 0 || target >= this.tasks.length) return;
+    if (target < 0 || target >= rows.length) return;
     // Moving down places the task before the row after its new neighbour.
-    await this.requireStore().move(selected.task.id, (offset < 0 ? this.tasks[target] : this.tasks[target + 1])?.id ?? null);
+    await this.requireStore().move(moving.id, (offset < 0 ? rows[target] : rows[target + 1])?.id ?? null);
+  }
+
+  /** A branch can be renamed, merged or deleted; its unfinished tasks then continue where the user is. */
+  private async moveTaskToBranch(node?: Node) {
+    const store = this.requireStore();
+    const { branch } = await checkedOut(store.folder);
+    const task = await this.pickTask(
+      node,
+      'Move which task to the current branch?',
+      this.tasks.filter((row) => !onBranch(row, branch)),
+    );
+    if (!task || onBranch(task, branch)) return;
+    // The edit list was written against the other branch's files; accepting matches it again here.
+    await store.setBranch(task.id, branch);
+    this.log.write('info', 'task.branch.moved', { task: task.id, from: task.branch, to: branch });
   }
 
   private editsFile(taskId: string) {
@@ -497,6 +568,10 @@ export class Workbench {
     const task = await this.pickTask(node, accept ? 'Accept the edits of which task?' : 'Reject the edits of which task?', waiting);
     const review = task && this.conversations.review(folder, task.id);
     if (!task || !review) throw new Error('No submitted edits are waiting for a decision.');
+    // Read the branch now: a checkout may be newer than the last refresh.
+    this.observe(await checkedOut(folder));
+    const blocked = this.elsewhere(task);
+    if (blocked) throw new Error(blocked);
     if (!accept) {
       const comment = await this.ask({
         title: `Reject Edits: ${task.title}`,
@@ -547,7 +622,7 @@ export class Workbench {
     const task = await this.pickTask(
       undefined,
       'Add the selection to which task?',
-      this.tasks.filter((row) => row.status === 'open'),
+      this.tasks.filter((row) => row.status === 'open' && onBranch(row, this.branch)),
     );
     if (!task) return;
     await this.conversations.append(
@@ -586,6 +661,7 @@ export class Workbench {
   async close() {
     this.log.write('info', 'extension.close.start');
     this.closing = true;
+    this.head?.watcher.close();
     const closed = await Promise.allSettled([this.agentSetup.close(), this.conversations.close()]);
     for (const result of closed)
       if (result.status === 'rejected') this.log.write('error', 'extension.agent.cleanup.failed', { diagnostic: acpErrorDiagnostic(result.reason) });

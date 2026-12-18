@@ -229,4 +229,59 @@ exports.run = async () => {
   await vscode.commands.executeCommand(lenses[0].command.command, ...lenses[0].command.arguments);
   assert.equal(workbench.tasks.length, 2, 'a stale lens creates nothing');
   assert.match(workbench.state().errors[0]?.message ?? '', /no TODO on this line/);
+
+  console.log('Checking that tasks follow the checked-out branch');
+  assert.equal(workbench.state().branch, null, 'a folder without a repository has no branch');
+  // Git replaces HEAD by renaming a lock file over it.
+  const checkout = async (branch) => {
+    await fs.mkdir(path.join(fixture.root, '.git'), { recursive: true });
+    await fs.writeFile(path.join(fixture.root, '.git', 'HEAD.lock'), `ref: refs/heads/${branch}\n`);
+    await fs.rename(path.join(fixture.root, '.git', 'HEAD.lock'), path.join(fixture.root, '.git', 'HEAD'));
+  };
+  const rows = async (parent) => (await workbench.sidebar.getChildren(parent)).map((row) => (row.kind === 'branch' ? `branch:${row.branch}` : row.task.title));
+  await checkout('main');
+  workbench.ask = async () => 'Branch task';
+  await vscode.commands.executeCommand('warden.createTask');
+  const branchTask = workbench.tasks.at(-1);
+  assert.equal(branchTask.branch, 'main', 'a task records the branch it was created on');
+  assert.deepEqual(await rows(), ['Rename the greeting', 'greet by name', 'Branch task'], 'tasks of no branch stay beside the current branch');
+  await checkout('feature');
+  await eventually(() => workbench.state().branch === 'feature', 'the checkout to be noticed without a command');
+  assert.deepEqual(await rows(), ['Rename the greeting', 'greet by name', 'branch:main']);
+  const group = (await workbench.sidebar.getChildren()).at(-1);
+  assert.deepEqual(await rows(group), ['Branch task']);
+  const branchNode = (await workbench.sidebar.getChildren(group))[0];
+  assert.equal(workbench.sidebar.getTreeItem(branchNode).contextValue, 'wardenTask:open:elsewhere');
+  assert.match(workbench.conversations.blocked(root, branchTask.id) ?? '', /^Check out main to continue this task/, 'its chat takes no message here');
+  assert.equal(workbench.conversations.blocked(root, todoTask.id), undefined, 'a task of no branch continues anywhere');
+  await vscode.commands.executeCommand('warden.moveTaskToBranch', branchNode);
+  assert.equal(workbench.tasks.at(-1).branch, 'feature');
+  assert.deepEqual(await rows(), ['Rename the greeting', 'greet by name', 'Branch task']);
+  assert.equal(workbench.conversations.blocked(root, branchTask.id), undefined);
+
+  console.log('Checking that a submission is decided only on its branch');
+  const branchEntry = [...workbench.conversations.entries.values()].find((row) => row.binding.taskId === branchTask.id);
+  await eventually(() => branchEntry.session.snapshot().status === 'connected', 'the branch task agent');
+  const branchFile = path.join(fixture.root, 'notes', 'branch.txt');
+  const waiting = branchEntry.session.send(
+    `mcp ${JSON.stringify([
+      ['add_file', { path: 'notes/branch.txt', content: 'Branch\n' }],
+      ['submit', { summary: 'Add a note' }],
+    ])}`,
+  );
+  await eventually(() => workbench.state().reviewing.includes(branchTask.id), 'the branch submission');
+  await checkout('other');
+  await eventually(() => !workbench.state().reviewing.includes(branchTask.id), 'the submission to leave the review list');
+  const away = (await workbench.sidebar.getChildren((await workbench.sidebar.getChildren()).at(-1)))[0];
+  assert.equal(workbench.sidebar.getTreeItem(away).contextValue, 'wardenTask:open:elsewhere', 'no decision is offered on another branch');
+  await vscode.commands.executeCommand('warden.acceptEdits', away);
+  assert.match(workbench.state().errors.find((row) => row.scope === `task:${branchTask.id}`)?.message ?? '', /^Check out feature to continue/);
+  assert.equal(await exists(branchFile), false, 'accepting from another branch writes nothing');
+  assert(workbench.conversations.review(root, branchTask.id), 'the submission keeps waiting');
+  await checkout('feature');
+  await eventually(() => workbench.state().reviewing.includes(branchTask.id), 'the submission to return on its branch');
+  await vscode.commands.executeCommand('warden.acceptEdits', (await workbench.sidebar.getChildren()).at(-1));
+  await waiting;
+  await eventually(() => workbench.tasks.at(-1).status === 'applied', 'the branch task to finish');
+  assert.equal(await read(branchFile), 'Branch\n');
 };

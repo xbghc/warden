@@ -14,7 +14,9 @@ The design assumes a small, fast model: the agent reads and proposes, and does n
 
 ## The loop
 
-1. **Create a task.** A task is a title. It gets no directory, clone or branch.
+1. **Create a task.** A task is a title on the branch that is checked out. It gets no directory,
+   clone or branch of its own. Its agent reads, and accepting writes, the checked-out files, so the
+   task continues only on that branch; see [Branches](vscode.md#branches).
 2. **Chat.** The agent reads the user's folder as it is, including saved edits the user makes
    meanwhile. It adds edits to the task's edit list; each edit is written against the user's file,
    never against another edit. See [Edit lists](edits.md).

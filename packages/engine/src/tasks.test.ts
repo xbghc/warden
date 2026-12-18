@@ -18,9 +18,9 @@ describe('TaskStore', () => {
   it('creates, renames, orders, finishes and removes tasks', async () => {
     const tasks = store();
     expect((await tasks.load()).tasks).toEqual([]);
-    const a = await tasks.create({ title: '  First  ', agent: { kind: 'acp' } });
-    const b = await tasks.create({ title: 'Second', agent: { kind: 'anthropic', model: 'claude-haiku-5-5' } });
-    expect(a).toMatchObject({ title: 'First', status: 'open', agent: { kind: 'acp' } });
+    const a = await tasks.create({ title: '  First  ', agent: { kind: 'acp' }, branch: null });
+    const b = await tasks.create({ title: 'Second', agent: { kind: 'anthropic', model: 'claude-haiku-5-5' }, branch: 'main' });
+    expect(a).toMatchObject({ title: 'First', status: 'open', agent: { kind: 'acp' }, branch: null });
     await tasks.move(b.id, a.id);
     await tasks.rename(a.id, 'Renamed');
     await tasks.markApplied(b.id);
@@ -37,10 +37,10 @@ describe('TaskStore', () => {
 
   it('rejects invalid titles and missing tasks without changing the file', async () => {
     const tasks = store();
-    const task = await tasks.create({ title: 'Kept', agent: { kind: 'acp' } });
+    const task = await tasks.create({ title: 'Kept', agent: { kind: 'acp' }, branch: null });
     const before = await readFile(tasks.file, 'utf8');
     for (const title of ['', '   ', 'two\nlines', 'x'.repeat(201)]) await expect(tasks.rename(task.id, title)).rejects.toMatchObject({ code: 'invalid_title' });
-    await expect(tasks.create({ title: '', agent: { kind: 'acp' } })).rejects.toMatchObject({ code: 'invalid_title' });
+    await expect(tasks.create({ title: '', agent: { kind: 'acp' }, branch: null })).rejects.toMatchObject({ code: 'invalid_title' });
     // Start each call only when it is awaited: a rejection nobody waits on yet is reported as unhandled.
     for (const action of [
       () => tasks.rename('missing', 'x'),
@@ -54,19 +54,47 @@ describe('TaskStore', () => {
     expect(await readFile(tasks.file, 'utf8')).toBe(before);
   });
 
+  it('records the branch of a task and moves it to another', async () => {
+    const tasks = store();
+    const task = await tasks.create({ title: 'On a branch', agent: { kind: 'acp' }, branch: 'feature/x' });
+    expect((await store().task(task.id)).branch).toBe('feature/x');
+    await tasks.setBranch(task.id, 'main');
+    expect((await store().task(task.id)).branch).toBe('main');
+    await tasks.setBranch(task.id, null);
+    expect((await store().task(task.id)).branch).toBeNull();
+    await expect(tasks.setBranch('missing', 'main')).rejects.toMatchObject({ code: 'task_not_found' });
+  });
+
+  it('reads a list saved before branches were recorded as tasks of no branch', async () => {
+    const tasks = store();
+    await mkdir(tasks.directory, { recursive: true });
+    const old = { id: 'a', title: 'Old', createdAt: '2026-12-01T00:00:00.000Z', agent: { kind: 'acp' }, status: 'open' };
+    await writeFile(tasks.file, JSON.stringify({ schemaVersion: 2, tasks: [old] }));
+    expect(await tasks.load()).toEqual({ schemaVersion: 3, tasks: [{ ...old, branch: null }] });
+    await tasks.rename('a', 'Renamed');
+    expect(JSON.parse(await readFile(tasks.file, 'utf8'))).toEqual({ schemaVersion: 3, tasks: [{ ...old, title: 'Renamed', branch: null }] });
+  });
+
   it('refuses to change a saved list it cannot read, leaving it for inspection', async () => {
     const tasks = store();
     await mkdir(tasks.directory, { recursive: true });
-    for (const saved of ['{not json', JSON.stringify({ schemaVersion: 1, tasks: [] }), JSON.stringify({ schemaVersion: 2, tasks: [{ id: 'x' }] })]) {
+    for (const saved of [
+      '{not json',
+      JSON.stringify({ schemaVersion: 1, tasks: [] }),
+      JSON.stringify({ schemaVersion: 2, tasks: [{ id: 'x' }] }),
+      JSON.stringify({ schemaVersion: 3, tasks: [{ id: 'a', title: 'T', createdAt: 'now', agent: { kind: 'acp' }, status: 'open', branch: '' }] }),
+    ]) {
       await writeFile(tasks.file, saved);
       await expect(tasks.load()).rejects.toMatchObject({ code: 'state_invalid' });
-      await expect(tasks.create({ title: 'New', agent: { kind: 'acp' } })).rejects.toMatchObject({ code: 'state_invalid' });
+      await expect(tasks.create({ title: 'New', agent: { kind: 'acp' }, branch: null })).rejects.toMatchObject({ code: 'state_invalid' });
       expect(await readFile(tasks.file, 'utf8')).toBe(saved);
     }
   });
 
   it('keeps every task when two stores create at the same time', async () => {
-    const created = await Promise.all(Array.from({ length: 12 }, (_, index) => store().create({ title: `Task ${index}`, agent: { kind: 'acp' } })));
+    const created = await Promise.all(
+      Array.from({ length: 12 }, (_, index) => store().create({ title: `Task ${index}`, agent: { kind: 'acp' }, branch: null })),
+    );
     const saved = (await store().load()).tasks;
     expect(saved.map((task) => task.id).sort()).toEqual(created.map((task) => task.id).sort());
   });

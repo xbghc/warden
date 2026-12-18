@@ -12,6 +12,8 @@ export interface WorkbenchError {
 /** Everything the native views render. Built fresh on each read; views compare signatures. */
 export interface WorkbenchState {
   folder?: string;
+  /** The branch the folder has checked out; null without a repository or on a detached HEAD. */
+  branch: string | null;
   loading: boolean;
   tasks: Task[];
   channel: AgentChannel;

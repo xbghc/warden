@@ -14,13 +14,18 @@ export function dataDirectory(folder: string): string {
   return path.join(base, 'warden', createHash('sha1').update(folder).digest('hex').slice(0, 12));
 }
 
-const emptyState = (): WardenState => ({ schemaVersion: 2, tasks: [] });
+const emptyState = (): WardenState => ({ schemaVersion: 3, tasks: [] });
 
 function parse(value: unknown): WardenState {
   const state = value as WardenState;
+  // Version 2 recorded no branch; its tasks belong to none and stay visible everywhere.
+  if (state && (state.schemaVersion as number) === 2 && Array.isArray(state.tasks)) {
+    state.schemaVersion = 3;
+    for (const task of state.tasks) if (task) task.branch = null;
+  }
   const valid =
     !!state &&
-    state.schemaVersion === 2 &&
+    state.schemaVersion === 3 &&
     Array.isArray(state.tasks) &&
     state.tasks.every(
       (task) =>
@@ -29,6 +34,7 @@ function parse(value: unknown): WardenState {
         typeof task.title === 'string' &&
         typeof task.createdAt === 'string' &&
         (task.status === 'open' || task.status === 'applied') &&
+        (task.branch === null || (typeof task.branch === 'string' && !!task.branch)) &&
         (task.agent?.kind === 'acp' || (task.agent?.kind === 'anthropic' && typeof task.agent.model === 'string')),
     );
   if (!valid) throw new WardenError(409, 'The saved task list is invalid. Inspect it before changing tasks.', 'state_invalid');
@@ -80,8 +86,15 @@ export class TaskStore {
     return task;
   }
 
-  async create(input: { title: string; agent: TaskAgent }): Promise<Task> {
-    const task: Task = { id: randomUUID(), title: title(input.title), createdAt: new Date().toISOString(), agent: input.agent, status: 'open' };
+  async create(input: { title: string; agent: TaskAgent; branch: string | null }): Promise<Task> {
+    const task: Task = {
+      id: randomUUID(),
+      title: title(input.title),
+      createdAt: new Date().toISOString(),
+      agent: input.agent,
+      status: 'open',
+      branch: input.branch,
+    };
     return this.change('create', (state) => {
       state.tasks.push(task);
       return task;
@@ -90,6 +103,11 @@ export class TaskStore {
 
   rename(id: string, value: string): Promise<Task> {
     return this.change('rename', (state) => Object.assign(find(state, id), { title: title(value) }));
+  }
+
+  /** Continues a task on another branch, for one whose own branch was renamed, merged or deleted. */
+  setBranch(id: string, branch: string | null): Promise<Task> {
+    return this.change('branch', (state) => Object.assign(find(state, id), { branch }));
   }
 
   /** Accepted edits end a task; its record stays so the user can see what was done. */

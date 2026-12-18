@@ -11,12 +11,14 @@ hex digits of the SHA-1 of the folder path.
 
 | Path | Content | Written by |
 | --- | --- | --- |
-| `tasks.json` | `{ schemaVersion: 2, tasks: Task[] }` in the user's order | `TaskStore` in `packages/engine/src/tasks.ts` |
+| `tasks.json` | `{ schemaVersion: 3, tasks: Task[] }` in the user's order | `TaskStore` in `packages/engine/src/tasks.ts` |
 | `edits/<taskId>.json` | The task's edit list, `{ schemaVersion: 1, nextId, records }` | `fileEditStore` in `packages/vscode/src/edits/session.ts` |
 | `acp/` | Conversation records, connection claims and archives per task | `AcpSessionStorage` in `packages/vscode/src/acp/storage.ts` |
 
-A task is `{ id, title, createdAt, agent, status }`. `agent` is `{ kind: 'acp' }` or
-`{ kind: 'anthropic', model }`; `status` is `open` or `applied`. The edit list and the conversation
+A task is `{ id, title, createdAt, agent, status, branch }`. `agent` is `{ kind: 'acp' }` or
+`{ kind: 'anthropic', model }`; `status` is `open` or `applied`; `branch` is the branch name checked
+out at creation, or null. A version 2 file, which recorded no branch, is read with every task on no
+branch and saved as version 3 by the next change. The edit list and the conversation
 are separate files keyed by the task, so the task list stays small and no value is stored twice.
 
 Every change to `tasks.json` re-reads the file under a lock, validates it and replaces it with an
@@ -61,6 +63,12 @@ ask-first mode. Warden does not sandbox the process.
 files inside the user's folder is approved once, after checking that each path resolves inside the
 folder, is a regular file with one link and is not a known credential name. Directory reads and
 everything else stay with the user.
+
+**The checked-out branch.** Warden reads the `HEAD` file of the folder's repository, following the
+pointer file of a linked worktree, and watches that directory for a replaced `HEAD`. It reads nothing
+else there, writes nothing there and runs no Git command. A repository it cannot read is treated as
+none. The branch name decides only which tasks take messages and decisions; it is not a security
+boundary.
 
 **TODO comments.** The **Implement with Warden** CodeLens reads the text of documents VS Code has
 already opened, in the extension host, to find `TODO` and `FIXME` comments. Running it saves a task

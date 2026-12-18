@@ -28,7 +28,8 @@ code --install-extension packages/vscode/warden-1.0.4.vsix
 
 ## The loop
 
-1. **Add a task.** Enter a title. Nothing is copied or branched.
+1. **Add a task.** Enter a title. Nothing is copied or branched; the task belongs to the branch
+   you have checked out, and tasks of other branches are grouped below.
 2. **Chat.** Open Task Chat and describe the change. The agent reads your folder as it is and
    builds a numbered edit list; each edit is written against your file.
 3. **Review.** When the agent submits, the task shows **Review** and expands into the files it

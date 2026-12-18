@@ -259,7 +259,11 @@ profile. It checks, in order:
   the conversation and leaves the user's files unchanged;
 - a `TODO` comment carries the **Implement with Warden** CodeLens while an identifier named `TODO`
   does not, running it creates a task with a draft naming the file and line and changes no file,
-  and a lens whose comment has gone creates nothing.
+  and a lens whose comment has gone creates nothing;
+- branches: a task records the checked-out branch, a checkout is noticed without a command, tasks of
+  another branch move into that branch's group and refuse messages, **Move Task to Current Branch**
+  brings one back, and a submission waiting on another branch cannot be accepted there, writes
+  nothing, keeps waiting and is accepted once its branch is checked out again.
 
 The suite replaces the native title, comment, confirmation and failure-notification prompts with
 fixed answers, and never opens the agent picker; their

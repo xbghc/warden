@@ -47,6 +47,25 @@ A connection that fails, needs authentication or has invalid configuration is an
 notification carrying the reason, the action that answers it and **Show Output**. The same failure is
 not announced again until a new attempt has started. Nothing else in the window shows connection state.
 
+### Branches
+
+A task belongs to the branch that was checked out when it was created. The top level lists the tasks
+of the checked-out branch, together with tasks of no branch: those created in a folder without a
+repository or on a detached HEAD. Tasks of every other branch sit in one collapsed row per branch at
+the bottom, showing the branch name and the number of tasks.
+
+A task of another branch can be opened, renamed and deleted. Its chat takes no message and its
+submission is not offered for a decision, because the agent reads, and accepting writes, the files
+that are checked out; both report `Check out <branch> to continue this task`. A waiting submission is
+kept and returns to the review list when its branch is checked out again. A checkout is noticed
+without any command.
+
+**Move Task to Current Branch**, in the context menu of a task of another branch, continues it where
+the user is. Use it after a branch was renamed, merged or deleted. Its edit list is kept as written;
+accepting matches every edit again in the current files.
+
+Warden reads the branch from the repository's `HEAD` file and runs no Git command.
+
 ### TODO comments
 
 While an agent is available, each `TODO` or `FIXME` comment in a file of the user's folder carries an

@@ -110,6 +110,8 @@ export class AcpConversations {
     },
     /** The saved task list changed outside a workbench command. */
     private readonly taskChanged: () => void = () => {},
+    /** Why a task cannot take a message now, if it cannot. */
+    private readonly blocked: (repository: string, taskId: string) => string | undefined = () => undefined,
   ) {
     this.subscriptions.push(
       vscode.window.registerWebviewViewProvider(
@@ -730,6 +732,9 @@ export class AcpConversations {
     switch (action.type) {
       case 'send': {
         if (entry.sending || !action.text.trim()) throw new Error('Wait for the current response or stop this turn first.');
+        // Checked before the draft is taken, so a refused message stays in the input.
+        const blocked = this.blocked(entry.binding.repository, entry.binding.taskId);
+        if (blocked) throw new Error(blocked);
         const submission = entry.draft.begin(action);
         entry.submittedDraft = { version: entry.draft.snapshot().draftVersion, revision: action.revision };
         entry.sending = true;

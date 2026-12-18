@@ -201,6 +201,12 @@
         "command": "warden.implementTodo",
         "title": "Implement TODO with Warden",
         "category": "Warden"
+      },
+      {
+        "command": "warden.moveTaskToBranch",
+        "title": "Move Task to Current Branch",
+        "category": "Warden",
+        "enablement": "warden.agentReady"
       }
     ],
     "menus": {
@@ -296,6 +302,11 @@
           "command": "warden.deleteTask",
           "when": "view == warden.task && viewItem =~ /^wardenTask:/",
           "group": "9_delete@1"
+        },
+        {
+          "command": "warden.moveTaskToBranch",
+          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:elsewhere/",
+          "group": "3_order@1"
         }
       ]
     },
