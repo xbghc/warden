@@ -2,421 +2,177 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
-const { execFileSync } = require('node:child_process');
-const { checkChats } = require('./chat.cjs');
-const { checkTaskDeletion } = require('./deletion.cjs');
-const { checkBranches } = require('./branches.cjs');
-const { checkSettings } = require('./settings.cjs');
-const { checkSidebar } = require('./sidebar.cjs');
-const { checkPreviewLineEndings, checkPreviewActions, checkPreviewTerminals } = require('./preview.cjs');
-const { checkRepositoryLoading } = require('./repository.cjs');
-const { checkAgentSetup, checkAgentPresets, verifyAgent } = require('./agent-setup.cjs');
-// Git may materialize preview text with CRLF under the user's Windows configuration.
-const textLines = (text) => text.replace(/\r\n/g, '\n');
-const eventually = async (condition, timeout = 10_000) => {
+
+const eventually = async (condition, description, timeout = 30_000) => {
   const deadline = Date.now() + timeout;
   while (!(await condition())) {
-    if (Date.now() > deadline) throw new Error('Timed out waiting for extension state');
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${description}`);
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 };
 
+/** The whole loop in the packaged extension: task, agent proposal, native review, decision, apply. */
 exports.run = async () => {
   const fixture = JSON.parse(await fs.readFile(process.env.WARDEN_VSCODE_FIXTURE, 'utf8'));
   const extension = vscode.extensions.getExtension('xbghc.warden');
   assert(extension, 'extension is installed');
   const workbench = await extension.activate();
-  try {
-    assert.equal(workbench.backend?.store.file, fixture.state, 'fixture setup and extension activation must use the same canonical state path');
-    await verifyAgent(workbench, fixture);
-    await checkTaskDeletion(workbench, extension, fixture, eventually);
-    console.log('Checking repository loading');
-    await checkRepositoryLoading(workbench, extension, fixture, eventually);
-    await workbench.open(fixture.unconfigured);
-    assert.equal(workbench.model('workspaces').workflow.workflow, null, 'opening a repository does not choose its requirement branch');
-    assert.deepEqual(await workbench.getChildren(), [], 'unconfigured repositories show setup instead of operational navigation');
-    console.log('Checking agent setup before branch selection');
-    await checkAgentSetup(workbench, extension, fixture, eventually);
-    for (const surface of ['workspaces', 'rebase']) {
-      const model = workbench.model(surface);
-      assert.equal(model.repository, fixture.unconfigured);
-      assert.equal(model.workflow.workflow, null, 'directly opened workflow pages receive setup state');
-    }
-    console.log('Checking agent configuration presets');
-    await checkAgentPresets(workbench, fixture, eventually);
-    await verifyAgent(workbench, fixture);
-    await vscode.commands.executeCommand('warden.configureScripts');
-    await eventually(() => workbench.settings.view.visible);
-    assert.equal(workbench.views.panels.has('settings'), false);
-    await checkSettings(workbench, extension, fixture, eventually);
-    assert.equal(workbench.views.displaysError('preview'), false, 'errors for hidden pages still need native notification');
-    assert.equal(workbench.views.displaysError('task:another-task'), false);
-    await assert.rejects(workbench.views.show('preview'), /Unknown view/, 'Preview has no editor page');
-    const settings = vscode.workspace.getConfiguration('warden');
-    assert.equal(workbench.model('workspaces').hasPreviewCommand, false);
-    await settings.update('previewCommand', 'echo preview', vscode.ConfigurationTarget.Global);
-    assert.equal(workbench.model('workspaces').hasPreviewCommand, true);
-    await settings.update('previewCommand', undefined, vscode.ConfigurationTarget.Global);
-    assert.equal(workbench.model('workspaces').hasPreviewCommand, false);
-    await workbench.backend.execute('workflow.configure', { branch: 'main' });
-    await workbench.refresh();
-    assert.deepEqual(
-      (await workbench.getChildren()).map((node) => node.kind),
-      [],
-      'a configured branch without tasks has no navigation groups',
+  const readme = path.join(fixture.root, 'README.md');
+  const added = path.join(fixture.root, 'notes', 'new.txt');
+  const read = (file) => fs.readFile(file, 'utf8');
+  const exists = (file) =>
+    fs.stat(file).then(
+      () => true,
+      () => false,
     );
-    console.log('Checking agent setup in the workbench');
-    await checkAgentSetup(workbench, extension, fixture, eventually);
-    await checkPreviewLineEndings(workbench, fixture.unconfigured, eventually);
-    console.log('Checking preview actions and recovery');
-    await checkPreviewActions(workbench, extension, eventually);
-    console.log('Checking branch following');
-    await checkBranches(workbench, fixture.unconfigured, eventually);
-    console.log('Checking native task sidebar');
-    await checkSidebar(workbench, extension, fixture.unconfigured, eventually);
-    await workbench.open(fixture.root);
-    assert.equal(workbench.backend.store.file, fixture.state);
-    console.log('Checking preview terminal reuse');
-    await checkPreviewTerminals(workbench, fixture, eventually);
-    const tasks = await workbench.getChildren();
-    assert.equal(tasks.length, 1);
-    const attention = workbench.workspaceRow({
-      ...tasks[0].task,
-      agent: 'fixture-agent',
-      status: 'integrating',
-      integration: { error: 'Fixture commit failure' },
-      workspaceHook: { status: 'failed' },
-    });
-    assert.equal(attention.description, 'Commit Failed · Setup Failed', 'task rows prioritize problems and show at most two facts');
-    assert(attention.tooltip.includes('Pending Commit') && attention.tooltip.includes('fixture-agent'), 'secondary context remains in the tooltip');
-    const checked = workbench.checks;
-    for (const status of ['ready', 'conflict']) {
-      workbench.checks = { checks: [{ changeId: tasks[0].task.id, status, message: 'Fixture sync check' }] };
-      const item = workbench.workspaceRow(tasks[0].task);
-      assert.equal(workbench.model('workspaces').checks.checks[0].status, status, 'workspace actions receive synchronization conditions');
-      assert(!item.description.includes('rebase'), 'sync conditions do not add a text row');
-      assert(item.tooltip.includes('Fixture sync check'));
-    }
-    workbench.checks = checked;
-    await workbench.showRebase(tasks[0]);
-    assert.deepEqual(workbench.model('rebase').rebaseSelection.taskIds, [tasks[0].task.id]);
-    await workbench.showRebase();
-    assert.deepEqual(workbench.model('rebase').rebaseSelection.taskIds, [], 'batch sync does not inherit the last single-task selection');
-    await vscode.commands.executeCommand('warden.connect', tasks[0]);
-    const state = () => fs.readFile(fixture.state, 'utf8').then(JSON.parse);
-    let preview = (await state()).connectionPreview;
-    assert.notEqual(preview.worktree, fixture.root);
-    const commonGit = async (cwd) =>
-      fs.realpath(path.resolve(cwd, execFileSync('git', ['-C', cwd, 'rev-parse', '--git-common-dir'], { encoding: 'utf8' }).trim()));
-    const taskGit = await commonGit(tasks[0].task.worktree);
-    assert.equal(taskGit, await fs.realpath(path.join(tasks[0].task.worktree, '.git')), 'tasks are independent clones with their own Git directory');
-    assert.notEqual(await commonGit(preview.worktree), taskGit, 'preview uses the external shared repository');
-    assert.notEqual(await commonGit(preview.worktree), await commonGit(fixture.root), 'primary Git storage stays independent');
-    assert.equal(textLines(await fs.readFile(path.join(preview.worktree, 'agent.txt'), 'utf8')), 'Agent addition\n');
-    await assert.rejects(fs.access(path.join(fixture.root, 'agent.txt')));
-    await workbench.rememberExpansion(tasks[0], false);
-    await workbench.open(fixture.root);
-    assert.equal(workbench.workspaceRow(tasks[0].task).expanded, false, 'collapsed state survives reopening the repository');
-    const files = await workbench.getChildren(tasks[0]);
-    assert.equal(files.length, 1);
-    await vscode.commands.executeCommand('warden.openDiff', files[0]);
-    const tabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs);
-    const diff = tabs.find((tab) => tab.input instanceof vscode.TabInputTextDiff);
-    assert(diff, 'native diff tab is open');
-    assert.equal(diff.input.original.scheme, 'warden-review');
-    assert.equal(diff.input.modified.scheme, 'warden-review');
-    const doc = await vscode.workspace.openTextDocument(diff.input.modified);
-    const originalText = doc.getText();
-    assert.equal(textLines(originalText), 'Agent addition\n');
-    await workbench.rememberExpansion(tasks[0], false);
-    await workbench.handleAction({ type: 'task.message', taskId: tasks[0].task.id, message: 'Keep this draft' }, workbench.session);
-    await workbench.selectTask(tasks[0]);
-    assert.equal(workbench.conversations.sidebarEntry?.binding.taskId, tasks[0].task.id, 'selecting a task opens its Task Chat');
-    await eventually(() => workbench.conversations.sidebarEntry?.session.snapshot().status === 'connected');
-    assert.equal(workbench.workspaceRow(tasks[0].task).expanded, false, 'selecting a task does not reopen its changed files');
-    assert(
-      vscode.window.tabGroups.all.flatMap((group) => group.tabs).some((tab) => tab === diff),
-      'selecting the task retains the existing native diff',
-    );
-    assert.equal(workbench.model('workspaces').message, 'Keep this draft');
-    await workbench.conversations.forgetTask(fixture.root, tasks[0].task.id);
-    // Rebase is the only Workbench editor panel; tasks never open one.
-    const taskPanelOpen = () => [...workbench.views.panels.keys()].some((surface) => surface !== 'rebase');
-    assert.equal(taskPanelOpen(), false, 'task controls stay out of the editor area');
-    await workbench.handleAction({ type: 'task.history', taskId: tasks[0].task.id }, workbench.session);
-    assert.equal(workbench.model('workspaces').task.id, tasks[0].task.id, 'delivery records keep the selected task context');
-    assert.equal(taskPanelOpen(), false);
-    await vscode.commands.executeCommand('type', { text: 'Forbidden' });
-    assert.equal(doc.getText(), originalText, 'native typing cannot edit review content');
-    await assert.rejects(vscode.workspace.fs.writeFile(doc.uri, Buffer.from('Forbidden')), 'review documents cannot be saved');
-    assert.equal((await vscode.commands.getCommands(true)).includes('warden.markViewed'), false);
-    assert.equal('viewed' in files[0].file, false);
-    const workspace = tasks[0].task.worktree;
-    const git = (...args) => execFileSync('git', ['-C', workspace, ...args], { encoding: 'utf8' }).trim();
-    git('add', 'agent.txt');
-    git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Reviewed version');
-    await assert.rejects(workbench.deliver(tasks[0]), /Reopen/, 'a new source commit invalidates the reviewed snapshot');
-    await workbench.refresh();
-    let currentFiles = await workbench.getChildren(tasks[0]);
-    await workbench.openDiff(currentFiles[0]);
-    const pinned = vscode.window.tabGroups.all.flatMap((group) => group.tabs).find((tab) => tab.input instanceof vscode.TabInputTextDiff);
-    const pinnedDoc = await vscode.workspace.openTextDocument(pinned.input.modified);
-    const pinnedText = pinnedDoc.getText();
-    const pinnedContent = await workbench.documents.provideTextDocumentContent(pinnedDoc.uri);
-    assert.equal(textLines(pinnedText), 'Agent addition\n');
-    const cancelledInput = workbench.promptDelivery(tasks[0]);
-    await eventually(() => !!workbench.commitInput);
-    assert.match(workbench.commitInput.title, /Commit to main/);
-    workbench.commitInput.value = 'Cancelled commit draft';
-    workbench.commitInput.hide();
-    await cancelledInput;
-    assert.equal(workbench.model('workspaces').message, 'Cancelled commit draft', 'cancelling the native input retains its draft');
-    assert.equal((await state()).workflow.changes[0].integration, undefined, 'cancelling never stages primary');
-    const staleInput = workbench.promptDelivery(tasks[0]);
-    await eventually(() => !!workbench.commitInput);
-    assert.equal(workbench.commitInput.value, 'Cancelled commit draft');
-    await fs.writeFile(path.join(workspace, 'later.txt'), 'Unreviewed addition\n');
-    await workbench.refresh();
-    assert.equal(pinnedDoc.getText(), pinnedText, 'open documents stay immutable');
-    await eventually(async () => {
-      if (!workbench.commitInput) return true;
-      await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
-      return !workbench.commitInput;
-    });
-    await staleInput;
-    assert.match(workbench.errors.get(`task:${tasks[0].task.id}`).message, /The review changed while typing/);
-    await assert.rejects(workbench.deliver(tasks[0]), /Reopen/, 'background refresh cannot authorize a newer source');
-    assert.equal((await state()).workflow.changes[0].integration, undefined, 'stale delivery never stages primary');
-    currentFiles = await workbench.getChildren(tasks[0]);
-    await workbench.openDiff(currentFiles.find((file) => file.file.path === 'later.txt'));
-    assert(
-      !vscode.window.tabGroups.all
-        .flatMap((group) => group.tabs)
-        .some((tab) => tab.input instanceof vscode.TabInputTextDiff && tab.input.modified.toString() === pinned.input.modified.toString()),
-      'opening a newer version closes older task comparisons',
-    );
-    assert.equal(workbench.reviews.get(tasks[0].task.id).sourceHead, git('rev-parse', 'HEAD'));
-    execFileSync('git', [
-      '-C',
-      fixture.root,
-      '-c',
-      'user.name=Test',
-      '-c',
-      'user.email=test@example.com',
-      'commit',
-      '--allow-empty',
-      '-qm',
-      'Primary advanced',
-    ]);
-    await assert.rejects(workbench.deliver(tasks[0]), /Reopen/, 'a changed primary baseline also needs renewed review');
-    // A background composition can own the repository lock longer than the command's
-    // wait budget. A reported refusal does not mean the requested version was published.
-    await workbench.backend.store.withRepositoryLock(async () => {
-      await fs.writeFile(path.join(fixture.root, 'human.txt'), 'Human code\n');
-      assert.equal(await vscode.commands.executeCommand('warden.refreshPreview'), undefined);
-      assert.equal(workbench.errors.get('repository')?.code, 'operation_locked');
-    });
-    const refreshDeadline = Date.now() + 60_000;
-    for (;;) {
-      preview = await vscode.commands.executeCommand('warden.refreshPreview');
-      if (preview) break;
-      const error = workbench.errors.get('repository');
-      assert.equal(error?.code, 'operation_locked', JSON.stringify(error));
-      assert(Date.now() < refreshDeadline, 'Preview sync remained blocked by another operation');
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    assert.equal(preview.syncStatus, 'synced', JSON.stringify(preview));
-    assert.equal(textLines(await fs.readFile(path.join(preview.worktree, 'human.txt'), 'utf8')), 'Human code\n');
-    await vscode.commands.executeCommand('warden.previewTerminal');
-    const terminal = vscode.window.terminals.find((t) => t.name === 'Warden · Preview');
-    assert(terminal, 'preview terminal exists');
-    assert.equal(terminal.creationOptions.cwd, preview.worktree);
-    terminal.dispose();
-    await vscode.commands.executeCommand('warden.setup');
-    assert.equal((await state()).connectionPreview.setup.status, 'succeeded');
-    await vscode.commands.executeCommand('warden.connect', tasks[0]);
-    assert.equal((await state()).connectionPreview.connectedIds.length, 0);
-    assert.equal(await fs.readFile(path.join(fixture.root, 'human.txt'), 'utf8'), 'Human code\n');
-    // The packaged host must preserve normal hooks and recover its exact staged version.
-    const primaryGit = (...args) => execFileSync('git', ['-C', fixture.root, ...args], { encoding: 'utf8' }).trim();
-    primaryGit('add', 'human.txt');
-    primaryGit('commit', '-qm', 'Human development');
-    await workbench.refresh();
-    currentFiles = await workbench.getChildren(tasks[0]);
-    await workbench.openDiff(currentFiles[0]);
-    const hook = path.join(fixture.root, '.git', 'hooks', 'commit-msg');
-    await fs.writeFile(hook, '#!/bin/sh\necho blocked-by-hook >&2\nexit 1\n');
-    await fs.chmod(hook, 0o755);
-    await assert.rejects(workbench.deliver(tasks[0], 'Reviewed delivery'), /blocked-by-hook/);
-    assert.equal((await state()).workflow.changes[0].integration.prepared, true);
-    await fs.unlink(hook);
-    await workbench.refresh();
-    currentFiles = await workbench.getChildren(tasks[0]);
-    await workbench.openDiff(currentFiles[0]);
-    const submittedInput = workbench.promptDelivery(tasks[0]);
-    await eventually(() => !!workbench.commitInput);
-    workbench.commitInput.value = 'Reviewed delivery\n\nKeep normal commit hooks';
-    await eventually(async () => {
-      if (!workbench.commitInput) return true;
-      await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
-      return !workbench.commitInput;
-    });
-    await submittedInput;
-    assert.equal(
-      primaryGit('log', '-1', '--format=%B'),
-      'Reviewed delivery\n\nKeep normal commit hooks',
-      `native commit completes: ${JSON.stringify([...workbench.errors.values()])}`,
-    );
-    const deliveredTask = (await state()).workflow.changes[0];
-    assert(
-      deliveredTask.deliveries?.length,
-      `delivery bookkeeping is durable: ${JSON.stringify({ task: deliveredTask, errors: [...workbench.errors.values()] })}`,
-    );
-    const accepted = deliveredTask.deliveries[0];
-    assert(accepted.id && accepted.commit, 'delivery is durable');
-    assert.equal((await state()).workflow.changes[0].worktree, workspace);
-    assert.equal(git('status', '--porcelain'), '?? later.txt', 'delivery preserves uncommitted task files');
-    assert.equal(textLines(await fs.readFile(path.join(fixture.root, 'later.txt'), 'utf8')), 'Unreviewed addition\n');
-    await fs.writeFile(path.join(workspace, 'later.txt'), 'Second saved increment\n');
-    await workbench.refresh();
-    const secondFiles = await workbench.getChildren(tasks[0]);
-    assert.deepEqual(
-      secondFiles.map((node) => node.file.path),
-      ['later.txt'],
-      'the next review excludes previously delivered content',
-    );
-    await workbench.openDiff(secondFiles[0]);
-    await workbench.deliver(tasks[0], 'Second saved increment');
-    assert.equal(primaryGit('diff', '--name-only', 'HEAD^', 'HEAD'), 'later.txt');
-    assert.equal((await state()).workflow.changes[0].deliveries.length, 2);
+  const journal = () => read(fixture.journal).then((text) => text.trim().split('\n').map(JSON.parse));
+  const taskNode = async () => (await workbench.sidebar.getChildren())[0];
+  const item = async () => workbench.sidebar.getTreeItem(await taskNode());
 
-    await workbench.refresh();
-    const session = workbench.session;
-    const count = (await state()).workflow.changes.length;
-    const previousTask = workbench.model('workspaces').task.id;
-    const createPrompt = workbench.createTask();
-    await eventually(() => !!workbench.taskInput);
-    workbench.taskInput.value = 'Cancelled native draft';
-    await assert.rejects(workbench.handleAction({ type: 'task.cancelCreate' }, 'old-session'), /The repository or base branch changed/);
-    workbench.taskInput.hide();
-    await createPrompt;
-    assert.equal(workbench.taskInput, undefined);
-    assert.equal(workbench.model('workspaces').task.id, previousTask, 'cancel preserves the prior task selection');
-    assert.equal((await state()).workflow.changes.length, count, 'cancel never creates a task');
-    await assert.rejects(workbench.handleAction({ type: 'task.create', title: 'Wrong repository' }, 'old-session'), /The repository or base branch changed/);
-    assert.equal((await state()).workflow.changes.length, count);
-    // Hold a real pre-mutation read until creation commits; it must not hide the newly saved task.
-    await workbench.reading;
-    const engine = workbench.backend;
-    const execute = engine.execute;
-    let releaseRead;
-    let capturedRead;
-    const heldRead = new Promise((resolve) => {
-      releaseRead = resolve;
-    });
-    const captured = new Promise((resolve) => {
-      capturedRead = resolve;
-    });
-    let releaseCreate;
-    let creationStarted = false;
-    const heldCreate = new Promise((resolve) => {
-      releaseCreate = resolve;
-    });
-    let hold = true;
-    let createdTaskId;
-    engine.execute = async (command, request) => {
-      if (command === 'task.create') {
-        creationStarted = true;
-        await heldCreate;
-      }
-      try {
-        const result = await execute.call(engine, command, request);
-        if (command === 'repository.get' && hold) {
-          hold = false;
-          capturedRead();
-          await heldRead;
-        }
-        return result;
-      } finally {
-        if (command === 'task.create') releaseRead();
-      }
-    };
-    try {
-      const reading = workbench.refresh();
-      await captured;
-      const creating = workbench.handleAction({ type: 'task.create', title: 'Fresh workspace' }, session);
-      await eventually(() => creationStarted);
-      await workbench.handleAction({ type: 'task.cancelCreate' }, session);
-      assert.equal(workbench.model('workspaces').task.id, previousTask, 'pending creation keeps the prior task selection');
-      assert(workbench.model('workspaces').busy, 'creation stays visibly in progress');
-      releaseCreate();
-      createdTaskId = await creating;
-      await reading;
-    } finally {
-      releaseCreate();
-      releaseRead();
-      engine.execute = execute;
-    }
-    const newTask = (await state()).workflow.changes.at(-1);
-    assert.equal(createdTaskId, newTask.id, 'successful creation returns its task directly to the native input');
-    assert.equal(newTask.title, 'Fresh workspace');
-    assert(newTask.worktree, 'task creation includes automatic workspace allocation');
-    await workbench.handleAction({ type: 'task.brief', taskId: newTask.id }, session);
-    const brief = await vscode.env.clipboard.readText();
-    assert(brief.startsWith('# Fresh workspace\n\n') && brief.includes(newTask.worktree), 'Copy Task Brief carries the title and workspace');
-    assert.notEqual((await state()).workflow.changes.at(-1).worktree, workspace);
+  console.log('Checking that the workbench waits for an agent');
+  assert.equal(workbench.store.folder, fixture.root);
+  assert.equal(workbench.state().ready, false, 'without a configured agent the workbench is not available');
+  assert.deepEqual(await workbench.sidebar.getChildren(), []);
+  const settingsRows = () => workbench.settings.getChildren().map((row) => [row.id, row.description]);
+  assert.deepEqual(settingsRows(), [
+    ['channel', 'ACP'],
+    ['acp', 'Not Configured'],
+  ]);
 
-    assert.equal((await state()).workflow.changes[0].deliveries[0].id, accepted.id, 'existing delivery records remain available');
-    workbench.documents.contents.clear();
-    assert.equal(await workbench.documents.provideTextDocumentContent(pinnedDoc.uri), pinnedContent, 'saved native snapshots survive memory eviction');
-    await workbench.open(fixture.root);
-    assert.notEqual(workbench.session, session, 'reopening the repository creates a new session');
-    await assert.rejects(workbench.handleAction({ type: 'task.create', title: 'Stale view' }, session), /The repository or base branch changed/);
-    assert.equal((await state()).workflow.changes.length, count + 1);
+  console.log('Checking the ACP connection');
+  const agent = { id: 'fixture', label: 'Test agent', command: fixture.node, args: [fixture.agent, fixture.journal] };
+  await vscode.workspace.getConfiguration('warden').update('acpAgents', [agent], vscode.ConfigurationTarget.Global);
+  await eventually(() => workbench.state().ready, 'the workbench ACP connection');
+  assert.deepEqual(settingsRows()[1], ['acp', 'Connected']);
 
-    // A pure executable-bit change has identical text on both sides of the native diff.
-    await fs.chmod(path.join(workspace, 'README.md'), 0o755);
-    git('update-index', '--chmod=+x', 'README.md');
-    git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Make README executable');
-    await workbench.refresh();
-    const modeFile = (await workbench.getChildren(tasks[0])).find((row) => row.file.path === 'README.md');
-    assert(modeFile, 'a mode-only change remains in the review inventory');
-    assert.equal(modeFile.file.additions + modeFile.file.deletions, 0);
-    assert.equal(modeFile.file.oldMode, '100644');
-    assert.equal(modeFile.file.newMode, '100755');
-    assert(workbench.model('workspaces').workspaces[0].files.some((file) => file.path === 'README.md' && file.newMode === '100755'));
-    await workbench.openDiff(modeFile);
-    const modeDiff = vscode.window.tabGroups.all.flatMap((group) => group.tabs).find((tab) => tab.label.includes('100644 → 100755'));
-    assert(modeDiff?.input instanceof vscode.TabInputTextDiff, 'the native diff title exposes the mode-only change');
-    const modeBefore = await vscode.workspace.openTextDocument(modeDiff.input.original);
-    const modeAfter = await vscode.workspace.openTextDocument(modeDiff.input.modified);
-    assert.equal(modeBefore.getText(), modeAfter.getText(), 'mode metadata does not alter the immutable source snapshots');
+  console.log('Checking task creation and its conversation');
+  workbench.ask = async () => '  Rename the greeting  ';
+  await vscode.commands.executeCommand('warden.createTask');
+  assert.deepEqual(
+    workbench.tasks.map((task) => [task.title, task.status, task.agent]),
+    [['Rename the greeting', 'open', { kind: 'acp' }]],
+  );
+  const task = workbench.tasks[0];
+  const entry = [...workbench.conversations.entries.values()].find((row) => row.binding.taskId === task.id);
+  assert.equal(entry?.surface?.location, 'sidebar', 'a new task opens its chat in the sidebar');
+  await fs.rm(fixture.journal, { force: true });
+  await eventually(() => entry.session.snapshot().status === 'connected', 'the task agent');
+  const created = (await journal()).find((row) => row.method === 'session/new');
+  assert.equal(created.params.cwd, fixture.root, 'the agent works in the user folder; no copy is made');
+  assert.equal(created.params.mcpServers.length, 1, 'the edit tools reach an ACP agent as one MCP server');
+  assert.equal((await workbench.settings.getChildren()[1].children.find((row) => row.id === 'agent-processes').children).length, 2);
 
-    // Index a symlink without requiring the OS account to have symlink creation privileges.
-    git('config', 'core.symlinks', 'false');
-    await fs.writeFile(path.join(workspace, 'README.md'), 'agent.txt');
-    git('add', 'README.md');
-    const linkBlob = git('rev-parse', ':README.md');
-    git('update-index', '--cacheinfo', `120000,${linkBlob},README.md`);
-    git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Replace README with a symlink');
-    await workbench.refresh();
-    const typeFiles = await workbench.getChildren(tasks[0]);
-    const typeChanges = typeFiles.filter((row) => row.file.path === 'README.md');
-    assert.equal(typeChanges.length, 1, 'a file-type change has one workspace file entry');
-    assert.equal(new Set(typeFiles.map((row) => row.file.path)).size, typeFiles.length);
-    assert.equal(typeChanges[0].file.oldMode, '100644');
-    assert.equal(typeChanges[0].file.newMode, '120000');
-    await workbench.openDiff(typeChanges[0]);
-    const typeDiff = vscode.window.tabGroups.all.flatMap((group) => group.tabs).find((tab) => tab.label.includes('100644 → 120000'));
-    assert(typeDiff?.input instanceof vscode.TabInputTextDiff, 'the native diff shows the complete file-type transition');
-    assert.equal((await vscode.workspace.openTextDocument(typeDiff.input.modified)).getText(), 'agent.txt');
+  const submit = (calls) => entry.session.send(`mcp ${JSON.stringify([...calls, ['submit', { summary: 'Change the greeting' }]])}`);
+  const lastReply = () =>
+    entry.session
+      .snapshot()
+      .record.messages.filter((message) => message.role === 'agent')
+      .at(-1).text;
 
-    await checkChats(workbench, extension, fixture, eventually);
-    console.log(
-      'Packaged extension passed: branch following and restoration, native readonly review, version guards, preview/setup, normal hooks, recovery, multiline delivery, fresh workspaces and task-bound ACP commands, permissions, cancellation and automatic resume',
-    );
-  } finally {
-    await workbench.close();
-    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
-  }
+  console.log('Checking review and rejection');
+  const first = submit([
+    ['add_edit', { path: 'README.md', old_text: 'Baseline', new_text: 'Proposed' }],
+    ['add_file', { path: 'notes/new.txt', content: 'New\n' }],
+  ]);
+  await eventually(() => workbench.state().reviewing.includes(task.id), 'the submission');
+  assert.equal(await read(readme), 'Baseline\n', 'a submission changes nothing until accepted');
+  assert.equal((await item()).contextValue, 'wardenTask:open:review');
+  assert.equal(workbench.status.text, '$(git-pull-request) Warden: 1 to review');
+  const files = await workbench.sidebar.getChildren(await taskNode());
+  assert.deepEqual(
+    files.map((row) => [row.kind, row.path, row.create]),
+    [
+      ['file', 'README.md', false],
+      ['file', 'notes/new.txt', true],
+    ],
+  );
+  await vscode.commands.executeCommand('warden.openDiff', files[0]);
+  const diff = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+  assert(diff instanceof vscode.TabInputTextDiff, 'review uses the native diff editor');
+  assert.equal(diff.original.fsPath, readme, 'the left side is the user file as it is');
+  assert.equal(diff.modified.scheme, 'warden-review', 'the right side is a read-only snapshot');
+  assert.equal((await vscode.workspace.openTextDocument(diff.modified)).getText(), 'Proposed\n');
+  await vscode.commands.executeCommand('warden.openDiff', files[1]);
+  const creation = vscode.window.tabGroups.activeTabGroup.activeTab.input;
+  assert.equal((await vscode.workspace.openTextDocument(creation.original)).getText(), '');
+  assert.equal((await vscode.workspace.openTextDocument(creation.modified)).getText(), 'New\n');
+  workbench.ask = async () => undefined;
+  await vscode.commands.executeCommand('warden.rejectEdits', await taskNode());
+  assert(workbench.state().reviewing.includes(task.id), 'dismissing the comment box decides nothing');
+  workbench.ask = async () => 'Say Hello instead';
+  await vscode.commands.executeCommand('warden.rejectEdits', await taskNode());
+  await first;
+  assert.match(lastReply(), /Say Hello instead/, 'the comment is returned to the agent as the submit result');
+  assert.deepEqual(workbench.state().reviewing, []);
+  assert.equal(await read(readme), 'Baseline\n');
+  assert.equal(await exists(added), false);
+
+  console.log('Checking acceptance after the user changed a file');
+  await fs.writeFile(readme, 'Changed by the user\n');
+  const stale = submit([]);
+  await eventually(() => workbench.state().reviewing.includes(task.id), 'the second submission');
+  const notices = (await workbench.sidebar.getChildren(await taskNode())).filter((row) => row.kind === 'notice');
+  assert.match(notices[0]?.message ?? '', /^Edit #1 cannot be applied/);
+  await vscode.commands.executeCommand('warden.acceptEdits', await taskNode());
+  await stale;
+  assert.match(lastReply(), /Edit #1 cannot be applied/);
+  assert.equal(await read(readme), 'Changed by the user\n', 'a list with one unmatched edit applies nothing');
+  assert.equal(await exists(added), false);
+  assert.equal(workbench.tasks[0].status, 'open');
+
+  console.log('Checking that an unsaved editor blocks acceptance');
+  await fs.writeFile(readme, 'Baseline\n');
+  const accepted = submit([]);
+  await eventually(() => workbench.state().reviewing.includes(task.id), 'the third submission');
+  const editor = await vscode.window.showTextDocument(vscode.Uri.file(readme));
+  await editor.edit((edit) => edit.insert(new vscode.Position(0, 0), 'Unsaved '));
+  await vscode.commands.executeCommand('warden.acceptEdits', await taskNode());
+  assert.match(workbench.state().errors.find((error) => error.scope === `task:${task.id}`)?.message ?? '', /Save or revert README\.md/);
+  assert(workbench.state().reviewing.includes(task.id), 'a refused acceptance leaves the submission waiting');
+  await vscode.commands.executeCommand('workbench.action.files.revert');
+
+  console.log('Checking acceptance');
+  await vscode.commands.executeCommand('warden.acceptEdits', await taskNode());
+  await accepted;
+  assert.equal(await read(readme), 'Proposed\n');
+  assert.equal(await read(added), 'New\n');
+  await eventually(() => workbench.tasks[0]?.status === 'applied', 'the task to finish');
+  await eventually(() => entry.session.snapshot().status === 'disconnected', 'the agent session to close');
+  assert.equal((await item()).contextValue, 'wardenTask:applied');
+  assert.equal(workbench.status.text.includes('to review') && workbench.state().reviewing.length > 0, false);
+  await assert.rejects(workbench.conversations.connect(entry), /This task is finished/, 'a finished task starts no further agent session');
+  // A reloaded window has no memory of the acceptance; the saved task status still refuses.
+  entry.edits.finished = false;
+  await assert.rejects(workbench.conversations.connect(entry), /This task is finished/);
+  entry.edits.finished = true;
+
+  console.log('Checking ordering and deletion');
+  workbench.ask = async () => 'Second task';
+  await vscode.commands.executeCommand('warden.createTask');
+  const second = workbench.tasks[1];
+  await vscode.commands.executeCommand('warden.moveTaskUp', (await workbench.sidebar.getChildren())[1]);
+  assert.deepEqual(
+    workbench.tasks.map((row) => row.title),
+    ['Second task', 'Rename the greeting'],
+  );
+  workbench.confirm = async () => false;
+  await vscode.commands.executeCommand('warden.deleteTask', await taskNode());
+  assert.equal(workbench.tasks.length, 2, 'declining the confirmation deletes nothing');
+  workbench.confirm = async () => true;
+  await vscode.commands.executeCommand('warden.deleteTask', await taskNode());
+  assert.deepEqual(
+    workbench.tasks.map((row) => row.id),
+    [task.id],
+  );
+  assert.equal(
+    [...workbench.conversations.entries.values()].some((row) => row.binding.taskId === second.id),
+    false,
+    'deleting a task ends its conversation',
+  );
+  assert.equal(await read(readme), 'Proposed\n', 'deleting a task leaves the user files alone');
+  const records = async () =>
+    (await fs.readdir(path.join(workbench.store.directory, 'acp'))).filter((name) => name.endsWith('.json') && !name.includes('owner'));
+  assert.equal((await records()).length, 1, 'only the remaining task keeps a conversation record');
+  assert.deepEqual(await fs.readdir(path.join(workbench.store.directory, 'edits')), [`${task.id}.json`], 'a deleted task leaves no edit list');
+  assert.equal(workbench.state().errors.length, 0, JSON.stringify(workbench.state().errors));
 };

@@ -337,9 +337,7 @@ export function AcpApp({ model, send: dispatch }: Props) {
 
           {showInfo && (
             <section className="acp-context" aria-label="Task and Session Info">
-              <p className="path">Workspace: {binding.workspace}</p>
-              <p className="path">Primary folder: {binding.repository}</p>
-              <p className="path">Task branch: {binding.branch}</p>
+              <p className="path">Folder: {binding.repository}</p>
               {(record.agentName || availableProfile) && <p>Agent: {record.agentName ?? model.profiles.find((profile) => profile.id === profileId)?.label}</p>}
               {controls?.title && <p className="acp-message-text">Agent session: {controls.title}</p>}
               {controls?.usage && (
@@ -468,7 +466,7 @@ export function AcpApp({ model, send: dispatch }: Props) {
       {!!model.permissions.length && (
         <section className="acp-permissions" aria-label="Pending Permissions">
           {model.permissions.map((permission) => (
-            <Permission key={permission.id} permission={permission} task={binding.title} workspace={binding.workspace} status={status} send={send} />
+            <Permission key={permission.id} permission={permission} task={binding.title} workspace={binding.repository} status={status} send={send} />
           ))}
         </section>
       )}
@@ -899,17 +897,17 @@ function Permission({
         <pre
           className="acp-permission-preview acp-message-text"
           aria-label={permission.command ? 'Requested Command' : 'Permission Request'}
-          title={decodedCommand ? 'Decoded JSON preview. Original request in Details and Workspace.' : undefined}
+          title={decodedCommand ? 'Decoded JSON preview. Original request in Details.' : undefined}
         >
           {command ?? permission.detail}
         </pre>
-        {decodedCommand && <p className="acp-permission-encoding muted">Decoded JSON preview. Original request in Details and Workspace.</p>}
+        {decodedCommand && <p className="acp-permission-encoding muted">Decoded JSON preview. Original request in Details.</p>}
         {permission.reason && <p className="acp-permission-reason">{permission.reason}</p>}
         {permission.cwd && <p className="acp-permission-cwd path">Working directory: {permission.cwd}</p>}
         <details className="acp-permission-details">
-          <summary>Details and Workspace</summary>
+          <summary>Details</summary>
           <p>Task: {task}</p>
-          <p className="path">Workspace: {workspace}</p>
+          <p className="path">Folder: {workspace}</p>
           <pre className="acp-message-text">{permission.detail}</pre>
         </details>
       </div>

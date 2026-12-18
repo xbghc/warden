@@ -1,28 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 export type PerformanceOutcome = 'ok' | 'error' | 'timeout' | 'cancelled' | 'authentication_required';
-export type PerformanceStage =
-  | 'activation'
-  | 'repository.open'
-  | 'repository.wait'
-  | 'repository.refresh'
-  | 'repository.get'
-  | 'context.update'
-  | 'engine.open'
-  | 'engine.start'
-  | 'workflow.get'
-  | 'workflow.configure'
-  | 'workflow.context'
-  | 'preview.get'
-  | 'workspaces.list'
-  | 'rebase.check'
-  | 'review.restore'
-  | 'acp.connect'
-  | 'acp.cleanup'
-  | 'acp.spawn'
-  | 'acp.initialize'
-  | 'acp.session.new'
-  | 'acp.authenticate';
+export type PerformanceStage = 'activation' | 'acp.connect' | 'acp.cleanup' | 'acp.spawn' | 'acp.initialize' | 'acp.session.new' | 'acp.authenticate';
 
 export interface PerformanceRecord {
   version: 1;

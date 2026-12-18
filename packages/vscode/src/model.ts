@@ -1,0 +1,30 @@
+import type { AcpBinding, AcpStatus, AgentConfiguration, AgentReadiness, Task } from '@warden/shared';
+import type { AgentProcessInfo } from './acp/contracts.js';
+
+export type AgentChannel = 'acp' | 'anthropic';
+
+export interface WorkbenchError {
+  scope: string;
+  message: string;
+  code?: string;
+}
+
+/** Everything the native views render. Built fresh on each read; views compare signatures. */
+export interface WorkbenchState {
+  folder?: string;
+  loading: boolean;
+  tasks: Task[];
+  channel: AgentChannel;
+  model: string;
+  agentConfiguration: AgentConfiguration;
+  agentReadiness: AgentReadiness;
+  ready: boolean;
+  /** Tasks whose agent submitted edits and is waiting for the user. */
+  reviewing: string[];
+  activity: Record<string, string>;
+  errors: WorkbenchError[];
+}
+
+export type AgentProcess =
+  | (AgentProcessInfo & { kind: 'workbench'; status: AgentReadiness['status'] })
+  | (AgentProcessInfo & { kind: 'task'; binding: AcpBinding; status: AcpStatus });

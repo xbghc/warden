@@ -1,104 +1,77 @@
 # VS Code
 
-The Marketplace display name is **Warden Workspace Review**; the extension ID remains `xbghc.warden`.
-The extension is the product entry point. It invokes the typed `@warden/engine` API directly, without
-HTTP, a listening port, a browser server or an installed Warden CLI.
+Warden is a workspace extension. It runs beside the folder in desktop VS Code, Remote SSH, WSL and
+Dev Containers, requires VS Code 1.106 or newer and Workspace Trust, and uses the first workspace
+folder as the user's folder. [Workflow](workflow.md) defines the product; this page describes its
+native surfaces.
 
 ## Install from source
 
 ```sh
 pnpm install
 pnpm package:vscode
-code --install-extension packages/vscode/warden-0.26.3.vsix
+code --install-extension packages/vscode/warden-<version>.vsix
 ```
-
-Warden automatically uses the Git repository of the single open folder; there is no separate project selector.
-Open the primary directory and configure an agent through **Warden: Configure ACP**. Warden connects
-automatically at startup and after profile changes. Once connected, choose **Warden: Select Base Branch**. The branch must be checked out in
-primary. In a multi-root window, **Warden: Select Repository** selects one repository; the selection is remembered.
-Git and user-script dependencies must exist where the workspace lives. VS Code 1.106 or newer and Workspace Trust are required;
-browser-only virtual filesystems are unsupported. SSH, WSL and containers use the workspace extension host.
 
 ## Workbench
 
-The Warden sidebar stacks two native collapsible views: **Workbench** and **Settings**. Both appear
-by default; Settings uses a native tree for ACP controls and scripts. Workbench contains ordered tasks as
-top-level items, without grouping rows. A task describes planned work; its
-**Workspace** is its allocated execution context, with an assigned directory and branch. **Sync Preview** composes saved content into the
-preview directory; **Rebase** brings a task workspace forward through an explicit rebase.
+The Warden sidebar stacks two native tree views: **Workbench** and **Settings**.
 
-Task context menus and the Command Palette offer **Delete Task…**. Confirmation discards the task's
-pending work and releases its workspace without a backup, normally retaining the directory and
-ignored local environment files. A local agent connection is closed as part of that confirmed action.
-Already contributed base-branch commits remain. Interrupted cleanup stays visible with **Retry Delete**.
+Workbench lists tasks in the order the user arranged. **New Task** asks for a title, saves the task
+and opens its Task Chat. Selecting a task opens its chat. Drag a task, or use **Move Task Up** and
+**Move Task Down** (Alt+Up, Alt+Down), to reorder; order has no other meaning. **Rename Task** and
+**Delete Task…** are in the task's context menu. Deleting stops the task's agent, discards its
+conversation view and edit list, and changes no file in the user's folder.
 
-Warden's sidebar and activity-bar entry appear only when the window contains at least one workspace
-folder. An empty window or a saved workspace with no folders does not show a repository picker.
-Warden automatically connects to the configured ACP server. **Configure ACP** stays hidden during
-workspace loading and pending connections. If setup, authentication or recovery is needed after loading,
-Workbench contains only **Configure ACP**, revealing the Settings view below it. There is no separate
-connection-check page. Connection progress, errors, authentication and reconnect controls live in Settings.
-Repository discovery shows **Opening repository…**. Once connected, it offers **Select Repository** when needed and
-**Select Base Branch**. An existing branch resumes its saved workbench. Other workflow panels link to
-Settings while unavailable, and ordinary commands remain blocked until connected.
+Until an agent is available the view shows only **Configure ACP**, which reveals Settings. While the
+first connection is in progress the view stays empty. On the `anthropic` channel the view is
+available immediately.
 
-Selecting a base branch starts tracking it in Warden, including branches without tasks. Switching
-the primary checkout in Git or VS Code automatically restores previously tracked branches.
-Untracked branches and detached HEAD show no tasks, preview status, synchronization checks or recovery
-messages. Automatic preview updates pause, and **Select Base Branch** remains available to start using
-Warden there. Selection is remembered per
-repository and base branch. Existing tasks and commit drafts remain
-with their tasks. Branches at the same commit are still separate contexts; old page actions are rejected
-after a switch. Existing native diffs and ACP conversations retain their original task.
+A task row shows what needs attention: **Review** when a submission is waiting, the agent's
+activity while it responds or waits for a permission, **Applied** once its edits were accepted, and
+**Failed** with the reason in its tooltip when its last command failed. The view badge and a status
+bar item count the submissions waiting for review. **Show Output** opens the Warden log channel.
 
-Finish delivery preparation and disconnect preview connections before switching between tracked branches.
-If Git switches to another tracked branch while either is still active, the sidebar explains why Warden
-remains on the previous branch and asks you to return there to resolve it. Untracked branches quietly
-retain that work for your return. Unfinished Git operations never select another requirement.
+## Review
 
-The native workbench tree opens directly into tasks and their changed files. With no tasks, **New Task**
-is available in the empty view and heading. The heading exposes refresh, add-task and rebase; its
-**More Actions** (⋯) offers the configured **Run Preview** command, otherwise **Open Preview Terminal**,
-and reveals **Settings** in the sidebar. Repository selection appears only when needed or in multi-root
-windows; preview recovery actions appear while their failures persist. Preview has no editor page or tree row.
-The status bar shows preview synchronization; conflicts and setup failures remain visible above the task list.
-Each allocated task offers Agent, preview connection and commit as inline actions; its context menu holds opening the workspace,
-renaming, delivery records, synchronization, copying and recovery. Allocation failures expose
-retry on the same task; script failure rows expose script output and retry.
+A task with a waiting submission expands into the files its edit list would change. Selecting a file
+opens VS Code's native diff editor: the left side is the file in the user's folder as it is now, the
+right side is a read-only snapshot of what accepting would write. A new file is compared with an
+empty document. In a snapshot, **Ctrl+Alt+C** (**Cmd+Alt+C**) copies the file location or the
+selected line range.
 
-Task file lists collapse independently and preserve that choice across refreshes. Selecting a task
-opens its Task Chat while keeping any existing native diff and scroll intact; background updates do not advance a pinned review.
-Drag a task or press Alt+Up/Down with its row focused to change plan order. The Command Palette also
-provides an explicit move picker. Drag data and menu actions are bound to the originating repository
-session, so old operations cannot affect another requirement after navigation.
+**Accept Edits** and **Reject Edits…** are inline on the task row, in its context menu and in the
+Command Palette. A decision covers the whole submission.
 
-Add-task uses a native input box for the title. Enter creates the task and automatically assigns its
-workspace and branch, then runs the configured initialization script. Escape cancels while retaining
-the draft and prior task selection. Drafts belong to their repository and base branch and
-clear after the task is saved. Directory and storage details require no user input. Older unallocated
-plans are prepared automatically on use; archived plans require restoration. Creating a task does not launch an agent.
+- **Reject Edits…** opens an input box. Its text is returned to the agent as the result of `submit`
+  and the edit list is kept. Dismissing the box decides nothing.
+- **Accept Edits** matches every edit again in the files as they are then and writes all of them, or
+  none. After a successful write the task is **Applied**, its agent session is closed and it accepts
+  no further messages. If an edit does not match, nothing is written, the row lists
+  `Edit #N cannot be applied`, and the agent receives the same message so it can redo those edits.
+- Accepting is refused while a file the submission changes has unsaved changes in an editor. Save or
+  revert it first.
 
-The commit action uses a native input box. Enter submits with ordinary Git hooks and signing;
-Escape retains the draft without staging. Task, repository and review version stay pinned while
-typing. Failures remain visible in the row tooltip and native notifications; context actions expose
-recovery and re-review. Opening a workspace uses a new VS Code window.
+If the agent's process ends or the window reloads while a submission waits, the submission is
+withdrawn and the edit list is kept; ask the agent to submit again. See [Edit lists](edits.md) for
+the matching rules.
 
-Delivery records use native pickers leading to read-only commit diffs. Script output uses the Warden
-output channel. **Rename Task** uses a native input box prefilled with the saved title; tasks have
-no notes. Batch rebase retains a dedicated editor panel. Settings opens setup scripts in native text editors;
-Save updates the script for its original repository, preserving unrelated script configuration and
-distinct legacy reuse scripts. Unsaved edits stay in the editor; stale repository or script versions
-cannot overwrite current configuration. Workspace scripts run on allocation; preview setup retains its normal automatic triggers. Preview diagnostics use the Warden output channel. Task Chat uses the Secondary Side Bar. Prefer native controls
-for future interactions and choose a webview only when its particular layout warrants one.
+## Agent channel
 
-Packaged webviews follow VS Code themes and send a finite validated action vocabulary to the host.
-ACP conversations retain their original task independently of tree selection.
+**Settings › Agent Channel** opens `warden.agent` in User or Remote User settings.
+
+| Value | Meaning |
+| --- | --- |
+| `acp` (default) | Start the configured ACP agent in the user's folder. Warden offers it the four edit tools as an MCP server and declines its own write and command requests. |
+| `anthropic` | Call the Anthropic Messages API with the user's own credentials from the extension host environment. The model has only the tools Warden supplies. `warden.anthropicModel` chooses the model, `claude-haiku-5-5` by default. |
+
+A task keeps the channel, and on `anthropic` the model, it was created with. Changing the setting
+affects new tasks only.
 
 ## ACP agent configuration
 
-ACP is the currently implemented integration. The [agent contract](agent.md#minimum-integration-contract)
-requires messaging and task-workspace binding, not ACP or ownership of the agent process. Other
-integrations must implement and verify those capabilities before they can unlock the workbench.
+This section applies to the `acp` channel. On the `anthropic` channel there is no profile and no
+agent process; see [Agent channel](#agent-channel).
 
 Use **Configure ACP** to reveal the native **Settings** view below Workbench and expand its ACP section,
 including when it was previously collapsed or hidden. **Choose Agent Preset** opens the
@@ -109,8 +82,8 @@ configured profile. No profile picker opens automatically.
 
 The startup connection initializes ACP and an empty session without a work prompt or Warden task.
 It stays open while Warden runs. Configuration replacement, disconnect, failure and shutdown close its
-stream and stop its owned process. Task conversations keep separate connections in their own workspace
-directories; shutdown closes those too. Saving profiles or reopening Warden never resumes task work.
+stream and stop its owned process. Task conversations keep separate connections, all started in
+the user's folder; shutdown closes those too. Saving profiles or reopening Warden never resumes task work.
 If authentication is required, sign in explicitly in Settings or externally and use **Connect ACP**.
 Failures retain their reason and reconnect controls; Warden does not restart a failing agent repeatedly.
 An empty session cannot guarantee provider behavior deferred until an actual prompt. Existing task
@@ -215,22 +188,24 @@ Preset saves preserve whichever format is already configured; new configurations
 Saving User or Remote User settings triggers the normal automatic connection. Errors and
 authentication actions appear in Warden Settings; detailed diagnostics are in **Output → Warden**.
 
+
 ### Task Chat
 
 Open a task's **Chat with Agent** to show **Task Chat** in the Secondary Side Bar. Opening automatically
 resumes the saved session or creates the first session, without a manual connect or create step.
-New conversations use the agent verified in workbench setup; existing conversations retain their agent.
-Agent configuration and the ACP setup guide stay in workbench setup and settings.
+New ACP conversations use the agent verified in Settings; existing conversations retain their agent.
+A task created on the `anthropic` channel shows the same chat without profile, session selectors or
+permission requests.
 **Switch Task Chat** in the view title chooses another task; selecting a task
 in the workbench opens the same chat. **Open Chat in Editor** expands the same conversation;
 **Move Chat to Side Bar** returns it. Only one surface edits a task's chat at a time, while different
 tasks may be expanded side by side. Drafts and reading positions survive switching. The composer
 stays at the bottom, and session details and history scroll within the available height.
-Hiding or switching a chat leaves its agent running. Task rows show permission requests, activity
-and failures without stealing focus. VS Code remembers user changes to the view's location.
+Hiding or switching a chat leaves its agent running. Task rows show a waiting review, permission
+requests, activity and failures without stealing focus. VS Code remembers user changes to the view's location.
 
 Opening a chat never sends a prompt. The view shows replies, tool activity and permission choices supplied by
-the agent. Select an advertised authentication method if needed; terminal-based login must be completed
+the agent. Requests to edit, delete, move or run commands are declined by Warden and do not appear. Select an advertised authentication method if needed; terminal-based login must be completed
 separately on the same host. There are no client-side file or terminal tool callbacks.
 
 Connected conversations display the agent's session configuration selectors, such as model, mode or
@@ -242,138 +217,45 @@ and cost, live notices and context-compaction updates are displayed when the age
 These reports do not change task state or run Git operations.
 Mode, Model and reasoning effort appear in one row below the message text, followed by Send.
 Only selectors provided by the agent appear; long values truncate rather than wrap. Other agent
-configuration options are not displayed. Task diffs open from the task in the native sidebar, not
-from the chat header. **More Chat Actions** contains **New Session** and **Info: Show** /
-**Info: Hide**, which toggles task paths, agent identity, session title and usage. Messages carry no
+configuration options are not displayed. Submitted edits are reviewed from the task in the native
+sidebar, not from the chat. **More Chat Actions** contains **New Session** and **Info: Show** /
+**Info: Hide**, which toggles the folder path, agent identity, session title and usage. Messages carry no
 You/Agent sender label; user messages are set apart by their background.
 Enter sends, Shift+Enter inserts a line, and the send button becomes Stop Turn while responding.
 Permission requests, live notices and connection errors remain directly visible.
 
 **Warden: Add Selection to Task Chat** appends selected editor text to a chosen task's draft; it does not send
-the message. The excerpt includes its file or immutable review snapshot, line range and an unsaved
-content label when applicable. The original editor and native review remain unchanged.
+the message. The excerpt includes its file or proposed-content snapshot, line range and an unsaved
+content label when applicable.
 
-The conversation retains its original task, workspace identity and repository. One extension window owns each
+The conversation retains its original task and folder. One extension window owns each
 task's executable connection; other tasks can run independently. Conversation records persist outside
-the source repository. Reopening a disconnected chat loads the original session when the agent supports
+the user's folder. Reopening a disconnected chat loads the original session when the agent supports
 it. Otherwise **New Session** starts again while retaining previous history. Warden never
 silently resends a prompt whose outcome is uncertain.
 
 **Stop Turn** requests cancellation. **Settings › ACP › Agent Processes** lists the agent processes
 Warden started in this window: the workbench connection and each live task conversation, with its
-agent, status and PID. The tooltip shows the workspace, repository, start time and executable. Selecting
+agent, status and PID. The tooltip shows the folder, start time and executable. Selecting
 a task row opens its chat. **End Agent Process** closes that connection and its process; a responding or
 permission-waiting process asks for confirmation first, and a row whose process was already replaced
 does nothing. Other windows list their own processes. These actions do not promise that every command
-started by the agent has stopped. The agent owns its child commands and execution policies; coordinate
-ongoing work before Git mutations. A turn ending never connects preview, commits, delivers or rebases.
-Native review and its source/baseline pins remain unchanged.
+started by the agent has stopped. Ending a process withdraws a pending submission and keeps the edit
+list. A turn ending changes no file; only an accepted submission does.
 
 The implementation is tested with an SDK-compatible child-agent fixture and packaged extension flows.
 That does not establish support for an untested authenticated third-party agent. See
 [Working with agents](agent.md) and the [ACP design](acp-design.md) for the supported boundary.
 
-## Edit, review and run
 
-Edit and save human code in primary. Agents edit task workspaces through their own tools. Both sides of native
-`warden-review` diffs are read-only snapshots. **Warden: Copy Review Location**, also available from the editor
-context menu and Ctrl+Alt+C / Cmd+Alt+C, copies the original relative path and selected line range.
-Snapshots can be read after a window reload, but a restored tab does not authorize a delivery.
+## Settings
 
-Task review pins the source HEAD, saved content tree when applicable, delivery boundary and primary
-HEAD. Changed saved content, a newer source commit or a changed baseline requires reopening the
-current diff. Background refresh cannot advance the version the user reviewed. Saved uncommitted
-changes can be connected to preview and delivered directly without a task commit. Binary changes
-identify the pinned version for external review.
-There are no read markers, staging controls or review-completion declarations.
-
-Task workspaces are independent clones beside primary. Preview uses an external shared repository at
-`<primary>-warden/repo.git`; primary remains independent. Preview is never added as a workspace root.
-Its directory retains ignored dependencies and caches. Unexpected source edits there stop publication
-and remain available for manual handling. A conflicting initial connection fails without changing the
-selected combination; later conflicts keep the last coherent preview and report stale content.
-
-**Open Preview Terminal** opens or reveals a native terminal for the current repository and preview
-directory. It reuses a live matching terminal; a closed terminal or a different repository or directory
-gets a new one. When shell integration reports a changed cwd, that terminal is not reused.
-**Run Preview** executes the optional
-`warden.previewCommand` through VS Code Tasks there. Other user terminals, tasks and debug sessions
-are not redirected. Use the displayed preview path or `${command:warden.previewPath}` where supported.
-The workbench's **More Actions** menu shows **Run Preview** when that command is configured, otherwise
-**Open Preview Terminal**. Normal saved changes synchronize automatically. **Sync Preview** appears
-in the menu for stale, conflicting, failed or paused synchronization; **Rerun Preview Setup** appears
-for a failed configured setup script. Recovery entries remain visible until the problem clears.
-Conflicts still require inspecting the affected paths and adjusting the sources or connections.
-The Command Palette retains all preview commands, including **Open Preview Terminal**, **Sync Preview**,
-**Copy Preview Path** and **Show Preview Output**, regardless of the compact menu's selection.
-Clicking the preview status bar opens **Show Preview Output**: current composition, directory, last
-successful sync, conflict paths and recorded setup status, output and exit code. Reading output does
-not synchronize or run setup. **Refresh** only rereads visible state; it does not invoke **Sync Preview**.
-**Select Base Branch** remains in initial setup and the Command Palette. Later context changes follow
-tracked branches checked out through Git in primary. Settings is the single configuration entry in More Actions;
-the unavailable-agent welcome still offers **Configure ACP**.
-
-The engine combines repository-change hints, state-file notifications and periodic checks. Preview
-publication still compares content hashes and debounces updates. A separate background-owner lease
-prevents duplicate preview writers in multiple windows; writes retain the existing repository lock.
-Closing the final Warden window stops synchronization. On reopening, journals and actual content are
-checked before preview synchronization resumes. Existing preview programs are not restarted or killed by Warden.
-
-## Environment setup
-
-Expand **Settings** below Workbench, use **More Actions (⋯) → Settings**, or run **Warden: Settings**.
-Select **Workspace Setup Script** or **Preview Setup Script** to edit a multiline shell script in the
-native text editor. Save updates the original repository's configuration; clearing and saving removes
-the script. Initialization runs for every fresh allocation, including when an internally available
-directory is used. A distinct legacy reuse script has its own row and is preserved when editing the
-workspace setup script. **Preview Command** opens the native VS Code setting for the development server.
-
-Preview setup runs on initialization, successful code updates, configuration changes and explicit retry.
-Its success, output and exit code are separate from code synchronization. It receives `WARDEN_REPO`,
-`WARDEN_WORKTREE`, `WARDEN_PREVIEW`, `WARDEN_DEVELOPMENT_BRANCH` and `WARDEN_HOOK_EVENT=preview`.
-Workspace initialization receives the task context documented in [Working with agents](agent.md).
-Use **Rerun Preview Setup** on the configured **Preview Setup Script** row for an explicit rerun,
-including after a successful run. The action remains bound to that row's repository and branch context.
-Scripts use the existing POSIX shell selection, ten-minute timeout and bounded output. Windows uses
-Git for Windows' shell. Task descriptions never become executable script configuration.
-
-## Delivery and history
-
-Review the intended version, then use the commit action on its task row. VS Code opens its
-top input box for the commit message; Enter submits and Escape cancels while preserving the draft.
-Cancellation does not stage files. The submitted message and reviewed versions are fixed for that operation. Unrelated primary
-edits block delivery. Other connections remain in the independent preview. Ordinary commit hooks and
-signing run in primary; success records the exact commit and delivery association.
-
-A hook failure retains the prepared contents. Fix the cause, reopen the retained staged diff, and retry.
-A manually created commit must be reopened before recording it. Interrupted preparation has an explicit
-recovery action. **Finish Recovered Commit Preparation** remains available only after the original primary content has
-been restored and verified; it does not reset or clean user files. Commit success and subsequent preview
-failure are separate results.
-
-**Rebase** displays checks with their revisions and times. Select one, several or all, then request
-rebase. Every result is displayed, including skipped and failed items. Checks never mutate active files;
-Git cleanliness does not establish agent idleness. With `warden.autoRebase` on (the default), idle
-workspaces that check as **Can Rebase** are rebased automatically and a notification names them; a
-skipped automatic rebase shows a warning. See [Automatic rebase](worktrees.md#automatic-rebase).
-
-Use VS Code's native Source Control Graph to browse base-branch commit history. Warden's
-history browser and arrangement interface are deferred. Existing history drafts and engine journals
-are retained; refresh and branch switching do not read or modify those drafts. Per-task delivery
-records still open their commits through the native picker and diff flow.
-
-## Existing data
-
-The extension keeps the existing state-file path, schema version 1, unknown historical metadata,
-numbered task directories, external Git storage and operation journals. It does not move task state
-into a window-local store. Only UI selection and drafts use VS Code workspace storage. Native review
-snapshots use extension storage. Older primary-directory previews retain their ownership-checked migration.
-
-Stop old Warden CLI processes before adopting this version. Old versions cannot interpret all current
-preview and recovery semantics; a new compatibility marker cannot make old code enforce them. The
-repository contains a legacy in-process HTTP adapter only under `test/compat`, for regression tests.
-It is not packaged or runnable as a product server. Existing external initialization scripts keep their
-context, but scripts that used retired Warden CLI commands must be updated to use their own tools.
+| Setting | Scope | Purpose |
+| --- | --- | --- |
+| `warden.agent` | User, Remote User | Channel for new tasks: `acp` or `anthropic` |
+| `warden.anthropicModel` | User, Remote User | Model ID for tasks created on the `anthropic` channel |
+| `warden.acpAgents` | User, Remote User | Named ACP agents: command, arguments and optional environment |
+| `warden.acpAutoApproveReads` | User, Remote User | Approve an ACP agent's explicit reads of existing files in the user's folder once, without asking |
 
 ## Automated publishing
 
@@ -381,7 +263,7 @@ Only an explicitly requested `vX.Y.Z` tag publishes `xbghc.warden`. The extensio
 source; the repository root is a private workspace without an npm binary or publishing entry.
 `pnpm check:release` validates release metadata; `pnpm check:vscode` validates the packaged assets.
 
-CI tests the TypeScript and Git CLI engine on Windows, Linux and macOS, packages one JavaScript VSIX,
+CI runs the unit and agent-process tests on Windows, Linux and macOS, packages one JavaScript VSIX,
 and exercises that same artifact in minimum-supported and stable VS Code hosts on all three platforms.
 The release workflow publishes the tested bytes through the existing `vscode-marketplace` Entra
 federated identity. Manual runs only verify Marketplace authentication. No local publication is performed.

@@ -1,8 +1,8 @@
 {
   "name": "warden",
-  "displayName": "Warden Workspace Review",
-  "description": "Plan parallel workspaces, review with native diffs, and run an isolated live preview.",
-  "version": "0.26.3",
+  "displayName": "Warden",
+  "description": "Give an agent a task, review the edits it proposes as native diffs, and apply them only when you accept.",
+  "version": "0.27.0",
   "publisher": "xbghc",
   "license": "MIT",
   "repository": {
@@ -26,11 +26,11 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
-      "description": "Warden runs Git, commit hooks and explicitly configured setup scripts."
+      "description": "Warden starts the configured agent in the workspace folder and writes accepted edits to it."
     },
     "virtualWorkspaces": {
       "supported": false,
-      "description": "Warden needs a local or remote filesystem and Git."
+      "description": "Warden needs a local or remote filesystem."
     }
   },
   "contributes": {
@@ -78,36 +78,10 @@
     },
     "commands": [
       {
-        "command": "warden.selectRepository",
-        "title": "Select Repository",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
         "command": "warden.refresh",
         "title": "Refresh",
         "category": "Warden",
         "icon": "$(refresh)",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.configure",
-        "title": "Select Base Branch",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.viewAsTree",
-        "title": "View as Tree",
-        "category": "Warden",
-        "icon": "$(list-tree)",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.viewAsList",
-        "title": "View as List",
-        "category": "Warden",
-        "icon": "$(list-flat)",
         "enablement": "warden.agentReady"
       },
       {
@@ -118,136 +92,8 @@
         "enablement": "warden.agentReady"
       },
       {
-        "command": "warden.taskActions",
-        "title": "Task Actions",
-        "category": "Warden",
-        "icon": "$(ellipsis)",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.startTask",
-        "title": "Retry Workspace Allocation",
-        "category": "Warden",
-        "icon": "$(refresh)"
-      },
-      {
-        "command": "warden.renameTask",
-        "title": "Rename Task",
-        "category": "Warden",
-        "icon": "$(edit)"
-      },
-      {
-        "command": "warden.deleteTask",
-        "title": "Delete Task…",
-        "category": "Warden",
-        "icon": "$(trash)"
-      },
-      {
-        "command": "warden.retryDeleteTask",
-        "title": "Retry Delete",
-        "category": "Warden",
-        "icon": "$(refresh)"
-      },
-      {
-        "command": "warden.moveTask",
-        "title": "Reorder Tasks",
-        "category": "Warden"
-      },
-      {
-        "command": "warden.connect",
-        "title": "Connect / Disconnect Preview",
-        "category": "Warden",
-        "icon": "$(plug)"
-      },
-      {
-        "command": "warden.openDiff",
-        "title": "View Diff",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.deliver",
-        "title": "Commit to Base Branch",
-        "category": "Warden",
-        "icon": "$(check)"
-      },
-      {
-        "command": "warden.retryHook",
-        "title": "Retry Workspace Setup",
-        "category": "Warden"
-      },
-      {
-        "command": "warden.resumeTask",
-        "title": "Finish Recovered Commit Preparation",
-        "category": "Warden"
-      },
-      {
-        "command": "warden.previewTerminal",
-        "title": "Open Preview Terminal",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.runPreview",
-        "title": "Run Preview",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.previewPath",
-        "title": "Copy Preview Path",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.refreshPreview",
-        "title": "Sync Preview",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.setup",
-        "title": "Rerun Preview Setup",
-        "category": "Warden",
-        "icon": "$(debug-restart)"
-      },
-      {
-        "command": "warden.configureScripts",
-        "title": "Settings",
-        "category": "Warden"
-      },
-      {
-        "command": "warden.rebase",
-        "title": "Rebase",
-        "category": "Warden",
-        "icon": "$(sync)"
-      },
-      {
-        "command": "warden.copyWorkspace",
-        "title": "Copy Workspace Path",
-        "category": "Warden"
-      },
-      {
-        "command": "warden.importNotes",
-        "title": "Import Legacy Notes",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
         "command": "warden.selectTask",
         "title": "Open Task Chat",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.showPreview",
-        "title": "Show Preview Output",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.copyLocation",
-        "title": "Copy Review Location",
         "category": "Warden",
         "enablement": "warden.agentReady"
       },
@@ -255,42 +101,35 @@
         "command": "warden.chat",
         "title": "Chat with Agent",
         "category": "Warden",
-        "icon": "$(comment-discussion)"
-      },
-      {
-        "command": "warden.configureAgents",
-        "title": "Configure ACP",
-        "category": "Warden"
-      },
-      {
-        "command": "warden.chooseAgentPreset",
-        "title": "Choose Agent Preset",
-        "category": "Warden"
-      },
-      {
-        "command": "warden.sendSelectionToAgent",
-        "title": "Add Selection to Task Chat",
-        "category": "Warden",
+        "icon": "$(comment-discussion)",
         "enablement": "warden.agentReady"
       },
       {
-        "command": "warden.openWorkspace",
-        "title": "Open Workspace",
+        "command": "warden.switchChat",
+        "title": "Switch Task Chat",
         "category": "Warden",
-        "icon": "$(folder-opened)"
-      },
-      {
-        "command": "warden.syncTask",
-        "title": "Rebase Available",
-        "category": "Warden",
-        "icon": "$(sync)",
+        "icon": "$(list-selection)",
         "enablement": "warden.agentReady"
       },
       {
-        "command": "warden.syncConflict",
-        "title": "Rebase Conflicts Expected: View Details",
+        "command": "warden.expandChat",
+        "title": "Open Chat in Editor",
         "category": "Warden",
-        "icon": "$(warning)",
+        "icon": "$(link-external)",
+        "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.renameTask",
+        "title": "Rename Task",
+        "category": "Warden",
+        "icon": "$(edit)",
+        "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.deleteTask",
+        "title": "Delete Task…",
+        "category": "Warden",
+        "icon": "$(trash)",
         "enablement": "warden.agentReady"
       },
       {
@@ -308,60 +147,51 @@
         "enablement": "warden.agentReady"
       },
       {
-        "command": "warden.taskHistory",
-        "title": "Commits",
+        "command": "warden.openDiff",
+        "title": "View Diff",
         "category": "Warden",
-        "icon": "$(history)"
-      },
-      {
-        "command": "warden.taskOutput",
-        "title": "Show Setup Script Output",
-        "category": "Warden",
-        "icon": "$(output)"
-      },
-      {
-        "command": "warden.copyBrief",
-        "title": "Copy Task Brief",
-        "category": "Warden",
-        "icon": "$(copy)"
-      },
-      {
-        "command": "warden.restoreTask",
-        "title": "Restore Archived Task",
-        "category": "Warden",
-        "icon": "$(discard)"
-      },
-      {
-        "command": "warden.recoverDelivery",
-        "title": "Recover Commit Preparation",
-        "category": "Warden",
-        "icon": "$(debug-restart)"
-      },
-      {
-        "command": "warden.recordDelivery",
-        "title": "Record Reviewed Commit",
-        "category": "Warden",
-        "icon": "$(check)"
-      },
-      {
-        "command": "warden.reviewTask",
-        "title": "Review Current Changes",
-        "category": "Warden",
-        "icon": "$(diff)"
-      },
-      {
-        "command": "warden.switchChat",
-        "title": "Switch Task Chat",
-        "category": "Warden",
-        "icon": "$(list-selection)",
         "enablement": "warden.agentReady"
       },
       {
-        "command": "warden.expandChat",
-        "title": "Open Chat in Editor",
+        "command": "warden.acceptEdits",
+        "title": "Accept Edits",
         "category": "Warden",
-        "icon": "$(link-external)",
+        "icon": "$(check)",
         "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.rejectEdits",
+        "title": "Reject Edits…",
+        "category": "Warden",
+        "icon": "$(close)",
+        "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.copyLocation",
+        "title": "Copy Review Location",
+        "category": "Warden",
+        "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.sendSelectionToAgent",
+        "title": "Add Selection to Task Chat",
+        "category": "Warden",
+        "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.showOutput",
+        "title": "Show Output",
+        "category": "Warden"
+      },
+      {
+        "command": "warden.configureAgents",
+        "title": "Configure ACP",
+        "category": "Warden"
+      },
+      {
+        "command": "warden.chooseAgentPreset",
+        "title": "Choose Agent Preset",
+        "category": "Warden"
       },
       {
         "command": "warden.checkAgent",
@@ -390,69 +220,34 @@
     "menus": {
       "view/title": [
         {
-          "command": "warden.refresh",
-          "when": "warden.agentReady && (view == warden.task && warden.hasDevelopmentBranch)",
+          "command": "warden.createTask",
+          "when": "view == warden.task && warden.agentReady",
           "group": "navigation@1"
         },
         {
-          "command": "warden.createTask",
-          "when": "warden.agentReady && (view == warden.task && warden.hasDevelopmentBranch)",
+          "command": "warden.refresh",
+          "when": "view == warden.task && warden.agentReady",
           "group": "navigation@2"
         },
         {
-          "command": "warden.viewAsTree",
-          "when": "warden.agentReady && view == warden.task && warden.hasDevelopmentBranch && warden.fileViewMode == list",
-          "group": "navigation@4"
-        },
-        {
-          "command": "warden.viewAsList",
-          "when": "warden.agentReady && view == warden.task && warden.hasDevelopmentBranch && warden.fileViewMode == tree",
-          "group": "navigation@4"
-        },
-        {
-          "command": "warden.selectRepository",
-          "when": "warden.agentReady && (view == warden.task && (warden.repositoryState == unselected || (warden.repositoryState == ready && warden.multipleRoots)))",
-          "group": "4_repository@1"
-        },
-        {
-          "command": "warden.configureScripts",
-          "when": "view == warden.task && warden.agentReady",
+          "command": "warden.configureAgents",
+          "when": "view == warden.task",
           "group": "5_settings@1"
         },
         {
-          "command": "warden.rebase",
-          "when": "warden.agentReady && (view == warden.task && warden.hasDevelopmentBranch)",
-          "group": "navigation@3"
+          "command": "warden.showOutput",
+          "when": "view == warden.task",
+          "group": "5_settings@2"
         },
         {
           "command": "warden.switchChat",
-          "when": "warden.agentReady && (view == warden.taskChat)",
+          "when": "warden.agentReady && view == warden.taskChat",
           "group": "navigation@1"
         },
         {
           "command": "warden.expandChat",
-          "when": "warden.agentReady && (view == warden.taskChat && warden.chatInSidebar)",
+          "when": "warden.agentReady && view == warden.taskChat && warden.chatInSidebar",
           "group": "navigation@2"
-        },
-        {
-          "command": "warden.refreshPreview",
-          "when": "warden.agentReady && view == warden.task && warden.hasDevelopmentBranch && warden.previewNeedsSync",
-          "group": "3_recovery@1"
-        },
-        {
-          "command": "warden.runPreview",
-          "when": "warden.agentReady && view == warden.task && warden.hasDevelopmentBranch && warden.hasPreviewCommand",
-          "group": "2_preview@1"
-        },
-        {
-          "command": "warden.previewTerminal",
-          "when": "warden.agentReady && view == warden.task && warden.hasDevelopmentBranch && !warden.hasPreviewCommand",
-          "group": "2_preview@1"
-        },
-        {
-          "command": "warden.setup",
-          "when": "warden.agentReady && view == warden.task && warden.hasDevelopmentBranch && warden.hasPreviewSetup && warden.previewSetupFailed",
-          "group": "3_recovery@2"
         }
       ],
       "commandPalette": [
@@ -473,14 +268,6 @@
           "when": "false"
         },
         {
-          "command": "warden.syncTask",
-          "when": "false"
-        },
-        {
-          "command": "warden.syncConflict",
-          "when": "false"
-        },
-        {
           "command": "warden.moveTaskUp",
           "when": "false"
         },
@@ -489,159 +276,7 @@
           "when": "false"
         },
         {
-          "command": "warden.taskOutput",
-          "when": "false"
-        },
-        {
-          "command": "warden.restoreTask",
-          "when": "false"
-        },
-        {
-          "command": "warden.recoverDelivery",
-          "when": "false"
-        },
-        {
-          "command": "warden.recordDelivery",
-          "when": "false"
-        },
-        {
-          "command": "warden.reviewTask",
-          "when": "false"
-        },
-        {
-          "command": "warden.startTask",
-          "when": "false"
-        },
-        {
-          "command": "warden.selectRepository",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.refresh",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.viewAsTree",
-          "when": "warden.agentReady && warden.hasDevelopmentBranch && warden.fileViewMode == list"
-        },
-        {
-          "command": "warden.viewAsList",
-          "when": "warden.agentReady && warden.hasDevelopmentBranch && warden.fileViewMode == tree"
-        },
-        {
-          "command": "warden.configure",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.createTask",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.taskActions",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.renameTask",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.moveTask",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.connect",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.deliver",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.retryHook",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.resumeTask",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.previewTerminal",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.runPreview",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.previewPath",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.refreshPreview",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.setup",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.rebase",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.copyWorkspace",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.importNotes",
-          "when": "warden.agentReady"
-        },
-        {
           "command": "warden.selectTask",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.showPreview",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.copyLocation",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.chat",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.sendSelectionToAgent",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.openWorkspace",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.taskHistory",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.copyBrief",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.switchChat",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.expandChat",
-          "when": "warden.agentReady"
-        },
-        {
-          "command": "warden.deleteTask",
-          "when": "warden.agentReady && warden.hasDevelopmentBranch"
-        },
-        {
-          "command": "warden.retryDeleteTask",
           "when": "false"
         }
       ],
@@ -669,108 +304,48 @@
           "group": "1_process@1"
         },
         {
-          "command": "warden.setup",
-          "when": "view == warden.settings && viewItem == wardenPreviewSetup",
+          "command": "warden.acceptEdits",
+          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:review$/",
           "group": "inline@1"
         },
         {
-          "command": "warden.startTask",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:plan:allocationFailed/",
-          "group": "inline@1"
-        },
-        {
-          "command": "warden.chat",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:(workspace|plan)/",
-          "group": "inline@1"
-        },
-        {
-          "command": "warden.connect",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:workspace/",
+          "command": "warden.rejectEdits",
+          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:review$/",
           "group": "inline@2"
         },
         {
-          "command": "warden.deliver",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:workspace/ && !(viewItem =~ /prepareRecovery|recordDelivery/)",
-          "group": "inline@3"
+          "command": "warden.acceptEdits",
+          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:review$/",
+          "group": "1_review@1"
         },
         {
-          "command": "warden.openWorkspace",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:(workspace|plan)/",
-          "group": "1_workspace@1"
+          "command": "warden.rejectEdits",
+          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:review$/",
+          "group": "1_review@2"
         },
         {
-          "command": "warden.renameTask",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:/ && !(viewItem =~ /^wardenTask:deleting/)",
+          "command": "warden.chat",
+          "when": "view == warden.task && viewItem =~ /^wardenTask:/",
           "group": "2_task@1"
         },
         {
-          "command": "warden.moveTask",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:/ && !(viewItem =~ /^wardenTask:deleting/)",
+          "command": "warden.renameTask",
+          "when": "view == warden.task && viewItem =~ /^wardenTask:/",
           "group": "2_task@2"
         },
         {
-          "command": "warden.restoreTask",
-          "when": "view == warden.task && viewItem == wardenTask:archived",
-          "group": "2_task@3"
-        },
-        {
-          "command": "warden.taskHistory",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:workspace/",
-          "group": "3_review@1"
-        },
-        {
-          "command": "warden.rebase",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:workspace/",
-          "group": "3_review@2"
-        },
-        {
-          "command": "warden.resumeTask",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:.*recovery/",
-          "group": "3_review@3"
-        },
-        {
-          "command": "warden.taskOutput",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:.*hookFailed/",
-          "group": "4_recovery@1"
-        },
-        {
-          "command": "warden.retryHook",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:.*hookFailed/",
-          "group": "4_recovery@2"
-        },
-        {
-          "command": "warden.copyWorkspace",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:workspace/",
-          "group": "5_copy@1"
-        },
-        {
-          "command": "warden.copyBrief",
+          "command": "warden.moveTaskUp",
           "when": "view == warden.task && viewItem =~ /^wardenTask:/",
-          "group": "5_copy@2"
+          "group": "3_order@1"
         },
         {
-          "command": "warden.recoverDelivery",
-          "when": "view == warden.task && viewItem =~ /prepareRecovery/",
-          "group": "inline@3"
-        },
-        {
-          "command": "warden.recordDelivery",
-          "when": "view == warden.task && viewItem =~ /recordDelivery/",
-          "group": "inline@3"
-        },
-        {
-          "command": "warden.reviewTask",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:workspace/",
-          "group": "3_review@0"
+          "command": "warden.moveTaskDown",
+          "when": "view == warden.task && viewItem =~ /^wardenTask:/",
+          "group": "3_order@2"
         },
         {
           "command": "warden.deleteTask",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:/ && !(viewItem =~ /^wardenTask:deleting/)",
-          "group": "9_delete@1"
-        },
-        {
-          "command": "warden.retryDeleteTask",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:deleting/",
+          "when": "view == warden.task && viewItem =~ /^wardenTask:/",
           "group": "9_delete@1"
         }
       ]
@@ -778,23 +353,31 @@
     "configuration": {
       "title": "Warden",
       "properties": {
+        "warden.agent": {
+          "type": "string",
+          "enum": [
+            "acp",
+            "anthropic"
+          ],
+          "enumItemLabels": [
+            "ACP agent",
+            "Anthropic API"
+          ],
+          "default": "acp",
+          "scope": "machine",
+          "markdownDescription": "How new tasks reach their model. `acp` starts the configured ACP agent and offers it Warden's edit tools over MCP. `anthropic` calls the Anthropic Messages API directly with your own credentials; Warden then supplies the only tools the model has. A task keeps the channel it was created with."
+        },
+        "warden.anthropicModel": {
+          "type": "string",
+          "default": "claude-haiku-5-5",
+          "scope": "machine",
+          "markdownDescription": "Model ID for tasks created on the `anthropic` channel."
+        },
         "warden.acpAutoApproveReads": {
           "type": "boolean",
           "default": true,
           "scope": "machine",
-          "markdownDescription": "Automatically approve explicit ACP reads of existing files in this repository's primary, allocated task workspaces and preview. Directory reads, known credential files and ambiguous requests still require a choice. Uses only the agent's allow-once option; agent sandbox policies still apply. Configure in User or Remote User settings."
-        },
-        "warden.autoRebase": {
-          "type": "boolean",
-          "default": true,
-          "scope": "resource",
-          "markdownDescription": "Rebase task workspaces automatically when the base branch advances and the synchronization check finds no conflicts. Skips workspaces with uncommitted changes, an unfinished Git operation or an agent turn in progress; a conflict the check did not predict is undone. Agents running outside Task Chat are not detected."
-        },
-        "warden.previewCommand": {
-          "type": "string",
-          "default": "",
-          "scope": "resource",
-          "description": "Command to run in the preview folder. You can also use the Warden preview terminal directly."
+          "markdownDescription": "Automatically approve explicit ACP reads of existing files in the workspace folder. Directory reads, known credential files and ambiguous requests still require a choice. Uses only the agent's allow-once option; agent sandbox policies still apply. Configure in User or Remote User settings."
         },
         "warden.acpAgents": {
           "type": [
@@ -841,7 +424,7 @@
               }
             }
           },
-          "markdownDescription": "Named ACP agents, using the object inside Zed or JetBrains `agent_servers`. Each entry supplies `command`, `args` and optional `env`; its name identifies saved conversations. Legacy profile arrays remain supported. Configure only in User or Remote User settings. Open **Warden: Configure ACP → Custom Agent Example** for a commented template. Agents must run their own file and command tools.",
+          "markdownDescription": "Named ACP agents, using the object inside Zed or JetBrains `agent_servers`. Each entry supplies `command`, `args` and optional `env`; its name identifies saved conversations. Legacy profile arrays remain supported. Configure only in User or Remote User settings. Open **Warden: Configure ACP → Custom Agent Example** for a commented template. Warden offers the agent its edit tools over MCP and declines its own write and command requests.",
           "maxProperties": 40,
           "maxItems": 40,
           "propertyNames": {
@@ -928,23 +511,8 @@
       },
       {
         "view": "warden.task",
-        "contents": "Opening repository…",
-        "when": "warden.repositoryState != ready && warden.repositoryState != unselected"
-      },
-      {
-        "view": "warden.task",
-        "contents": "[Select Repository](command:warden.selectRepository)",
-        "when": "warden.agentReady && (warden.repositoryState == unselected)"
-      },
-      {
-        "view": "warden.task",
-        "contents": "[Select Base Branch](command:warden.configure)",
-        "when": "warden.agentReady && (warden.repositoryState == ready && !warden.hasDevelopmentBranch)"
-      },
-      {
-        "view": "warden.task",
         "contents": "[New Task](command:warden.createTask)",
-        "when": "warden.agentReady && warden.repositoryState == ready && warden.hasDevelopmentBranch"
+        "when": "warden.agentReady && !warden.loading"
       }
     ]
   }

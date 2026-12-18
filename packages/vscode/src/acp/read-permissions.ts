@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { realpath, stat } from 'node:fs/promises';
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
-import type { EngineOutput } from '@warden/engine';
+import type { ReadRoot } from './contracts.js';
 
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const pathKeys = new Set(['path', 'file_path', 'filePath']);
@@ -59,7 +59,7 @@ function relativeSource(root: string, file: string) {
   return relative;
 }
 
-async function observe(paths: string[], roots: EngineOutput<'repository.readRoots'>) {
+async function observe(paths: string[], roots: ReadRoot[]) {
   const resolvedRoots = await Promise.all(roots.map(async (root) => ({ ...root, canonical: await realpath(root.path) })));
   const observations = [];
   for (const file of paths) {
@@ -75,10 +75,28 @@ async function observe(paths: string[], roots: EngineOutput<'repository.readRoot
   return JSON.stringify([roots, observations]);
 }
 
-export async function approveRepositoryRead(paths: string[], roots: () => Promise<EngineOutput<'repository.readRoots'>>, validate: () => Promise<void>) {
+export async function approveRepositoryRead(paths: string[], roots: () => Promise<ReadRoot[]>, validate: () => Promise<void>) {
   const before = await observe(paths, await roots());
   if (!before) return false;
   await validate();
   // Re-read both ownership and resolved targets after asynchronous validation; never cache grants by directory name.
   return before === (await observe(paths, await roots()));
+}
+
+const mutating = new Set(['edit', 'delete', 'move', 'execute']);
+const ownTool = /\b(?:add_edit|add_file|remove_edit|submit)\b/;
+
+/**
+ * With edit lists the user's files change only through an accepted submission, so the agent's
+ * own writes and commands are declined when it asks. Returns the response to send, or nothing
+ * when the request is not such an operation. This cannot stop an agent that does not ask.
+ */
+export function declineMutation(request: RequestPermissionRequest): { outcome: 'cancelled' } | { outcome: 'selected'; optionId: string } | undefined {
+  const tool = request.toolCall;
+  const changes = tool.content?.some((item) => item.type === 'diff' || item.type === 'terminal');
+  if (!changes && !(tool.kind && mutating.has(tool.kind))) return;
+  // An agent may report Warden's own edit tools as edits. Those stay with the user, undecided.
+  if (!changes && ownTool.test(tool.title ?? '')) return;
+  const reject = request.options.find((option) => option.kind === 'reject_once');
+  return reject ? { outcome: 'selected', optionId: reject.optionId } : { outcome: 'cancelled' };
 }

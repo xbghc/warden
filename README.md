@@ -1,73 +1,63 @@
 # Warden
 
-A VS Code workbench for developing one requirement on a **base branch**, with independent
-task workspaces, native read-only review and an isolated live preview.
-Development currently prioritizes connecting changes from multiple workspaces and testing them together.
-Warden supplies the workspaces and Git operations; you choose and run your own coding tools.
-Agent integrations need messaging and task-workspace binding; ACP is the current implementation.
+A VS Code workbench for small, reviewed changes. You describe a task, an agent proposes edits
+against your files, and nothing is written until you accept them. The agent reads and proposes;
+it does not write files, run tests or run commands. Warden is meant to work with small, fast models.
 
 ## Install
 
-Install **Warden Workspace Review** (`xbghc.warden`) in VS Code and open the primary directory.
-Configure an agent through **Warden: Configure ACP**. Warden connects automatically at startup and
-after configuration changes. Once connected, choose **Warden: Select Base Branch**. Unavailable agents
-keep workspace controls hidden, with configuration and recovery in Settings.
-Only explicitly selected branches are tracked. Other branches stay quiet; switching back restores saved work.
-For custom agents, use **Custom Agent Example** in Settings or the [configuration examples](docs/vscode.md#custom-agent-examples).
-Git must be available in the workspace environment. The extension
-requires VS Code 1.106 or newer and runs in desktop VS Code, Remote SSH, WSL and Dev Containers. It requires Workspace Trust.
-There is no Warden server, browser application or CLI to start, and no separate Node installation
-is needed to use the extension.
+Install **Warden** (`xbghc.warden`) in VS Code 1.106 or newer and open a trusted folder. It runs in
+desktop VS Code, Remote SSH, WSL and Dev Containers. There is no server or CLI to start.
+
+Choose how tasks reach a model in **Settings › Agent Channel** (`warden.agent`):
+
+- `acp` (default): configure an ACP agent through **Warden: Configure ACP**. Warden connects at
+  startup, offers the agent its edit tools over MCP and declines the agent's own write and command
+  requests. Use the agent's read-only or ask-first mode. See
+  [custom agent examples](docs/vscode.md#custom-agent-examples).
+- `anthropic`: Warden calls the Anthropic Messages API with your own credentials and gives the
+  model only read tools and the edit tools. `warden.anthropicModel` chooses the model.
 
 To build a local VSIX:
 
 ```sh
 pnpm install
 pnpm package:vscode
-code --install-extension packages/vscode/warden-0.26.3.vsix
+code --install-extension packages/vscode/warden-0.27.0.vsix
 ```
 
-## Development workflow
+## The loop
 
-1. **Add a task.** Enter a title; Warden automatically assigns its workspace and branch and runs any
-   configured initialization script. A task is just its title; keep tasks small. Dragging tasks changes plan order only.
-2. **Develop.** Open Task Chat in the auxiliary sidebar, expand it into an editor when needed, or use external tools in its workspace. The same task
-   keeps its workspace across multiple deliveries.
-3. **Connect for preview.** Use each task's connection action. Saved primary content and connected
-   task changes appear in a persistent independent preview directory for tests and dev servers.
-   Tasks sit directly in the sidebar; preview commands use its menu, and synchronization stays in the status bar.
-4. **Review and commit.** Open task files in native read-only diffs. Use the workspace commit icon, enter a message in
-   VS Code’s top input box and submit the reviewed increment with ordinary Git hooks and signing.
-   Saved workspace edits can be squashed directly; no task-branch commit is required.
-5. **Synchronize.** Explicitly rebase selected workspaces when needed. Use VS Code’s native
-   Source Control Graph to inspect base-branch commit history.
+1. **Add a task.** Enter a title. Nothing is copied or branched.
+2. **Chat.** Open Task Chat and describe the change. The agent reads your folder as it is and
+   builds a numbered edit list; each edit is written against your file.
+3. **Review.** When the agent submits, the task shows **Review** and expands into the files it
+   would change. Each opens as a native diff of your current file against the proposed content.
+4. **Decide.** **Reject Edits…** returns your comment to the agent, which keeps working.
+   **Accept Edits** matches every edit again in your current files and writes all of them, or none
+   if one no longer matches. An accepted task is finished.
 
-Edit human code in primary and agent code in task workspaces. Preview is generated runtime input.
-A failed connection preserves the previous preview; a failed commit preserves recoverable content.
-No readiness declarations, task-completion checkboxes or agent-process inference are required.
-Use **Delete Task…** to discard a task after confirmation. It releases the workspace without a
-backup, normally retaining its directory and ignored environment files for later reuse.
+Warden runs no Git command. Testing and committing accepted edits stay with you.
 
 ## Keyboard
 
-Use the Command Palette for `Warden` actions. In a native review document, **Ctrl+Alt+C**
-(**Cmd+Alt+C** on macOS) copies the original relative file location or selected line range.
-All normal VS Code diff navigation and accessibility features remain available.
+Use the Command Palette for `Warden` actions. In a proposed-content snapshot, **Ctrl+Alt+C**
+(**Cmd+Alt+C** on macOS) copies the file location or selected line range. With the task list
+focused, **Alt+Up** and **Alt+Down** reorder tasks.
 
 ## Documentation
 
 | Guide | Contents |
 | --- | --- |
-| [VS Code](docs/vscode.md) | Native navigation, forms, preview runtime, scripts and migration |
-| [Workflow](docs/workflow.md) | Product responsibilities and Git operation semantics |
-| [Terminology](docs/terminology.md) | Canonical names, operation directions and status vocabulary |
-| [Interaction design](docs/design.md) | Interaction contract and desktop adaptation |
-| [Reviewing](docs/reviewing.md) | Immutable comparisons and delivery versions |
-| [Working with agents](docs/agent.md) | Agent integration contract, ACP setup and external tools |
-| [Workspaces and tasks](docs/worktrees.md) | Storage isolation, delivery and synchronization |
-| [Platform](docs/environment.md) | Local and remote workspace environments |
-| [State and security](docs/internals.md) | Persistence, locks and validated Git operations |
-| [Development](docs/development.md) | Build, test and release the extension |
+| [Workflow](docs/workflow.md) | Responsibilities, the task loop and its boundaries |
+| [Edit lists](docs/edits.md) | Edits, the four agent tools, matching and applying |
+| [VS Code](docs/vscode.md) | Workbench, review, Task Chat, settings and agent configuration |
+| [Working with agents](docs/agent.md) | Channels, what an ACP agent must support, permissions |
+| [ACP design](docs/acp-design.md) | Protocol ownership, sessions and recovery |
+| [Terminology](docs/terminology.md) | Canonical names |
+| [State and security](docs/internals.md) | Saved state, locks and what can reach your files |
+| [Platform](docs/environment.md) | Local and remote hosts |
+| [Development](docs/development.md) | Build, test and release |
 
 ## License
 

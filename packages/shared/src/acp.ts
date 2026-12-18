@@ -1,14 +1,14 @@
 import type { AgentAuthMethod, AgentConfiguration, AgentIdentity, AgentReadiness } from './agent.js';
 import { parseFileReference } from './file-reference.js';
 
-/** ACP UI data contains no executable configuration or provider credentials. */
+/**
+ * A conversation's task. `repository` is the user's folder: the agent's working directory and
+ * the root its edits apply to. UI data contains no executable configuration or credentials.
+ */
 export interface AcpBinding {
   repository: string;
   taskId: string;
   title: string;
-  workspace: string;
-  branch: string;
-  baseBranch: string;
   identity: string;
 }
 

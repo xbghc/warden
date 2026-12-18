@@ -1,0 +1,488 @@
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import type { AddressInfo } from 'node:net';
+import Anthropic from '@anthropic-ai/sdk';
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EDIT_INSTRUCTIONS } from '../packages/vscode/src/edits/instructions.js';
+import type { AcpBinding, AcpRecord } from '@warden/shared';
+import type { AcpProfile } from '../packages/vscode/src/acp/contracts.js';
+import { AcpSession } from '../packages/vscode/src/acp/session.js';
+import { EditAgent } from '../packages/vscode/src/edits/agent.js';
+import { EditToolServer } from '../packages/vscode/src/edits/mcp.js';
+import { EditSession, fileEditStore, type EditSubmission, type EditVerdict } from '../packages/vscode/src/edits/session.js';
+
+const fixtureAgent = fileURLToPath(new URL('./fixtures/acp-agent.mjs', import.meta.url));
+const cleanup: (() => Promise<unknown>)[] = [];
+let directory: string;
+let primary: string;
+
+const file = (name: string) => path.join(primary, name);
+const content = (name: string) => readFile(file(name), 'utf8');
+
+/** A reviewer the test answers by hand, like the user would. */
+function reviewer() {
+  const waiting: { submission: EditSubmission; signal: AbortSignal; decide(verdict: EditVerdict): void }[] = [];
+  const review = (submission: EditSubmission, signal: AbortSignal) =>
+    new Promise<EditVerdict>((decide, reject) => {
+      waiting.push({ submission, signal, decide });
+      signal.addEventListener('abort', () => reject(new Error('aborted')));
+    });
+  const next = () => vi.waitFor(() => expect(waiting.length).toBeGreaterThan(0), { timeout: 10_000 }).then(() => waiting.shift()!);
+  return { review, next };
+}
+
+function edits(options: { maxFailures?: number } = {}) {
+  const user = reviewer();
+  const applied = vi.fn();
+  const store = fileEditStore(path.join(directory, 'state', 'edits.json'));
+  const create = () => new EditSession({ root: primary, store, review: user.review, applied, ...options });
+  const session = create();
+  const call = (name: string, input: unknown, signal = new AbortController().signal) => session.call(name, input, signal);
+  return { session, create, call, user, applied };
+}
+
+async function connected(session: EditSession) {
+  const tools = await EditToolServer.start(session);
+  const wire = path.join(directory, 'agent.wire');
+  const binding: AcpBinding = { repository: primary, taskId: 'task', title: 'task', identity: 'edits' };
+  const profile: AcpProfile = { id: 'fixture', label: 'Fixture', command: process.execPath, args: [fixtureAgent, wire] };
+  let record: AcpRecord | undefined;
+  const acp = new AcpSession({
+    binding,
+    storage: {
+      load: async () => record,
+      save: async (next) => {
+        record = structuredClone(next);
+      },
+      archive: async () => {},
+      claim: async () => async () => {},
+    },
+    validate: async () => {},
+    changed: () => {},
+    tools: { instructions: EDIT_INSTRUCTIONS, mcpServers: [tools.descriptor()], turnStarted: () => session.turnStarted() },
+    timeoutMs: 15_000,
+  });
+  cleanup.push(
+    () => acp.close(),
+    () => tools.close(),
+  );
+  await acp.initialize();
+  await acp.connect(profile, { resume: false });
+  const reply = () =>
+    acp
+      .snapshot()
+      .record.messages.filter((message) => message.role === 'agent')
+      .at(-1)!.text;
+  const journal = async () =>
+    (await readFile(wire, 'utf8'))
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  return { acp, reply, journal };
+}
+
+type Block = { text: string } | { tool: string; input: unknown };
+type Reply = Block[] | { stop: string; blocks: Block[] } | { status: number };
+
+/** A scripted Messages API: each request receives the next reply as a real event stream. */
+async function model(replies: Reply[]) {
+  const requests: Anthropic.MessageCreateParams[] = [];
+  const server = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => {
+      body += chunk;
+    });
+    request.on('end', () => {
+      requests.push(JSON.parse(body));
+      const reply = replies.shift() ?? [{ text: 'Done.' }];
+      if ('status' in reply) {
+        response.writeHead(reply.status, { 'content-type': 'application/json' });
+        return response.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'scripted failure' } }));
+      }
+      const blocks = Array.isArray(reply) ? reply : reply.blocks;
+      const stop = Array.isArray(reply) ? (blocks.some((block) => 'tool' in block) ? 'tool_use' : 'end_turn') : reply.stop;
+      const event = (type: string, data: object) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      const usage = { input_tokens: 1, output_tokens: 1 };
+      event('message_start', {
+        message: {
+          id: `msg_${requests.length}`,
+          type: 'message',
+          role: 'assistant',
+          model: 'scripted',
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage,
+        },
+      });
+      blocks.forEach((block, index) => {
+        if ('text' in block) {
+          event('content_block_start', { index, content_block: { type: 'text', text: '' } });
+          event('content_block_delta', { index, delta: { type: 'text_delta', text: block.text } });
+        } else {
+          const json = JSON.stringify(block.input);
+          event('content_block_start', { index, content_block: { type: 'tool_use', id: `toolu_${requests.length}_${index}`, name: block.tool, input: {} } });
+          // Split the input so the client has to assemble it.
+          event('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: json.slice(0, 5) } });
+          event('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: json.slice(5) } });
+        }
+        event('content_block_stop', { index });
+      });
+      event('message_delta', { delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 1 } });
+      event('message_stop', {});
+      response.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  cleanup.push(() => new Promise((resolve) => server.close(resolve)));
+  const client = new Anthropic({ apiKey: 'test', baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, maxRetries: 0 });
+  return { client, requests };
+}
+
+/** The tool results the agent sent back in a request, in order. */
+const results = (request: Anthropic.MessageCreateParams) =>
+  (request.messages.at(-1)!.content as Anthropic.ToolResultBlockParam[]).map((block) => `${block.is_error ? 'failed: ' : ''}${block.content}`);
+
+beforeEach(async () => {
+  directory = await realpath(await mkdtemp(path.join(os.tmpdir(), 'warden-edits-test-')));
+  primary = path.join(directory, 'primary');
+  await mkdir(path.join(primary, 'src'), { recursive: true });
+  await writeFile(file('src/a.ts'), 'const a = 1;\nconst b = 2;\n');
+  await writeFile(file('src/b.ts'), 'export const b = 1;\n');
+});
+
+afterEach(async () => {
+  for (const close of cleanup.splice(0)) await close();
+  await rm(directory, { recursive: true, force: true });
+});
+
+describe('edit tools over ACP', () => {
+  it("serves the tools to the agent, returns the user's feedback and applies an accepted submission", async () => {
+    const f = edits();
+    const { acp, reply, journal } = await connected(f.session);
+    const turn = acp.send(
+      `mcp ${JSON.stringify([
+        ['add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 10;' }],
+        ['add_edit', { path: 'src/a.ts', old_text: 'a = 1;\nconst b', new_text: 'x' }],
+        ['add_file', { path: 'src/new/c.ts', content: 'export const c = 3;\n' }],
+        ['submit', { summary: 'Raise a and add c.' }],
+        ['remove_edit', { id: 1 }],
+        ['add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 100;' }],
+        ['submit', { summary: 'Raise a further.' }],
+      ])}`,
+    );
+    const first = await f.user.next();
+    expect(first.submission).toMatchObject({ summary: 'Raise a and add c.', records: [{ id: 1 }, { id: 2, kind: 'file' }] });
+    // Nothing reaches the user's files, and the agent's turn stays open, while the user decides.
+    expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
+    expect(acp.snapshot().status).toBe('running');
+    first.decide({ decision: 'reject', comment: 'Use 100, not 10.' });
+    const second = await f.user.next();
+    expect(second.submission.records.map((row) => row.id)).toEqual([2, 3]);
+    second.decide({ decision: 'accept' });
+    await turn;
+    expect(await content('src/a.ts')).toBe('const a = 100;\nconst b = 2;\n');
+    expect(await content('src/new/c.ts')).toBe('export const c = 3;\n');
+    expect(f.applied).toHaveBeenCalledTimes(1);
+    expect(f.session.snapshot()).toMatchObject({ finished: true, pending: undefined, list: { records: [] } });
+    const output = reply();
+    expect(output).toContain('tools: add_edit,add_file,remove_edit,submit');
+    expect(output).toContain('add_edit: Current edits:\n#1 src/a.ts: const a = 1;');
+    expect(output).toContain('add_edit failed: Error (overlap): This overlaps edit #1.');
+    expect(output).toContain('Their feedback:\nUse 100, not 10.');
+    expect(output).toContain('submit: The user accepted the edits');
+    const created = (await journal()).find((message) => message.method === 'session/new');
+    expect(created.params).toMatchObject({ cwd: primary, mcpServers: [{ name: 'warden' }], systemPrompt: { content: [{ text: EDIT_INSTRUCTIONS }] } });
+  });
+
+  it('withdraws a pending submission when the agent process goes away', async () => {
+    const f = edits();
+    const { acp } = await connected(f.session);
+    const turn = acp.send(
+      `mcp ${JSON.stringify([
+        ['add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' }],
+        ['submit', { summary: 's' }],
+      ])}`,
+    );
+    turn.catch(() => {});
+    const pending = await f.user.next();
+    await acp.close();
+    await vi.waitFor(() => expect(pending.signal.aborted).toBe(true), { timeout: 10_000 });
+    await vi.waitFor(() => expect(f.session.snapshot().pending).toBeUndefined());
+    expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
+    // The list survives for the next session.
+    expect(f.session.snapshot().list.records).toHaveLength(1);
+  });
+
+  it("declines the agent's own writes and commands without asking the user", async () => {
+    const f = edits();
+    const { acp, reply } = await connected(f.session);
+    const ask = async (toolCall: object, options?: object[]) => {
+      await acp.send(`ask ${JSON.stringify({ toolCall, options })}`);
+      return reply();
+    };
+    expect(await ask({ kind: 'edit', locations: [{ path: file('src/a.ts') }] })).toContain('"optionId":"reject"');
+    expect(await ask({ kind: 'execute', rawInput: { command: 'rm -rf .' } })).toContain('"optionId":"reject"');
+    expect(await ask({ kind: 'delete' })).toContain('"optionId":"reject"');
+    // A mislabelled write still shows itself by its diff.
+    expect(await ask({ kind: 'other', content: [{ type: 'diff', path: file('src/a.ts'), oldText: 'a', newText: 'b' }] })).toContain('"optionId":"reject"');
+    // Without a one-time rejection to choose, the request is cancelled rather than approved.
+    expect(await ask({ kind: 'execute' }, [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }])).toContain('"outcome":"cancelled"');
+    await expect(content('agent-wrote.txt')).rejects.toThrow('ENOENT');
+    // Anything else, including Warden's own tools reported as edits, is still the user's choice.
+    for (const toolCall of [{ kind: 'edit', title: 'warden: add_edit' }, { kind: 'fetch' }]) {
+      const turn = acp.send(`ask ${JSON.stringify({ toolCall })}`);
+      await vi.waitFor(() => expect(acp.snapshot().permissions).toHaveLength(1), { timeout: 10_000 });
+      await acp.respondPermission(acp.snapshot().permissions[0]!.id, 'reject');
+      await turn;
+    }
+  });
+});
+
+describe('edit agent', () => {
+  it("lets the model read and propose, returns the user's feedback and applies an accepted submission", async () => {
+    const f = edits();
+    const m = await model([
+      [
+        { text: 'Looking.' },
+        { tool: 'read_file', input: { path: 'src/a.ts' } },
+        { tool: 'list_files', input: { path: '.' } },
+        { tool: 'search_files', input: { query: 'const b', path: '.' } },
+      ],
+      [
+        { tool: 'add_edit', input: { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 10;' } },
+        { tool: 'add_edit', input: { path: 'src/a.ts', old_text: 'a = 1;\nconst b', new_text: 'x' } },
+        { tool: 'add_file', input: { path: 'src/new/c.ts', content: 'export const c = 3;\n' } },
+      ],
+      [{ tool: 'submit', input: { summary: 'Raise a and add c.' } }],
+      [
+        { tool: 'remove_edit', input: { id: 1 } },
+        { tool: 'add_edit', input: { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 100;' } },
+      ],
+      [{ tool: 'submit', input: { summary: 'Raise a further.' } }],
+    ]);
+    const text: string[] = [];
+    const agent = new EditAgent({ client: m.client, model: 'claude-haiku-5-5', root: primary, session: f.session, onText: (delta) => text.push(delta) });
+    const turn = agent.send('Raise a.', new AbortController().signal);
+    const first = await f.user.next();
+    expect(first.submission).toMatchObject({ summary: 'Raise a and add c.', records: [{ id: 1 }, { id: 2, kind: 'file' }] });
+    // Nothing reaches the user's files while the user decides.
+    expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
+    first.decide({ decision: 'reject', comment: 'Use 100, not 10.' });
+    const second = await f.user.next();
+    expect(second.submission.records.map((row) => row.id)).toEqual([2, 3]);
+    second.decide({ decision: 'accept' });
+    // Acceptance ends the task without another model request.
+    expect(await turn).toBe('applied');
+    expect(m.requests).toHaveLength(5);
+    expect(await content('src/a.ts')).toBe('const a = 100;\nconst b = 2;\n');
+    expect(await content('src/new/c.ts')).toBe('export const c = 3;\n');
+    expect(f.applied).toHaveBeenCalledTimes(1);
+    expect(text).toEqual(['Looking.']);
+    expect(m.requests[0]).toMatchObject({
+      model: 'claude-haiku-5-5',
+      system: EDIT_INSTRUCTIONS,
+      stream: true,
+      messages: [{ role: 'user', content: 'Raise a.' }],
+    });
+    expect((m.requests[0]!.tools as Anthropic.Tool[]).map((row) => row.name)).toEqual([
+      'read_file',
+      'list_files',
+      'search_files',
+      'add_edit',
+      'add_file',
+      'remove_edit',
+      'submit',
+    ]);
+    expect(results(m.requests[1]!)).toEqual(['const a = 1;\nconst b = 2;\n', 'src/', 'src/a.ts:2: const b = 2;\nsrc/b.ts:1: export const b = 1;']);
+    expect(results(m.requests[2]!)).toEqual([
+      'Current edits:\n#1 src/a.ts: const a = 1;',
+      'failed: Error (overlap): This overlaps edit #1. Remove #1 first, then add one edit covering both changes.',
+      'Current edits:\n#1 src/a.ts: const a = 1;\n#2 src/new/c.ts: (new file)',
+    ]);
+    expect(results(m.requests[3]!)[0]).toContain('Their feedback:\nUse 100, not 10.');
+    await expect(agent.send('More.', new AbortController().signal)).rejects.toThrow('finished');
+  });
+
+  it('keeps reading the original file after edits were added', async () => {
+    const f = edits();
+    const m = await model([
+      [{ tool: 'add_edit', input: { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' } }],
+      [{ tool: 'read_file', input: { path: 'src/a.ts' } }],
+    ]);
+    const agent = new EditAgent({ client: m.client, model: 'm', root: primary, session: f.session });
+    expect(await agent.send('Go.', new AbortController().signal)).toBe('replied');
+    expect(results(m.requests[2]!)).toEqual(['const a = 1;\nconst b = 2;\n']);
+  });
+
+  it('withdraws a pending submission when the user stops the turn, and keeps the conversation usable', async () => {
+    const f = edits();
+    const m = await model([
+      [
+        { tool: 'add_edit', input: { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' } },
+        { tool: 'submit', input: { summary: 's' } },
+      ],
+      [{ text: 'Still here.' }],
+    ]);
+    const agent = new EditAgent({ client: m.client, model: 'm', root: primary, session: f.session });
+    const stop = new AbortController();
+    const turn = agent.send('Go.', stop.signal);
+    turn.catch(() => {});
+    const pending = await f.user.next();
+    stop.abort();
+    await expect(turn).rejects.toThrow('Stopped.');
+    expect(pending.signal.aborted).toBe(true);
+    expect(f.session.snapshot()).toMatchObject({ pending: undefined, finished: false, list: { records: [{ id: 1 }] } });
+    expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
+    // The stopped turn left no half-finished tool exchange behind.
+    expect(await agent.send('Again.', new AbortController().signal)).toBe('replied');
+    expect(m.requests[1]!.messages).toEqual([{ role: 'user', content: 'Again.' }]);
+  });
+
+  it('reports tool failures to the model and stops on API errors, truncated edits and runaway loops', async () => {
+    const f = edits();
+    const loop = { tool: 'list_files', input: { path: '.' } };
+    const m = await model([
+      [
+        { tool: 'read_file', input: { path: '../outside' } },
+        { tool: 'read_file', input: { path: 'src' } },
+        { tool: 'read_file', input: { path: 'missing.ts' } },
+        { tool: 'run_command', input: { command: 'rm -rf .' } },
+        { tool: 'search_files', input: { query: '', path: '.' } },
+      ],
+      [{ text: 'ok' }],
+      { status: 500 },
+      { stop: 'max_tokens', blocks: [{ tool: 'add_file', input: { path: 'n.ts', content: 'partial' } }] },
+      { stop: 'refusal', blocks: [] },
+      [loop],
+      [loop],
+      [loop],
+    ]);
+    const agent = new EditAgent({ client: m.client, model: 'm', root: primary, session: f.session, maxRequests: 2 });
+    const send = () => agent.send('Go.', new AbortController().signal);
+    await send();
+    const failures = results(m.requests[1]!);
+    expect(failures.every((row) => row.startsWith('failed: Error'))).toBe(true);
+    expect(failures[0]).toContain('outside the project folder');
+    expect(failures[2]).toContain('ENOENT');
+    expect(failures[3]).toContain('Unknown tool run_command');
+    await expect(send()).rejects.toBeInstanceOf(Anthropic.InternalServerError);
+    await expect(send()).rejects.toThrow('ran out of output');
+    await expect(send()).rejects.toThrow('declined');
+    await expect(send()).rejects.toThrow('too many requests');
+    expect(f.session.snapshot().list.records).toEqual([]);
+    // Each failed turn was dropped: the next request carries the one completed exchange and the new message.
+    await send();
+    expect(m.requests.at(-2)!.messages).toHaveLength(5);
+  });
+});
+
+describe('edit session', () => {
+  it('applies nothing when one edit no longer matches, and names it', async () => {
+    const f = edits();
+    await f.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' });
+    await f.call('add_edit', { path: 'src/b.ts', old_text: 'b = 1', new_text: 'b = 2' });
+    await f.call('add_file', { path: 'c.ts', content: 'c' });
+    const submitted = f.call('submit', { summary: 's' });
+    const pending = await f.user.next();
+    await writeFile(file('src/a.ts'), 'const a = 5;\nconst b = 2;\n');
+    await writeFile(file('c.ts'), 'mine');
+    pending.decide({ decision: 'accept' });
+    const result = await submitted;
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('Nothing was applied.');
+    expect(result.text).toContain('Edit #1 cannot be applied: its original text is no longer in src/a.ts.');
+    expect(result.text).toContain('Edit #3 cannot be applied: c.ts now exists.');
+    expect(result.text).not.toContain('Edit #2 cannot');
+    expect(await content('src/b.ts')).toBe('export const b = 1;\n');
+    expect(await content('c.ts')).toBe('mine');
+    expect(f.applied).not.toHaveBeenCalled();
+    // The agent repairs the list and the second submission goes through.
+    await f.call('remove_edit', { id: 1 });
+    await f.call('remove_edit', { id: 3 });
+    expect((await f.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 5;', new_text: 'A' })).text).toBe(
+      'Current edits:\n#2 src/b.ts: b = 1\n#4 src/a.ts: const a = 5;',
+    );
+    const again = f.call('submit', { summary: 's' });
+    (await f.user.next()).decide({ decision: 'accept' });
+    expect((await again).isError).toBe(false);
+    expect(await content('src/a.ts')).toBe('A\nconst b = 2;\n');
+    expect(await content('src/b.ts')).toBe('export const b = 2;\n');
+    expect((await f.call('add_file', { path: 'd.ts', content: '' })).text).toContain('task_finished');
+  });
+
+  it('applies edits against the file as it is when the user changed other lines', async () => {
+    const f = edits();
+    await f.call('add_edit', { path: 'src/a.ts', old_text: 'const b = 2;', new_text: 'const b = 3;' });
+    const submitted = f.call('submit', { summary: 's' });
+    const pending = await f.user.next();
+    await writeFile(file('src/a.ts'), '// mine\nconst a = 1;\nconst b = 2;\n');
+    pending.decide({ decision: 'accept' });
+    expect((await submitted).isError).toBe(false);
+    expect(await content('src/a.ts')).toBe('// mine\nconst a = 1;\nconst b = 3;\n');
+  });
+
+  it('stops accepting additions after repeated failures until the next user message', async () => {
+    const f = edits({ maxFailures: 2 });
+    const bad = { path: 'src/a.ts', old_text: 'missing', new_text: 'x' };
+    const good = { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' };
+    expect((await f.call('add_edit', bad)).text).toContain('no_match');
+    expect((await f.call('add_edit', good)).isError).toBe(false);
+    // A success resets the count, so only consecutive failures reach the limit.
+    await f.call('add_edit', bad);
+    await f.call('add_file', { path: 'src/a.ts', content: '' });
+    expect((await f.call('add_edit', { ...good, old_text: 'const b = 2;' })).text).toContain('retry_limit');
+    expect((await f.call('remove_edit', { id: 1 })).isError).toBe(false);
+    f.session.turnStarted();
+    expect((await f.call('add_edit', good)).isError).toBe(false);
+  });
+
+  it('keeps the list across sessions and refuses a damaged one', async () => {
+    const f = edits();
+    await f.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' });
+    const reopened = f.create();
+    expect((await reopened.call('add_file', { path: 'n.ts', content: '' }, new AbortController().signal)).text).toBe(
+      'Current edits:\n#1 src/a.ts: const a = 1;\n#2 n.ts: (new file)',
+    );
+    await writeFile(path.join(directory, 'state', 'edits.json'), '{"schemaVersion":1,"nextId":1,"records":[{"id":9}]}');
+    await expect(f.create().call('remove_edit', { id: 1 }, new AbortController().signal)).rejects.toThrow('invalid');
+  });
+
+  it('serializes parallel calls and rejects changes while a submission is pending', async () => {
+    const f = edits();
+    const results = await Promise.all([
+      f.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' }),
+      f.call('add_edit', { path: 'src/a.ts', old_text: 'a = 1', new_text: 'B' }),
+      f.call('add_file', { path: 'n.ts', content: '' }),
+    ]);
+    expect(results.map((row) => row.isError)).toEqual([false, true, false]);
+    expect(results[1]!.text).toContain('overlaps edit #1');
+    const controller = new AbortController();
+    const submitted = f.call('submit', { summary: 's' }, controller.signal);
+    await f.user.next();
+    expect((await f.call('remove_edit', { id: 1 })).text).toContain('pending_review');
+    expect((await f.call('submit', { summary: 'again' })).text).toContain('pending_review');
+    // The agent cancelling its call withdraws the submission and keeps the list.
+    controller.abort();
+    expect((await submitted).text).toContain('withdrawn');
+    expect((await f.call('remove_edit', { id: 1 })).text).toBe('Current edits:\n#2 n.ts: (new file)');
+  });
+
+  it('refuses paths outside the folder, through symlinks and in Git metadata', async () => {
+    const f = edits({ maxFailures: 99 });
+    const outside = path.join(directory, 'outside');
+    await mkdir(outside);
+    await writeFile(path.join(outside, 'secret.txt'), 'secret');
+    await symlink(outside, file('link'));
+    for (const target of ['../outside/secret.txt', path.join(outside, 'secret.txt'), 'link/secret.txt', '.git/config', '', '.'])
+      expect((await f.call('add_edit', { path: target, old_text: 'secret', new_text: 'x' })).text, target).toContain('invalid_input');
+    expect((await f.call('add_file', { path: 'link/new.txt', content: 'x' })).text).toContain('invalid_input');
+    expect((await f.call('add_edit', { path: 'src', old_text: 'a', new_text: 'b' })).text).toContain('not a regular file');
+    expect((await f.call('submit', { summary: 's' })).text).toContain('nothing_to_submit');
+    expect(await readFile(path.join(outside, 'secret.txt'), 'utf8')).toBe('secret');
+  });
+});

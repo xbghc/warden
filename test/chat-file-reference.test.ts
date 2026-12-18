@@ -34,13 +34,13 @@ describe('task chat file references', () => {
     expect(await readWorkspaceReference(workspace, './a%20b.ts#L2C3')).toMatchObject({ path: 'a b.ts', line: 2, column: 3, content: 'first\nsecond\n' });
     expect(await readWorkspaceReference(workspace, `${path.join(workspace, 'a b.ts')}:2`)).toMatchObject({ line: 2 });
     expect(parseFileReference('README.md:12')).toEqual({ path: 'README.md', line: 12 });
-    await expect(readWorkspaceReference(workspace, '../outside.txt')).rejects.toThrow('inside this task workspace');
-    await expect(readWorkspaceReference(workspace, '%2e%2e/outside.txt')).rejects.toThrow('inside this task workspace');
+    await expect(readWorkspaceReference(workspace, '../outside.txt')).rejects.toThrow('inside the project folder');
+    await expect(readWorkspaceReference(workspace, '%2e%2e/outside.txt')).rejects.toThrow('inside the project folder');
     await writeFile(path.join(workspace, 'binary'), Buffer.from([0, 255]));
     await expect(readWorkspaceReference(workspace, 'binary')).rejects.toThrow('binary');
     await writeFile(path.join(workspace, 'large'), Buffer.alloc(2_000_001, 65));
     await expect(readWorkspaceReference(workspace, 'large')).rejects.toThrow('2 MB');
     await symlink(root, path.join(workspace, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
-    await expect(readWorkspaceReference(workspace, 'escape/outside.txt')).rejects.toThrow('inside this task workspace');
+    await expect(readWorkspaceReference(workspace, 'escape/outside.txt')).rejects.toThrow('inside the project folder');
   });
 });

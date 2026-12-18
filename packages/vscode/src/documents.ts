@@ -31,7 +31,7 @@ export class Documents implements vscode.TextDocumentContentProvider {
       this.contents.set(key, data);
       return data;
     } catch {
-      throw new Error('This review snapshot is no longer available. Reopen the task diff.');
+      throw new Error('This review snapshot is no longer available. Reopen the diff from the task.');
     }
   }
   async provideTextDocumentContent(uri: vscode.Uri) {

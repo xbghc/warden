@@ -1,7 +1,9 @@
 import * as vscode from 'vscode';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { Engine } from '@warden/engine';
+import type Anthropic from '@anthropic-ai/sdk';
+import { rm } from 'node:fs/promises';
+import { TaskStore } from '@warden/engine';
 import { DiagnosticLog, diagnosticError, parseAcpAction } from '@warden/shared';
 import type { AcpAction, AcpBinding, AcpConfiguration, AcpModel, AcpStatus, AcpViewState } from '@warden/shared';
 import type { AcpProfile, AgentProcessInfo } from './contracts.js';
@@ -12,6 +14,10 @@ import { AcpSessionStorage } from './storage.js';
 import { AcpModelPreferences } from './model-preferences.js';
 import { AcpDraft } from './draft.js';
 import { acpErrorMessage } from './diagnostics.js';
+import { API_PROFILE_ID, ApiSession } from '../edits/api-session.js';
+import { EDIT_INSTRUCTIONS } from '../edits/instructions.js';
+import { EditToolServer } from '../edits/mcp.js';
+import { EditSession, fileEditStore, type EditSubmission, type EditVerdict } from '../edits/session.js';
 
 interface ChatSurface {
   webview: vscode.Webview;
@@ -22,8 +28,15 @@ interface ChatSurface {
 
 interface Conversation {
   binding: AcpBinding;
-  engine: Engine;
-  session: AcpSession;
+  store: TaskStore;
+  /** Either transport; Task Chat drives both through the same operations. */
+  session: TaskSession;
+  /** Set for a Messages API conversation, which has no ACP profile or agent process. */
+  api?: { model: string };
+  edits: EditSession;
+  editsFile: string;
+  tools?: EditToolServer;
+  review?: PendingReview;
   panelId: string;
   panel?: vscode.WebviewPanel;
   surface?: ChatSurface;
@@ -38,6 +51,32 @@ interface Conversation {
   renderTimer?: ReturnType<typeof setTimeout>;
 }
 
+type TaskSession = Pick<
+  AcpSession,
+  | 'initialize'
+  | 'snapshot'
+  | 'currentStatus'
+  | 'hasOpenTurn'
+  | 'isBusy'
+  | 'retitle'
+  | 'send'
+  | 'cancel'
+  | 'disconnect'
+  | 'newConversation'
+  | 'close'
+  | 'respondPermission'
+  | 'authenticate'
+  | 'setConfigOption'
+  | 'setMode'
+> & { process(): AgentProcessInfo | undefined; connect(profile?: AcpProfile, options?: { resume: boolean }): Promise<void> };
+
+/** A submission the agent is waiting on. */
+export interface PendingReview {
+  binding: AcpBinding;
+  submission: EditSubmission;
+  decide(verdict: EditVerdict): void;
+}
+
 export interface TaskAgentProcess extends AgentProcessInfo {
   binding: AcpBinding;
   status: AcpStatus;
@@ -48,9 +87,8 @@ export class AcpConversations {
   private readonly entries = new Map<string, Conversation>();
   private readonly opening = new Map<string, Promise<Conversation>>();
   private readonly prewarmedBindings = new Map<string, Promise<AcpBinding>>();
-  private readonly engines = new Map<string, Promise<Engine>>();
+  private readonly stores = new Map<string, TaskStore>();
   private readonly deleting = new Set<string>();
-  private readonly rebasing = new Map<string, symbol>();
   private readonly subscriptions: vscode.Disposable[] = [];
   private closed = false;
   private sidebar?: vscode.WebviewView;
@@ -60,13 +98,18 @@ export class AcpConversations {
 
   constructor(
     private readonly context: vscode.ExtensionContext,
-    private readonly review: (binding: AcpBinding, reference: string) => Promise<void>,
+    private readonly openFile: (binding: AcpBinding, reference: string) => Promise<void>,
     private readonly changed: () => void,
     private readonly report: (error: unknown) => void,
     private readonly configureAgents: () => Promise<void>,
     private readonly connectionFailed: (profile: AcpProfile, message: string) => void,
     private readonly defaultProfileId: () => string | undefined,
     private readonly log = new DiagnosticLog(),
+    private readonly client: () => Anthropic = () => {
+      throw new Error('The Anthropic API client is unavailable.');
+    },
+    /** The saved task list changed outside a workbench command. */
+    private readonly taskChanged: () => void = () => {},
   ) {
     this.subscriptions.push(
       vscode.window.registerWebviewViewProvider(
@@ -111,38 +154,21 @@ export class AcpConversations {
       return { status: 'invalid', message: error instanceof Error ? error.message : String(error) };
     }
   }
-  private engine(repository: string) {
-    let opening = this.engines.get(repository);
-    if (!opening) {
-      opening = Engine.open(repository, undefined, this.log).then(async (engine) => {
-        if (this.closed) {
-          await engine.close();
-          throw new Error('The Warden session is closed.');
-        }
-        // Deletion notifications must not let a retained chat engine own preview synchronization.
-        await engine.start(
-          async () => {
-            const state = await engine.store.load();
-            for (const task of state.workflow?.deletedTasks ?? []) await this.forgetTask(repository, task.id);
-          },
-          this.report,
-          'state',
-        );
-        return engine;
-      });
-      this.engines.set(repository, opening);
-      void opening.catch(() => this.engines.delete(repository));
+  private store(repository: string) {
+    let store = this.stores.get(repository);
+    if (!store) {
+      store = new TaskStore(repository, undefined, this.log);
+      this.stores.set(repository, store);
     }
-    return opening;
+    return store;
   }
-  /** Warm the conversation engine and task bindings before the user opens Task Chat. */
+  /** Resolve task bindings before the user opens Task Chat. */
   prewarm(repository: string, taskIds: string[] = []) {
     if (this.closed || !vscode.workspace.isTrusted || !repository) return;
-    const opening = this.engine(repository);
     for (const taskId of taskIds) {
       const key = this.key(repository, taskId);
-      if (this.entries.has(key) || this.opening.has(key) || this.prewarmedBindings.has(key) || this.deleting.has(key) || this.rebasing.has(key)) continue;
-      const warming = opening.then((engine) => resolveAcpBinding(engine, taskId));
+      if (this.entries.has(key) || this.opening.has(key) || this.prewarmedBindings.has(key) || this.deleting.has(key)) continue;
+      const warming = resolveAcpBinding(this.store(repository), taskId);
       this.prewarmedBindings.set(key, warming);
       void warming.catch(() => {
         if (this.prewarmedBindings.get(key) === warming) this.prewarmedBindings.delete(key);
@@ -153,14 +179,16 @@ export class AcpConversations {
     const key = this.key(repository, taskId);
     const prewarmed = this.prewarmedBindings.get(key);
     this.prewarmedBindings.delete(key);
-    const engine = await this.engine(repository);
-    const binding = (await prewarmed?.catch(() => undefined)) ?? (await resolveAcpBinding(engine, taskId));
+    const store = this.store(repository);
+    const task = await store.task(taskId);
+    const binding = (await prewarmed?.catch(() => undefined)) ?? (await resolveAcpBinding(store, taskId));
     const draftKey = `warden.acpDraft:${createHash('sha256')
       .update(JSON.stringify([repository, taskId, binding.identity]))
       .digest('hex')}`;
     const entry = {
       binding,
-      engine,
+      store,
+      editsFile: path.join(store.directory, 'edits', `${taskId}.json`),
       panelId: randomUUID(),
       draft: new AcpDraft(this.context.workspaceState.get<string>(draftKey, '')),
       draftKey,
@@ -168,38 +196,69 @@ export class AcpConversations {
       draftSave: Promise.resolve(),
       sending: false,
     } as Conversation;
-    entry.session = new AcpSession({
-      binding,
-      modelPreferences: new AcpModelPreferences(this.context.globalState),
-      storage: new AcpSessionStorage(
-        path.join(path.dirname(engine.store.file), 'acp'),
-        binding,
-        () => validateAcpBinding(engine, binding),
-        async () => {
-          const task = (await engine.store.load()).workflow?.changes.find((row) => row.id === binding.taskId);
-          if (!task || task.deletion) throw new Error('This task was deleted or is being deleted.');
-        },
-      ),
-      validate: async () => {
-        if (!vscode.workspace.isTrusted || this.closed) throw new Error('Agent actions are unavailable for this workspace.');
-        await validateAcpBinding(engine, binding);
+    entry.edits = new EditSession({
+      root: repository,
+      store: fileEditStore(entry.editsFile),
+      // The agent's submit call stays open until the user answers in the workbench.
+      review: (submission, signal) =>
+        new Promise<EditVerdict>((resolve, reject) => {
+          const settle = () => {
+            if (entry.review?.submission !== submission) return false;
+            entry.review = undefined;
+            this.changed();
+            return true;
+          };
+          entry.review = { binding: entry.binding, submission, decide: (verdict) => settle() && resolve(verdict) };
+          signal.addEventListener('abort', () => settle() && reject(new Error('The agent stopped waiting.')), { once: true });
+          this.changed();
+        }),
+      applied: () => {
+        void store
+          .markApplied(taskId)
+          .catch(this.report)
+          .then(() => this.taskChanged());
       },
-      readRoots: async () => {
-        if (!autoApproveRepositoryReads()) return [];
-        const roots = await engine.execute('repository.readRoots', undefined);
-        return autoApproveRepositoryReads() ? roots : [];
-      },
-      changed: () => {
-        this.changed();
-        this.scheduleRender(entry);
-      },
-      connectionFailed: this.connectionFailed,
       log: this.log,
-      report: (diagnostic) => console.error(diagnostic),
     });
+    const storage = new AcpSessionStorage(
+      path.join(store.directory, 'acp'),
+      binding,
+      () => validateAcpBinding(store, binding),
+      () => validateAcpBinding(store, binding),
+    );
+    const validate = async () => {
+      if (!vscode.workspace.isTrusted || this.closed) throw new Error('Agent actions are unavailable for this workspace.');
+      await validateAcpBinding(store, binding);
+    };
+    const changed = () => {
+      this.changed();
+      this.scheduleRender(entry);
+      // Accepted edits end the task: once its last turn has settled, the session is closed.
+      if (entry.edits.snapshot().finished && entry.session.currentStatus() === 'connected') void entry.session.disconnect().catch(this.report);
+    };
+    if (task.agent.kind === 'anthropic') {
+      entry.api = { model: task.agent.model };
+      entry.session = new ApiSession({ binding, model: task.agent.model, storage, edits: entry.edits, client: this.client, validate, changed, log: this.log });
+    } else {
+      entry.tools = await EditToolServer.start(entry.edits, this.log);
+      entry.session = new AcpSession({
+        binding,
+        modelPreferences: new AcpModelPreferences(this.context.globalState),
+        storage,
+        validate,
+        tools: { instructions: EDIT_INSTRUCTIONS, mcpServers: [entry.tools.descriptor()], turnStarted: () => entry.edits.turnStarted() },
+        // The user's folder is the only place the agent works; its files may be read without asking.
+        readRoots: async () => (autoApproveRepositoryReads() ? [{ path: repository, identity: binding.identity }] : []),
+        changed,
+        connectionFailed: this.connectionFailed,
+        log: this.log,
+        report: (diagnostic) => console.error(diagnostic),
+      });
+    }
     await entry.session.initialize();
     if (this.closed) {
       await entry.session.close();
+      await entry.tools?.close();
       throw new Error('The Warden session is closed.');
     }
     this.entries.set(this.key(repository, taskId), entry);
@@ -211,7 +270,6 @@ export class AcpConversations {
     if (this.closed || !vscode.workspace.isTrusted) throw new Error('Open and trust a workspace first.');
     const key = this.key(repository, taskId);
     if (this.deleting.has(key)) throw new Error('This task is being deleted.');
-    if (this.rebasing.has(key)) throw new Error('This task is being rebased automatically. Try again when it finishes.');
     let opening = this.opening.get(key);
     if (!opening) {
       opening = (async () => {
@@ -219,23 +277,23 @@ export class AcpConversations {
         if (previous) {
           let binding: AcpBinding;
           try {
-            binding = await resolveAcpBinding(previous.engine, taskId);
+            binding = await resolveAcpBinding(previous.store, taskId);
           } catch (error) {
             // A missing or busy checkout must not hide an existing connection's stop controls.
             previous.error = error instanceof Error ? error.message : String(error);
             return previous;
           }
           if (binding.identity === previous.binding.identity) return previous;
-          // Only a live process or attempt can still act in the old workspace. An error status
+          // Only a live process or attempt can still act for the replaced task. An error status
           // after a crash or failed connect has nothing left to end, so it is replaced too.
           if (previous.connecting || previous.session.process() || ['connecting', 'resetting'].includes(previous.session.currentStatus())) {
-            previous.error =
-              'The task workspace was replaced. End the original agent process in Settings › Agent Processes, then reopen the task conversation.';
+            previous.error = 'This task was replaced. End the original agent process in Settings › Agent Processes, then reopen the task conversation.';
             return previous;
           }
           // Old transcripts remain under their original allocation identity.
           await this.release(previous);
           await previous.session.close();
+          await previous.tools?.close();
           await previous.draftSave;
           clearTimeout(previous.renderTimer);
           this.entries.delete(key);
@@ -271,42 +329,13 @@ export class AcpConversations {
     this.changed();
   }
 
-  /**
-   * Whether the task's agent may be writing: a turn, permission wait, cancellation, session reset
-   * or connection in progress. Automatic rebase skips such tasks; an idle connection does not count.
-   */
-  isBusy(repository: string, taskId: string) {
-    const key = this.key(repository, taskId);
-    const entry = this.entries.get(key);
-    if (this.deleting.has(key) || this.rebasing.has(key) || this.opening.has(key) || entry?.connecting) return true;
-    return !!entry && (entry.sending || entry.session.isBusy());
+  /** Submissions waiting for the user, across every open conversation. */
+  reviews(): PendingReview[] {
+    return [...this.entries.values()].flatMap((entry) => (entry.review ? [entry.review] : []));
   }
 
-  /** Keep local actions from starting while the engine queues or runs an automatic rebase. */
-  reserveRebase(repository: string, taskIds: string[]) {
-    const reservations: { key: string; token: symbol; release?: () => void }[] = [];
-    const items: { taskId: string; connectionToken?: string }[] = [];
-    if (!this.closed)
-      for (const taskId of taskIds) {
-        const key = this.key(repository, taskId);
-        if (this.isBusy(repository, taskId)) continue;
-        const entry = this.entries.get(key);
-        const reservation = entry?.session.reserveIdle();
-        if (entry && !reservation) continue;
-        const token = Symbol('automatic rebase');
-        this.rebasing.set(key, token);
-        reservations.push({ key, token, release: reservation?.release });
-        items.push({ taskId, ...(reservation?.connectionToken ? { connectionToken: reservation.connectionToken } : {}) });
-      }
-    return {
-      items,
-      release: () => {
-        for (const reservation of reservations) {
-          reservation.release?.();
-          if (this.rebasing.get(reservation.key) === reservation.token) this.rebasing.delete(reservation.key);
-        }
-      },
-    };
+  review(repository: string, taskId: string): PendingReview | undefined {
+    return this.entries.get(this.key(repository, taskId))?.review;
   }
 
   /** Titles are not part of a binding's identity, so a rename updates live conversations in place. */
@@ -346,6 +375,13 @@ export class AcpConversations {
     return () => this.deleting.delete(key);
   }
 
+  /** Call while the task still exists and after prepareDeletion: its records are found through its binding. */
+  async deleteRecords(repository: string, taskId: string) {
+    const store = this.store(repository);
+    await new AcpSessionStorage(path.join(store.directory, 'acp'), await resolveAcpBinding(store, taskId)).remove();
+    this.log.write('info', 'acp.records.deleted', { task: taskId });
+  }
+
   async forgetTask(repository: string, taskId: string) {
     const key = this.key(repository, taskId);
     this.prewarmedBindings.delete(key);
@@ -356,6 +392,8 @@ export class AcpConversations {
     panel?.dispose();
     clearTimeout(entry.renderTimer);
     await entry.session.close();
+    await entry.tools?.close();
+    await rm(entry.editsFile, { force: true });
     await entry.draftSave;
     await this.context.workspaceState.update(entry.draftKey, undefined);
     await this.context.workspaceState.update(`${entry.draftKey}:view`, undefined);
@@ -424,8 +462,10 @@ export class AcpConversations {
 
   private async connect(entry: Conversation, requestedId?: string) {
     if (this.deleting.has(this.key(entry.binding.repository, entry.binding.taskId))) throw new Error('This task is being deleted.');
-    if (this.rebasing.has(this.key(entry.binding.repository, entry.binding.taskId)))
-      throw new Error('This task is being rebased automatically. Try again when it finishes.');
+    // The saved status also covers a window reloaded after the edits were applied.
+    if (entry.edits.snapshot().finished || (await entry.store.task(entry.binding.taskId)).status === 'applied')
+      throw new Error('This task is finished. Its edits were applied.');
+    if (entry.api) return entry.session.connect();
     const snapshot = entry.session.snapshot();
     const profileId = requestedId ?? snapshot.record.profileId ?? this.defaultProfileId();
     if (!profileId) throw new Error('Connect an agent in Warden Settings first.');
@@ -629,7 +669,7 @@ export class AcpConversations {
     let profiles: AcpModel['profiles'] = [];
     let error = entry.error ?? snapshot.error;
     try {
-      profiles = this.profiles().map(({ id, label }) => ({ id, label }));
+      profiles = entry.api ? [{ id: API_PROFILE_ID, label: entry.api.model }] : this.profiles().map(({ id, label }) => ({ id, label }));
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
@@ -638,7 +678,7 @@ export class AcpConversations {
       error,
       panelId: entry.panelId,
       profiles,
-      defaultProfileId: this.defaultProfileId(),
+      defaultProfileId: entry.api ? API_PROFILE_ID : this.defaultProfileId(),
       sending: entry.sending,
       submittedDraft: entry.submittedDraft,
       ...entry.draft.snapshot(),
@@ -656,11 +696,6 @@ export class AcpConversations {
   private async handle(entry: Conversation, action: AcpAction) {
     if (!['draft', 'view-state', 'view-ready'].includes(action.type) && this.deleting.has(this.key(entry.binding.repository, entry.binding.taskId)))
       throw new Error('This task is being deleted.');
-    if (
-      ['send', 'connect', 'new', 'authenticate', 'set-config', 'set-mode'].includes(action.type) &&
-      this.rebasing.has(this.key(entry.binding.repository, entry.binding.taskId))
-    )
-      throw new Error('This task is being rebased automatically. Try again when it finishes.');
     if (this.closed) return;
     if (action.type === 'view-ready') {
       if (entry.surface) entry.surface.ready = true;
@@ -724,7 +759,7 @@ export class AcpConversations {
         await this.connect(entry);
         break;
       case 'permission':
-        await validateAcpBinding(entry.engine, entry.binding);
+        await validateAcpBinding(entry.store, entry.binding);
         await session.respondPermission(action.requestId, action.optionId);
         break;
       case 'authenticate':
@@ -737,8 +772,8 @@ export class AcpConversations {
         await session.setMode(action.modeId);
         break;
       case 'open-file':
-        await validateAcpBinding(entry.engine, entry.binding);
-        await this.review(entry.binding, action.reference);
+        await validateAcpBinding(entry.store, entry.binding);
+        await this.openFile(entry.binding, action.reference);
         break;
     }
     this.render(entry);
@@ -782,10 +817,10 @@ export class AcpConversations {
         this.detach(entry);
         panel?.dispose();
         await entry.session.close();
+        await entry.tools?.close();
         await entry.draftSave;
       }),
     );
-    await Promise.allSettled([...this.engines.values()].map(async (engine) => (await engine).close()));
     for (const subscription of this.subscriptions) subscription.dispose();
   }
 }

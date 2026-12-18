@@ -12,12 +12,12 @@ export async function readWorkspaceReference(workspace: string, reference: strin
     const relative = path.relative(base, file);
     return relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
   };
-  if (!within(candidate, path.resolve(workspace))) throw new Error('File references must stay inside this task workspace.');
+  if (!within(candidate, path.resolve(workspace))) throw new Error('File references must stay inside the project folder.');
   const resolved = await realpath(candidate);
-  if (!within(resolved)) throw new Error('File references must stay inside this task workspace.');
+  if (!within(resolved)) throw new Error('File references must stay inside the project folder.');
   const info = await stat(resolved);
-  if (!info.isFile() || info.size > 2_000_000) throw new Error('Open a text file of at most 2 MB from this task workspace.');
+  if (!info.isFile() || info.size > 2_000_000) throw new Error('Open a text file of at most 2 MB from the project folder.');
   const bytes = await readFile(resolved);
-  if (bytes.includes(0)) throw new Error('This reference is a binary file. Use the task diff to review it.');
+  if (bytes.includes(0)) throw new Error('This reference is a binary file. Open it from the Explorer.');
   return { ...parsed, path: path.relative(root, resolved).split(path.sep).join('/'), content: bytes.toString('utf8') };
 }

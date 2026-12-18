@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { spawn } from 'node:child_process';
 import { terminalOutputScenario } from './acp-terminal-output.mjs';
 
 // A real subprocess with no model or credentials. Its own tools edit only its cwd;
@@ -13,6 +14,7 @@ let sessionId;
 let turn;
 let authenticated = mode === 'auth-external' && existsSync(`${journal}.auth`);
 let delayedLoad;
+let mcpServers = [];
 let delayedConfig;
 let model = 'fast';
 let thinking = false;
@@ -157,6 +159,7 @@ async function handle(message) {
     return;
   }
   if (method === 'session/new' || method === 'session/load') {
+    mcpServers = params.mcpServers ?? [];
     if (params.systemPrompt && (mode === 'reject-system-prompt' || (mode === 'reject-loaded-system-prompt' && method === 'session/load')))
       return error(id, -32602, 'System instructions could not be applied');
     if (requiresAuth && !authenticated) return error(id, -32000, 'Authentication required');
@@ -444,6 +447,52 @@ async function handle(message) {
     answer(id, 'Control stream complete');
     return;
   }
+  if (text.startsWith('mcp ')) {
+    // Acts as an MCP client of the first offered server: runs the listed tool calls in order.
+    const server = mcpServers[0];
+    const env = Object.fromEntries((server?.env ?? []).map((row) => [row.name, row.value]));
+    const child = spawn(server.command, server.args, { env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'inherit'] });
+    const waiting = new Map();
+    createInterface({ input: child.stdout }).on('line', (line) => {
+      const reply = JSON.parse(line);
+      waiting.get(reply.id)?.(reply);
+      waiting.delete(reply.id);
+    });
+    let next = 0;
+    const call = (method, params) => {
+      const callId = ++next;
+      const reply = new Promise((resolve) => waiting.set(callId, resolve));
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: callId, method, params })}\n`);
+      return reply;
+    };
+    await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    const listed = await call('tools/list', {});
+    const output = [`tools: ${listed.result.tools.map((tool) => tool.name).join(',')}`];
+    for (const [name, args] of JSON.parse(text.slice('mcp '.length))) {
+      const reply = await call('tools/call', { name, arguments: args });
+      output.push(`${name}${reply.result.isError ? ' failed' : ''}: ${reply.result.content[0].text}`);
+    }
+    child.kill();
+    answer(id, output.join('\n---\n'));
+    return;
+  }
+  if (text.startsWith('ask ')) {
+    // Asks permission for an operation described by the test and performs it only if allowed.
+    const input = JSON.parse(text.slice('ask '.length));
+    const permission = await request('session/request_permission', {
+      sessionId,
+      toolCall: { toolCallId: 'operation', title: 'Operation', ...input.toolCall },
+      options: input.options ?? [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    });
+    const outcome = permission.result?.outcome;
+    if (outcome?.outcome === 'selected' && outcome.optionId === 'allow') writeFileSync(path.join(process.cwd(), 'agent-wrote.txt'), 'written');
+    answer(id, `Permission: ${JSON.stringify(outcome)}`);
+    return;
+  }
   if (text === 'own-edit') {
     const context = readFileSync(path.join(process.cwd(), 'context.txt'), 'utf8');
     writeFileSync(path.join(process.cwd(), 'agent-output.txt'), `${context.trim()} edited by ${process.pid}\n`);
@@ -480,7 +529,8 @@ async function handle(message) {
       toolCall: {
         toolCallId: 'write-output',
         title: 'Write agent-output.txt',
-        kind: 'edit',
+        // Warden declines edit and execute requests itself; this kind stays with the user.
+        kind: 'other',
         status: 'pending',
         rawInput:
           text === 'permission-command' || text === 'permission-long'

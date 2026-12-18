@@ -3,7 +3,7 @@ import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
-import { processExited, StateStore, taskConnectionPaths } from '@warden/engine';
+import { processExited, withFileLock } from '@warden/engine';
 import type { AcpBinding, AcpMessage, AcpRecord } from '@warden/shared';
 import type { AcpStorage } from './contracts.js';
 import { modelSelection } from './model-preferences.js';
@@ -53,27 +53,19 @@ function timestamp(value: unknown): string {
   return text;
 }
 
-function binding(value: unknown, expected?: AcpBinding): AcpBinding {
-  const raw = object(value, ['repository', 'taskId', 'title', 'workspace', 'branch', 'baseBranch', 'identity']);
+function binding(value: unknown): AcpBinding {
+  const raw = object(value, ['repository', 'taskId', 'title', 'identity']);
   const repository = string(raw.repository, 32_768);
-  const workspace = string(raw.workspace, 32_768);
-  if (!path.isAbsolute(repository) || !path.isAbsolute(workspace)) throw new Error('Working directories must use absolute paths.');
-  return {
-    repository,
-    taskId: string(raw.taskId),
-    title: string(raw.title, 10_000, true),
-    workspace,
-    branch: string(raw.branch, 4096),
-    // Only 0.25.0–0.25.1 records contain this field; the allocation identity covers it either way.
-    baseBranch: string(raw.baseBranch === undefined ? expected?.baseBranch : raw.baseBranch, 4096),
-    identity: string(raw.identity, 4096),
-  };
+  if (!path.isAbsolute(repository)) throw new Error('Working directories must use absolute paths.');
+  return { repository, taskId: string(raw.taskId), title: string(raw.title, 10_000, true), identity: string(raw.identity, 4096) };
 }
 
-// Loading substitutes the live binding, so the base branch is not persisted and earlier
-// versions' strict readers can still open records written by this one.
-function persistedBinding({ repository, taskId, title, workspace, branch, identity }: AcpBinding) {
-  return { repository, taskId, title, workspace, branch, identity };
+/** The connection-claim files of one task. */
+function taskConnectionPaths(directory: string, repository: string, taskId: string) {
+  const key = createHash('sha256')
+    .update(JSON.stringify([repository, taskId]))
+    .digest('hex');
+  return { key, owner: path.join(directory, `${key}.owner.json`), metadata: path.join(directory, `${key}.metadata`) };
 }
 
 function message(value: unknown): AcpMessage {
@@ -111,8 +103,8 @@ function record(value: unknown, expected: AcpBinding): AcpRecord {
     'interrupted',
   ]);
   if (raw.schemaVersion !== 1) throw new Error('Unsupported session record version.');
-  const savedBinding = binding(raw.binding, expected);
-  if (!sameAcpBinding(savedBinding, expected)) throw new Error('The session record does not match the current workspace identity.');
+  const savedBinding = binding(raw.binding);
+  if (!sameAcpBinding(savedBinding, expected)) throw new Error('The session record does not match this task.');
   if (!Array.isArray(raw.messages) || raw.messages.length > MAX_MESSAGES) throw new Error('Too many messages.');
   const signature = optionalString(raw.profileSignature, 64);
   if (signature !== undefined && !HASH.test(signature)) throw new Error('Invalid profile signature.');
@@ -168,7 +160,7 @@ export class AcpSessionStorage implements AcpStorage {
   private readonly binding: AcpBinding;
   private readonly taskKey: string;
   private readonly archiveDirectory: string;
-  private readonly mutex: StateStore;
+  private readonly lock: string;
   private queue: Promise<unknown> = Promise.resolve();
   private token?: string;
 
@@ -190,7 +182,13 @@ export class AcpSessionStorage implements AcpStorage {
     this.archiveDirectory = path.join(this.directory, 'archives', key);
     // This short lock only serializes metadata. Holding an ACP owner claim never holds
     // the engine's repository lock and does not supervise agent execution.
-    this.mutex = new StateStore(paths.metadata, this.binding.repository);
+    this.lock = `${paths.metadata}.lock`;
+  }
+
+  /** Deleting a task discards its transcript and archived sessions. The caller has stopped the agent. */
+  async remove(): Promise<void> {
+    await rm(this.file, { force: true });
+    await rm(this.archiveDirectory, { recursive: true, force: true });
   }
 
   load(): Promise<AcpRecord | undefined> {
@@ -279,12 +277,11 @@ export class AcpSessionStorage implements AcpStorage {
 
   private async locked<T>(fn: () => Promise<T>): Promise<T> {
     await this.prepareDirectory();
-    return this.mutex.withRepositoryLock(fn);
+    return withFileLock(this.lock, fn);
   }
 
   private assertOutside(directory: string) {
-    if (within(path.resolve(this.binding.repository), directory) || within(path.resolve(this.binding.workspace), directory))
-      throw new Error('Session records must be stored outside the primary folder and task workspaces.');
+    if (within(path.resolve(this.binding.repository), directory)) throw new Error("Session records must be stored outside the user's folder.");
   }
 
   private async prepareDirectory() {
@@ -296,7 +293,7 @@ export class AcpSessionStorage implements AcpStorage {
 
   private encode(value: AcpRecord): string {
     const saved = record(value, this.binding);
-    const encoded = `${JSON.stringify({ ...saved, binding: persistedBinding(saved.binding) })}\n`;
+    const encoded = `${JSON.stringify(saved)}\n`;
     if (Buffer.byteLength(encoded) > MAX_RECORD_BYTES) throw new Error('The session record exceeds 8 MiB and cannot be saved. Start a new conversation.');
     return encoded;
   }

@@ -1,173 +1,63 @@
 # Working with agents
 
-Warden creates task workspaces and connects task messages to agent tools. An integration may use ACP
-or another supported interface, and the agent may be managed by Warden or by an external application.
-The product depends on messaging and workspace binding, not on a particular protocol or process owner.
-Warden does not supply the agent's file or command tools.
+In Warden the agent proposes and the user applies. The agent reads the user's files, builds an
+[edit list](edits.md) and submits it; it does not write files, run tests or run commands. The
+instructions Warden gives every agent say so, and each channel enforces as much of it as it can.
 
-Work happens in the assigned task worktree. The user runs tests in the preview directory and reviews
-changes before squash. Warden does not require an agent test command, structured delivery report or
-readiness signal.
+## Channels
 
-Default task workspaces are numbered directories beside primary, each an independent clone with its
-own `.git` directory, so tools that do not support linked worktrees work unchanged. Agent edits and
-commits belong only in the assigned task workspace. The user edits primary and runs the combined
-code in preview. Ordinary agent commits retain their Git hooks and signing; Warden's temporary
-composition commands do not change that configuration.
+| | `acp` | `anthropic` |
+| --- | --- | --- |
+| Model reached through | An ACP agent process configured in `warden.acpAgents` | The Anthropic Messages API, called by Warden |
+| Tools the model has | The agent's own, plus Warden's four edit tools over MCP | Seven supplied by Warden: read, list, search and the four edit tools |
+| Can the model write or run commands | Only if the agent does so without asking; requests are declined | No such tool exists |
+| How long `submit` may wait | Until the agent's MCP tool timeout | Without limit |
+| Conversation after a reload | Resumed when the agent supports loading sessions | Transcript kept; the model starts a fresh context |
+| Credentials | The agent's own | The SDK's default lookup in the extension host environment |
 
-## Reading repository context
+Choose the channel in `warden.agent`. A task keeps the channel it was created with.
 
-Agents may read source files in primary, other allocated task workspaces and preview in the same
-repository. Edits and commits belong to the assigned task workspace. Other tasks' undelivered changes
-are reference material, not the current task's baseline. Preview may retain the last successful
-composition; check its synchronization status and connected tasks before relying on its contents.
-Read access does not automatically attach those directories or files to a prompt.
+## What an ACP agent must support
 
-The ACP client automatically selects an offered `allow_once` option for a structured `read` request
-whose explicit file paths resolve inside validated repository directories. It checks the current task
-binding, directory ownership and file identity again before answering. Reads do not change connections,
-deliveries or Git state. Set `warden.acpAutoApproveReads` to `false` in User or Remote User settings to
-retain a permission choice for every request; workspace settings cannot override this policy.
+- ACP over stdio, with `session/new` in a working directory. Warden passes the user's folder.
+- Stdio MCP servers named in `session/new`. Without them the agent never sees the edit tools and can
+  only chat.
+- A mode in which it asks before writing or running commands, or does neither. Warden declines
+  those requests; it cannot stop an agent that does not ask.
+- A tool-call timeout long enough for a person to review. `submit` returns only when the user
+  decides. If the agent gives up first, the submission is withdrawn and the edit list is kept.
 
-Directory reads, searches, commands, writes, missing files, paths outside those roots, known credential
-paths, hardlinks and ambiguous requests retain the agent's permission choices. Known sensitive names
-include `.env` files, Git metadata, credential directories, `secrets`/`credentials` files and private-key
-extensions; arbitrary source files are not scanned for secrets. Symlinks must resolve to eligible files
-inside the same root. Persistent permission options are never selected automatically.
+Warden appends its instructions as the session's system prompt. For an agent without that
+capability it adds them to each message as visible text marked as provided by Warden.
 
-This answers requests made by the agent; it does not supply file tools or confine the agent process.
-Agent sandbox policies still apply, and agents must request approval again if the operation or resolved
-target changes. The shared Git store is outside this automatic read policy. Agent writes to its metadata
-remain subject to the agent's own execution policy, including ordinary commit hooks and signing.
+## Permissions on the ACP channel
 
-## Minimum integration contract
+Warden answers the agent's permission requests in this order.
 
-An agent integration must provide two capabilities:
+1. A request to edit, delete, move or execute, or one carrying a diff or terminal content, gets the
+   offered one-time rejection, or is cancelled when none is offered. The user is not asked.
+2. With `warden.acpAutoApproveReads` on, a request to read explicit existing files inside the user's
+   folder gets the offered one-time approval. Directory reads, searches, missing files, paths
+   outside the folder, known credential names, hard links and ambiguous requests are not approved
+   this way. Persistent options are never selected automatically.
+3. Everything else is shown in Task Chat for the user to choose.
 
-- Create or attach to an identified session in the task workspace supplied by Warden. The integration
-  must set or verify that directory through the tool's interface; mentioning a path in a prompt is
-  insufficient. Changing the selected task must not change an existing session's directory.
-- Send user messages to that session and report submission success or failure. A connection failure
-  with an uncertain outcome must remain visible and must not trigger an automatic resend.
+## Connection and processes
 
-Keep the binding between repository, task allocation, workspace and agent session. Validate it before
-sending; a replaced workspace requires a new explicit binding. The execution host must have access to
-the assigned workspace. A working directory supplies context, not filesystem confinement.
+Warden connects to the configured ACP agent at startup and after profile changes, with an empty
+session and no prompt. The workbench appears once that succeeds. Each task conversation has its own
+connection and process, started in the user's folder when its chat opens. Reopening Warden resumes
+no work. **Settings › ACP › Agent Processes** lists and ends the processes this window started.
+Accepting a task's submission closes its session; ending a process withdraws a waiting submission.
 
-Warden need not own the agent process, authentication, model selection, transcript rendering or tool
-approvals. An external application may own these. Streaming replies, cancellation, session restoration
-and other controls depend on the integration; expose only capabilities it actually supports. Closing
-a Warden view must not terminate an externally owned process. A reply ending never initiates Git or
-preview operations.
+Setup, presets and custom profiles are described in [VS Code](vscode.md#acp-agent-configuration);
+the protocol details are in the [ACP design](acp-design.md).
 
-The workbench prerequisite is a verified integration capable of messaging and workspace binding.
-Its check must use the integration's supported interface, send no work prompt and create no Warden
-task. Installation, a saved profile or opening an application's chat window does not establish those
-capabilities. Actual task-session binding is checked when the task is opened or a message is sent.
+## Trying the Messages API agent in a terminal
 
-## Current implementation
+```sh
+node --import tsx scripts/edit-agent.ts <folder> [model]
+```
 
-ACP is the currently implemented integration. Its setup, availability check and task conversation
-are described below. This does not yet provide a direct Codex CLI, OpenCode HTTP or VS Code Agent Host
-integration. Existing `warden.acpAgents` settings and saved ACP conversations retain their format.
-The workbench availability model is protocol-independent; a further integration must satisfy the
-same minimum contract before it can unlock the workbench without ACP.
-
-Users may also use generic [workspace hooks](worktrees.md#workspace-hooks), copy task briefs or open
-the assigned directory in external tools. Those manual actions do not establish an integrated message
-channel and are not evidence that an agent is available.
-
-## ACP task conversations
-
-Configure an ACP profile once. Warden connects automatically at startup and after configuration
-changes, without a separate connection-check page. The last successfully selected profile is reused
-when available; otherwise Warden uses the first configured profile. Saving a new preset selects it.
-Branch, task, workspace and preview controls appear once ACP initialization and an empty session
-succeed. Settings show connection progress, errors, authentication and **Connect ACP** / **Reconnect ACP**.
-
-The workbench connection stays open. Startup sends no prompt and creates no Warden task. Disconnect,
-failure, configuration replacement and shutdown clean up its owned process. Shutdown also closes
-active task connections and saves their records; it never automatically resends an uncertain prompt.
-An unavailable connection keeps workspaces hidden, while existing chats retain their stop controls.
-
-With no ACP server configured, Workbench shows only **Configure ACP**. This native button reveals
-**Settings**, a native collapsible view stacked below Workbench. Revealing it does not open a picker,
-save settings or start an additional connection. The view contains configuration, connection status,
-recovery and setup links. Other workflow surfaces link to the same view, and Task Chat does not
-duplicate agent setup.
-
-In Settings, **Choose Agent Preset** offers Codex and OpenCode. Select one, confirm its executable on
-the workspace host and press Enter to save. Install the `codex-acp` adapter for Codex; OpenCode uses its
-native `acp` subcommand. **Custom Agent / Edit Settings** retains direct configuration for other agents
-and customized arguments or environment variables. Each preset has one stable profile ID. Existing
-profiles are preserved, and choosing an already configured preset opens its settings without adding
-another copy. Cancelling either input changes nothing.
-**Custom Agent Example** opens a commented template from the installed extension. Configure agents
-as a name-to-options object, like the contents of Zed or JetBrains `agent_servers`; older profile
-arrays still work. See [custom agent examples](vscode.md#custom-agent-examples) for copying or converting settings.
-
-Open the task's **Chat with Agent** in the Secondary Side Bar. Warden automatically resumes its saved
-session or creates the first session, so the composer is ready without a manual connection step. New
-conversations use the agent connected by the workbench; existing conversations retain their original
-agent. Agent configuration and the ACP setup guide belong to workbench setup and settings.
-Mode and model selectors sit below the message text, with slash commands available on demand. Enter sends; Shift+Enter inserts a new line. Opening a chat never sends a prompt. **Switch Task Chat** explicitly opens
-another task's conversation, preserving drafts and reading positions. **Open Chat in Editor** expands
-the same chat, and **Move Chat to Side Bar** returns it. Each conversation stays attached to its original
-task workspace and repository when the selected task or repository changes. Separate tasks can have separate sessions;
-one window owns each task's executable connection.
-
-Configure `warden.acpAgents` in VS Code User settings, or Remote User settings for the workspace host.
-Profiles contain an executable, arguments and optional environment overrides. Use a native ACP agent
-or adapter that executes its own tools; agents requiring Warden filesystem or terminal callbacks
-are unsupported. See [VS Code configuration](vscode.md#acp-agent-configuration) for an example.
-
-The panel accepts text prompts and displays streamed replies, reported tool activity and permission
-choices supplied by the agent. Select an offered authentication method when needed, or complete the
-agent's documented terminal login separately on the same host. Warden does not provide a login terminal
-or interpret tool activity as instructions to execute a command itself.
-After signing in externally, use **I Have Signed In — Reconnect** in Task Chat to reload the agent's
-credentials without replacing the conversation or sending its draft. Login choices appear only when
-the agent requests authentication; connection failures have a separate **Reconnect** action.
-
-**Stop Turn** requests cancellation; **End Agent Process** under **Settings › ACP › Agent Processes**
-closes a task's agent connection and process. Neither
-proves that all agent-started background commands have stopped. The agent owns those commands and its
-execution policies. Coordinate ongoing work before delivery or explicit rebase. Automatic rebase
-additionally checks and reserves Warden's own Task Chat activity; it does not supervise external
-agent commands or infer their idleness from Git status.
-
-Conversation records persist outside the source repository. After reload or disconnect, reopening
-Task Chat automatically resumes the saved session when the agent supports loading it. Otherwise use
-**New Session**, retaining the previous record. Warden never silently resends an uncertain prompt or
-claims that saved text restores the agent's model state. Reopening an active chat reuses its connection.
-**New Session** explicitly resets the conversation and connects after preserving the previous record.
-A completed turn does not connect preview, commit, deliver or authorize a rebase. Separately enabled
-automatic rebase may proceed once the task becomes idle and its existing check qualifies.
-See the [ACP boundary](acp-design.md) for ownership and recovery details.
-
-## Task briefs
-
-Task Chat automatically supplies [task environment instructions](acp-design.md#task-environment-instructions)
-with the workspace and branch assignment and Warden's primary/preview workflow. Agents advertising
-client system prompt support receive these as appended system instructions on creation and restoration.
-Other agents receive a labelled ordinary-context block with each user message, visible through
-**Show Full Message**. Opening a chat sends no work prompt. Task text stays user content, and current
-preview connection/synchronization state is not inferred from these instructions.
-
-Add and order small tasks in the left navigation. Warden automatically assigns each task a workspace.
-Task Chat does not insert task briefs: the environment instructions already carry the assignment and
-workflow boundaries, and the user describes the work directly. **Copy Task Brief** serves external tools
-and includes the task title, assignment, workspace path, base branch and instructions to edit and
-commit there, since Warden does not control that external session's working directory.
-
-Copying a brief only writes text to the clipboard. It does not launch an agent or update review state.
-Review feedback can be sent in the task conversation or through external tools. In a native Warden
-diff, select a line or range and run **Warden: Copy Review Location** (`Ctrl+Alt+C`, macOS `Cmd+Alt+C`).
-
-Inline comments, comment exports and the `warden feedback` / `warden reply` commands have been
-removed. Historical review fields in existing state files are retained as opaque data on unrelated
-writes; they are no longer displayed, reanchored, replied to or copied into briefs.
-
-Existing TODO text and historical metadata migrate without inventing completed commits. Old
-checked items are archived; notes on unrelated branches remain available for explicit import.
-See [Workspaces and tasks](worktrees.md#development-workflow).
+The script runs the same loop and tools as the `anthropic` channel and asks for the decision on
+each submission in the terminal.

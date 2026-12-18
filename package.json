@@ -1,6 +1,6 @@
 {
   "name": "warden-workspace",
-  "description": "VS Code workspace development and review workbench",
+  "description": "VS Code workbench for reviewing agent-proposed edits",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -29,7 +29,6 @@
     "test:watch": "vitest",
     "check:release": "node scripts/check-release.mjs",
     "check:vscode": "node scripts/check-vscode-package.mjs",
-    "bench:git": "node --import tsx scripts/bench-git.mjs",
     "build:vscode": "node scripts/check-release.mjs && node scripts/build-vscode.mjs && pnpm build:webview",
     "package:vscode": "pnpm build:vscode && cd packages/vscode && vsce package --no-dependencies",
     "test:vscode": "node --import tsx scripts/test-vscode.mjs",
@@ -37,6 +36,7 @@
   },
   "devDependencies": {
     "@agentclientprotocol/sdk": "2.0.2",
+    "@anthropic-ai/sdk": "1.22.0",
     "@biomejs/biome": "^2.5.12",
     "@types/node": "^22.20.1",
     "@types/vscode": "1.95.0",
@@ -45,7 +45,6 @@
     "@warden/engine": "workspace:*",
     "@warden/shared": "workspace:*",
     "fflate": "0.8.2",
-    "hono": "^4.13.7",
     "tsup": "^8.5.1",
     "tsx": "^4.23.13",
     "typescript": "^5.9.3",

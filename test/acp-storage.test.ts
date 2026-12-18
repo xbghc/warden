@@ -3,7 +3,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
-import fs, { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AcpBinding, AcpRecord } from '@warden/shared';
 import { AcpSessionStorage } from '../packages/vscode/src/acp/storage.js';
@@ -17,15 +17,11 @@ beforeEach(async () => {
   directory = path.join(root, 'data', 'acp');
   binding = {
     repository: path.join(root, 'project'),
-    workspace: path.join(root, 'project-1'),
     taskId: 'task-one',
     title: 'Task one',
-    branch: 'warden/task-one',
-    baseBranch: 'main',
     identity: 'checkout-one',
   };
   await mkdir(binding.repository);
-  await mkdir(binding.workspace);
 });
 
 afterEach(async () => {
@@ -50,32 +46,21 @@ function conversation(): AcpRecord {
   };
 }
 
-/** Saved bindings omit the base branch; loading restores it from the expected binding. */
 function stored(value: AcpRecord) {
-  const { baseBranch: _baseBranch, ...saved } = value.binding;
-  return { ...value, binding: saved };
+  return value;
 }
 
 async function savedOwner(storage: AcpSessionStorage) {
   return JSON.parse(await readFile(storage.ownerFile, 'utf8')) as Record<string, unknown>;
 }
 
-function signal() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
-
 describe('external ACP session storage', () => {
-  it('omits the base branch from saved bindings and loads records with or without it', async () => {
+  it('saves the binding and preserves a record whose binding does not match', async () => {
     const storage = new AcpSessionStorage(directory, binding);
     const current = conversation();
     await storage.save(current);
     const saved = JSON.parse(await readFile(storage.file, 'utf8'));
-    // Earlier versions reject any binding key outside this set.
-    expect(Object.keys(saved.binding).sort()).toEqual(['branch', 'identity', 'repository', 'taskId', 'title', 'workspace']);
+    expect(Object.keys(saved.binding).sort()).toEqual(['identity', 'repository', 'taskId', 'title']);
     expect(await storage.load()).toEqual(current);
     await writeFile(storage.file, JSON.stringify({ ...current, binding: current.binding }));
     expect(await storage.load()).toEqual(current);
@@ -155,8 +140,7 @@ describe('external ACP session storage', () => {
     await storage.save(record);
     expect(await new AcpSessionStorage(directory, binding).load()).toEqual(record);
     expect(await readdir(binding.repository)).toEqual([]);
-    expect(await readdir(binding.workspace)).toEqual([]);
-    expect((await readdir(directory)).filter((name) => !name.endsWith('.metadata.repository.lock'))).toEqual([path.basename(storage.file)]);
+    expect((await readdir(directory)).filter((name) => !name.endsWith('.metadata.lock'))).toEqual([path.basename(storage.file)]);
   });
 
   it('serializes captured snapshots and exposes only complete JSON during atomic replacement', async () => {
@@ -300,14 +284,13 @@ describe('external ACP session storage', () => {
     expect((await readFile(storage.file)).length).toBe(huge.length);
   });
 
-  it('keeps renamed tasks resumable while rejecting mismatched checkout metadata', async () => {
+  it('keeps renamed tasks resumable and starts a replaced task without the earlier record', async () => {
     const storage = new AcpSessionStorage(directory, binding);
     const record = conversation();
     await storage.save(record);
     expect((await new AcpSessionStorage(directory, { ...binding, title: 'Renamed task' }).load())?.sessionId).toBe(record.sessionId);
-    await expect(new AcpSessionStorage(directory, { ...binding, workspace: path.join(root, 'replacement') }).load()).rejects.toThrow(
-      'does not match the current workspace identity',
-    );
+    // A replaced task has its own record file; the earlier transcript is not resumed.
+    expect(await new AcpSessionStorage(directory, { ...binding, identity: 'checkout-two' }).load()).toBeUndefined();
     const replacement = new AcpSessionStorage(directory, { ...binding, identity: 'replacement-checkout' });
     expect(replacement.file).not.toBe(storage.file);
     expect(await replacement.load()).toBeUndefined();
@@ -327,73 +310,6 @@ describe('external ACP session storage', () => {
     await expect(second.claim()).rejects.toThrow('Another Warden window');
     await release();
     await release();
-  });
-
-  it('allows only one task claim when two windows finish reclaiming the same dead metadata owner out of order', async () => {
-    const first = new AcpSessionStorage(directory, binding);
-    const second = new AcpSessionStorage(directory, binding);
-    const lock = path.join(first.ownerFile.replace('.owner.json', '.metadata.repository.lock'), 'v2', 'active');
-    const id = randomUUID();
-    const deadOwner = path.join(lock, `owner-2147483647-${id}`);
-    await mkdir(lock, { recursive: true });
-    await writeFile(deadOwner, `2147483647:${id}`);
-    await utimes(deadOwner, new Date(0), new Date(0));
-    const bothReclaiming = signal();
-    const firstReading = signal();
-    const lateCleanup = signal();
-    const originalUnlink = fs.unlink;
-    const originalRmdir = fs.rmdir;
-    let reclaimers = 0;
-    let firstRead = false;
-    let insideMetadataLock = false;
-    vi.spyOn(fs, 'unlink').mockImplementation(async (file) => {
-      if (file === deadOwner) {
-        if (++reclaimers === 1) await bothReclaiming.promise;
-        else {
-          bothReclaiming.resolve();
-          await firstReading.promise;
-        }
-      }
-      return originalUnlink(file);
-    });
-    vi.spyOn(fs, 'rmdir').mockImplementation(async (file, options) => {
-      try {
-        return await originalRmdir(file, options);
-      } finally {
-        if (file === lock && insideMetadataLock) lateCleanup.resolve();
-      }
-    });
-    syncBuiltinESMExports();
-    for (const storage of [first, second]) {
-      const internal = storage as unknown as { readOwner(): Promise<unknown> };
-      const originalRead = internal.readOwner.bind(internal);
-      vi.spyOn(internal, 'readOwner').mockImplementation(async () => {
-        const owner = await originalRead();
-        if (!firstRead) {
-          firstRead = true;
-          insideMetadataLock = true;
-          firstReading.resolve();
-          await lateCleanup.promise;
-          insideMetadataLock = false;
-        }
-        return owner;
-      });
-    }
-    const claims: PromiseSettledResult<() => Promise<void>>[] = [];
-    try {
-      claims.push(...(await Promise.allSettled([first.claim(), second.claim()])));
-      expect(reclaimers).toBe(2);
-      expect(claims.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
-      expect(claims.filter((result) => result.status === 'rejected')).toHaveLength(1);
-      const rejected = claims.find((result) => result.status === 'rejected') as PromiseRejectedResult;
-      expect(rejected.reason).toHaveProperty('message', expect.stringContaining('Another Warden window'));
-    } finally {
-      bothReclaiming.resolve();
-      firstReading.resolve();
-      lateCleanup.resolve();
-      for (const result of claims) if (result.status === 'fulfilled') await result.value();
-    }
-    expect(await readdir(path.dirname(lock))).toEqual([]);
   });
 
   it('respects a task owner held by another extension process', async () => {
@@ -494,8 +410,7 @@ describe('external ACP session storage', () => {
   });
 
   it('refuses storage inside code roots and archive directory redirection', async () => {
-    expect(() => new AcpSessionStorage(path.join(binding.repository, 'acp'), binding)).toThrow('outside the primary folder and task workspaces');
-    expect(() => new AcpSessionStorage(path.join(binding.workspace, 'acp'), binding)).toThrow('outside the primary folder and task workspaces');
+    expect(() => new AcpSessionStorage(path.join(binding.repository, 'acp'), binding)).toThrow("outside the user's folder");
     const storage = new AcpSessionStorage(directory, binding);
     const record = conversation();
     await storage.save(record);

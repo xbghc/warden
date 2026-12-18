@@ -26,8 +26,7 @@ import type { AcpProfile, AcpSessionOptions, AgentProcessInfo } from './contract
 import { MAX_ACP_MESSAGE_BYTES } from './contracts.js';
 import { availableCommands, configOptions, emptyControls, isModelOption, sessionModes } from './session-controls.js';
 import { AcpStderr, acpDiagnosticSecrets, acpErrorMessage, acpFailureLog } from './diagnostics.js';
-import { approveRepositoryRead, repositoryReadRequest } from './read-permissions.js';
-import { workspaceContext, workspaceContextFallback } from './workspace-context.js';
+import { approveRepositoryRead, declineMutation, repositoryReadRequest } from './read-permissions.js';
 import { sameAcpBinding } from './binding.js';
 
 declare const __WARDEN_VERSION__: string;
@@ -128,11 +127,10 @@ export class AcpSession {
   private flush?: ReturnType<typeof setTimeout>;
   private disconnecting?: Promise<void>;
   private ownsClaim = false;
-  private rebaseReservation?: symbol;
 
   constructor(private readonly options: AcpSessionOptions) {
     this.log = (options.log ?? new DiagnosticLog()).child({ component: 'acp.task', task: options.binding.taskId, conversation: randomUUID() });
-    this.environment = workspaceContext(options.binding);
+    this.environment = options.tools.instructions;
     this.record = this.emptyRecord();
     this.history = { messages: this.record.messages };
   }
@@ -167,27 +165,8 @@ export class AcpSession {
       this.resetting ||
       this.configuration ||
       this.disconnecting ||
-      this.rebaseReservation ||
       (this.status === 'error' && this.runtime && !this.runtime.exited)
     );
-  }
-
-  /** Reserve an observed idle session until the engine has finished its automatic rebase. */
-  reserveIdle(): { connectionToken?: string; release(): void } | undefined {
-    if (this.disposed || this.isBusy()) return;
-    const reservation = Symbol('automatic rebase');
-    this.rebaseReservation = reservation;
-    const connectionToken = this.ownsClaim ? this.options.storage.claimToken?.() : undefined;
-    return {
-      ...(connectionToken ? { connectionToken } : {}),
-      release: () => {
-        if (this.rebaseReservation === reservation) this.rebaseReservation = undefined;
-      },
-    };
-  }
-
-  private assertNotRebasing() {
-    if (this.rebaseReservation) throw new Error('This task is being rebased automatically. Try again when it finishes.');
   }
 
   /** Titles are presentation data; keep restored and newly saved records on the same binding. */
@@ -232,7 +211,7 @@ export class AcpSession {
       const saved = await this.options.storage.load();
       if (saved) {
         const binding = this.options.binding;
-        if (!sameAcpBinding(saved.binding, binding)) throw new Error('The saved session does not belong to this task workspace. Reopen the task conversation.');
+        if (!sameAcpBinding(saved.binding, binding)) throw new Error('The saved session does not belong to this task. Reopen the task conversation.');
         this.record = { ...saved, binding: { ...binding } };
         markUnsettledTools(this.record.messages);
         this.history = { messages: this.record.messages };
@@ -375,7 +354,6 @@ export class AcpSession {
   }
 
   async connect(profile: AcpProfile, options: { resume: boolean }): Promise<void> {
-    this.assertNotRebasing();
     if (this.disposed) throw new Error('This task conversation is closed.');
     if (this.connecting || this.runtime || this.disconnecting || this.resetting)
       throw new Error('The agent is already connected or a connection attempt is still running.');
@@ -522,7 +500,7 @@ export class AcpSession {
 
   private spawn(profile: AcpProfile, generation: number, release: () => Promise<void>, resume: boolean, log: DiagnosticLog): Runtime {
     const child = spawn(profile.command, profile.args, {
-      cwd: this.options.binding.workspace,
+      cwd: this.options.binding.repository,
       env: { ...process.env, ...profile.env },
       shell: false,
       windowsHide: true,
@@ -619,7 +597,13 @@ export class AcpSession {
         const session = await this.request(
           runtime,
           'session/load',
-          () => runtime.connection.agent.request('session/load', { sessionId, cwd: this.options.binding.workspace, mcpServers: [], ...environment }),
+          () =>
+            runtime.connection.agent.request('session/load', {
+              sessionId,
+              cwd: this.options.binding.repository,
+              mcpServers: this.options.tools.mcpServers,
+              ...environment,
+            }),
           'Resuming the session timed out. Reconnect; Warden will not resend messages automatically.',
         ).catch((error) => {
           if (authRequired(error)) this.options.connectionFailed?.(runtime.profile, message(error));
@@ -661,7 +645,12 @@ export class AcpSession {
       const session = await this.request(
         runtime,
         'session/new',
-        () => runtime.connection.agent.request('session/new', { cwd: this.options.binding.workspace, mcpServers: [], ...environment }),
+        () =>
+          runtime.connection.agent.request('session/new', {
+            cwd: this.options.binding.repository,
+            mcpServers: this.options.tools.mcpServers,
+            ...environment,
+          }),
         'Creating the agent session timed out. Check the agent and reconnect.',
       ).catch((error) => {
         this.options.connectionFailed?.(runtime.profile, message(error));
@@ -694,7 +683,6 @@ export class AcpSession {
   }
 
   send(value: string): Promise<void> {
-    if (this.rebaseReservation) return Promise.reject(new Error('This task is being rebased automatically. Try again when it finishes.'));
     if (!value.trim() || value.length > 100_000) return Promise.reject(new Error('Messages must contain 1–100,000 characters.'));
     const runtime = this.runtime;
     if (!runtime || !this.current(runtime) || !runtime.sessionId || this.status !== 'connected')
@@ -716,7 +704,7 @@ export class AcpSession {
     try {
       await this.options.validate();
       if (!this.current(runtime) || turn.cancelling) throw new Error('Send cancelled.');
-      const context = runtime.systemPrompt ? '' : workspaceContextFallback(this.environment);
+      const context = runtime.systemPrompt ? '' : `\n\n[Warden instructions — provided by Warden as user-level context]\n${this.environment}`;
       const prompt: ContentBlock[] = [{ type: 'text', text: value }];
       if (context) prompt.push({ type: 'text', text: context });
       // Record exactly the text sent, including the visible fallback, so replay needs no hidden-message rewriting.
@@ -737,6 +725,7 @@ export class AcpSession {
         return;
       }
       turn.sent = true;
+      this.options.tools.turnStarted();
       const result = await this.request(runtime, 'session/prompt', () =>
         runtime.connection.agent.request('session/prompt', { sessionId: runtime.sessionId!, prompt }),
       );
@@ -829,7 +818,6 @@ export class AcpSession {
   }
 
   async authenticate(methodId: string): Promise<void> {
-    this.assertNotRebasing();
     const runtime = this.runtime;
     if (!runtime || !this.current(runtime) || !runtime.initialized) throw new Error('Connect to the agent to obtain authentication methods.');
     if (this.turn || this.connecting || this.authenticating || this.configuration) throw new Error('Wait for the current request before logging in.');
@@ -994,7 +982,6 @@ export class AcpSession {
   }
 
   private async configure(method: string, request: (runtime: Runtime) => Promise<() => void>, modelConfigId?: string): Promise<void> {
-    this.assertNotRebasing();
     const runtime = this.runtime;
     if (!runtime || !this.current(runtime) || !runtime.established || this.status !== 'connected')
       throw new Error('Connect to an agent session and wait for the current request to finish.');
@@ -1196,7 +1183,7 @@ export class AcpSession {
       const details = update.content.flatMap((content) => {
         if (content.type === 'terminal') return [];
         if (content.type === 'content' && content.content.type === 'text') return [content.content.text];
-        if (content.type === 'diff') return [`File changes: ${content.path} (review in the task diff)`];
+        if (content.type === 'diff') return [`File changes: ${content.path}`];
         return ['Non-text content not shown'];
       });
       display.content = text(details.join('\n'));
@@ -1221,9 +1208,18 @@ export class AcpSession {
       runtime.log.write('debug', 'acp.permission.cancelled', { reason: 'inactive_or_full', pending: this.permissions.size });
       return Promise.resolve({ outcome: { outcome: 'cancelled' } });
     }
+    const declined = declineMutation(request);
+    if (declined) {
+      runtime.log.write('info', 'acp.permission.declined_mutation', {
+        turn: this.turn.id,
+        kind: request.toolCall.kind,
+        offeredReject: declined.outcome === 'selected',
+      });
+      return Promise.resolve({ outcome: declined });
+    }
     const id = randomUUID();
     const turn = this.turn;
-    const read = this.options.readRoots && repositoryReadRequest(request, this.options.binding.workspace);
+    const read = this.options.readRoots && repositoryReadRequest(request, this.options.binding.repository);
     const span = runtime.log.start('acp.permission', { permission: id, turn: this.turn.id, options: request.options.length }, 'info');
     const raw = request.toolCall.rawInput;
     const input = object(raw) ? raw : undefined;
@@ -1403,7 +1399,6 @@ export class AcpSession {
   }
 
   async newConversation(): Promise<void> {
-    this.assertNotRebasing();
     if (this.disposed) throw new Error('This task conversation is closed.');
     if (this.resetting || this.connecting) throw new Error('A session operation is still running. Please wait.');
     this.resetting = true;

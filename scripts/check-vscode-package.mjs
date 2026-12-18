@@ -18,9 +18,6 @@ assert(files['extension/dist/webview/index.js']?.length, 'The VSIX must contain 
 assert(files['extension/dist/webview/index.css']?.length, 'The VSIX must contain the webview styles.');
 assert(files['extension/examples/acp-agents.jsonc']?.length, 'The VSIX must contain the custom ACP configuration example.');
 assert(!strFromU8(files['extension/dist/webview/index.js']).includes('process.env'), 'Webviews must run without Node globals.');
-const bundle = strFromU8(files[`extension/${manifest.main.replace(/^\.\//, '')}`]);
-assert(!bundle.includes('hono/dist') && !bundle.includes('registry.npmjs.org'), 'The extension must not bundle the legacy server or npm update checker.');
-
-assert(!Object.keys(files).some((name) => name.endsWith('.node')), 'The VSIX must run through TypeScript and Git without native addons.');
+assert(!Object.keys(files).some((name) => name.endsWith('.node')), 'The VSIX must run without native addons.');
 assert(!Object.keys(files).some((name) => /^extension\/(src|node_modules)\//.test(name)), 'The VSIX must contain bundled code, not development sources.');
-console.log(`VSIX checked: ${manifest.publisher}.${manifest.name} ${manifest.version}; JavaScript and Git CLI.`);
+console.log(`VSIX checked: ${manifest.publisher}.${manifest.name} ${manifest.version}; bundled JavaScript.`);

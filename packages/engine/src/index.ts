@@ -1,14 +1,4 @@
-export { Engine } from './engine.js';
-export type { EngineCommands, EngineCommand, EngineInput, EngineOutput } from './engine.js';
-export { resolveRepo } from './repo.js';
-export { StateStore, stateFilePath } from './state.js';
-export { RepoWatcher, DEFAULT_POLL_INTERVAL_MS } from './watcher.js';
+export { TaskStore, dataDirectory } from './tasks.js';
+export { withFileLock } from './lock.js';
 export { WardenError } from './errors.js';
-export { runGit, GitError, assertAllowedGitArgs } from './git.js';
-export { parseUnifiedDiff } from './diffparse.js';
-export { WorkflowService } from './workflow.js';
-export { PreviewService } from './preview.js';
-export { HistoryService } from './history.js';
-export { inspectTaskWorktree } from './worktrees.js';
-export { taskConnectionPaths } from './task-access.js';
 export { processExited } from './liveness.js';

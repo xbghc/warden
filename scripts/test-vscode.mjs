@@ -1,54 +1,20 @@
 import path from 'node:path';
 import os from 'node:os';
 import { mkdtemp, mkdir, rm, writeFile, readFile, realpath, readdir } from 'node:fs/promises';
-import { execFileSync } from 'node:child_process';
 import { unzipSync } from 'fflate';
 import { runTests } from '@vscode/test-electron';
-import { Engine } from '../packages/engine/src/engine.ts';
-import { stateFilePath } from '../packages/engine/src/state.ts';
 
-// Git resolves macOS temporary-directory symlinks before deriving the repository's state path.
+// The extension derives its data folder from the path VS Code reports, which is the resolved one.
 const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), 'warden-vscode-test-')));
-const root = path.join(directory, 'repo');
+const root = path.join(directory, 'project');
 await mkdir(root);
-const git = (...args) =>
-  execFileSync('git', args, { cwd: root, env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' }, stdio: 'pipe' });
-let backend;
 try {
-  git('init', '-b', 'main');
-  git('config', 'user.name', 'Test');
-  git('config', 'user.email', 'test@example.com');
   await writeFile(path.join(root, 'README.md'), 'Baseline\n');
-  await writeFile(path.join(root, '.gitignore'), 'node_modules/\n');
-  git('add', '.');
-  git('commit', '-qm', 'Initial');
-  const unconfigured = path.join(directory, 'unconfigured');
-  git('clone', '--no-hardlinks', root, unconfigured);
-  // Clone does not inherit local identity. Real task rebases must use the fixture's
-  // normal Git configuration, including when the full suite selects this primary.
-  git('-C', unconfigured, 'config', 'user.name', 'Test');
-  git('-C', unconfigured, 'config', 'user.email', 'test@example.com');
   process.env.XDG_DATA_HOME = path.join(directory, 'data');
-  const state = stateFilePath(root);
-  backend = await Engine.open(root, state);
-  await backend.execute('workflow.configure', { branch: 'main' });
-  await backend.execute('config.save', { hooks: {}, previewSetup: 'mkdir -p node_modules; echo setup > node_modules/ready' });
-  const task = await backend.execute('task.create', { title: 'Agent task' });
-  if (!task.worktree) throw new Error(task.workspaceError?.message ?? 'Task allocation failed');
-  await writeFile(path.join(task.worktree, 'agent.txt'), 'Agent addition\n');
-  await backend.close();
-  backend = undefined;
   const fixture = path.join(directory, 'fixture.json');
   await writeFile(
     fixture,
-    JSON.stringify({
-      root,
-      state,
-      unconfigured,
-      node: process.execPath,
-      agent: path.resolve('test/fixtures/acp-agent.mjs'),
-      journal: path.join(directory, 'acp.jsonl'),
-    }),
+    JSON.stringify({ root, node: process.execPath, agent: path.resolve('test/fixtures/acp-agent.mjs'), journal: path.join(directory, 'acp.jsonl') }),
   );
   const manifest = JSON.parse(await readFile('packages/vscode/package.json', 'utf8'));
   const archive = unzipSync(await readFile(`packages/vscode/warden-${manifest.version}.vsix`));
@@ -60,31 +26,13 @@ try {
     await mkdir(path.dirname(destination), { recursive: true });
     await writeFile(destination, bytes);
   }
-  // Automatic rebase defaults on for users. Suites assert exact workspace heads, so they opt in
-  // explicitly where that behavior is under test.
-  await mkdir(path.join(directory, 'user', 'User'), { recursive: true });
-  await writeFile(path.join(directory, 'user', 'User', 'settings.json'), JSON.stringify({ 'warden.autoRebase': false }));
   let testFailure;
   await runTests({
     ...(process.env.VSCODE_EXECUTABLE_PATH
       ? { vscodeExecutablePath: process.env.VSCODE_EXECUTABLE_PATH }
       : { version: process.env.WARDEN_VSCODE_VERSION ?? '1.106.0' }),
     extensionDevelopmentPath: path.join(unpacked, 'extension'),
-    extensionTestsPath: path.resolve(
-      process.env.WARDEN_VSCODE_SUITE === 'deletion'
-        ? 'test/vscode/deletion.cjs'
-        : process.env.WARDEN_VSCODE_SUITE === 'chat'
-          ? 'test/vscode/chat.cjs'
-          : process.env.WARDEN_VSCODE_SUITE === 'tree-refresh'
-            ? 'test/vscode/tree-refresh.cjs'
-            : process.env.WARDEN_VSCODE_SUITE === 'settings'
-              ? 'test/vscode/settings.cjs'
-              : process.env.WARDEN_VSCODE_SUITE === 'branches'
-                ? 'test/vscode/branches.cjs'
-                : process.env.WARDEN_VSCODE_SUITE === 'autorebase'
-                  ? 'test/vscode/autorebase.cjs'
-                  : 'test/vscode/suite.cjs',
-    ),
+    extensionTestsPath: path.resolve('test/vscode/suite.cjs'),
     extensionTestsEnv: { XDG_DATA_HOME: process.env.XDG_DATA_HOME, WARDEN_VSCODE_FIXTURE: fixture },
     launchArgs: [
       root,
@@ -112,7 +60,7 @@ try {
         const log = await readFile(file, 'utf8');
         if (process.env.WARDEN_VSCODE_ARTIFACTS) {
           await mkdir(process.env.WARDEN_VSCODE_ARTIFACTS, { recursive: true });
-          const name = `${process.env.WARDEN_VSCODE_SUITE ?? 'full'}-${path.basename(directory)}-${entry.name}`;
+          const name = `${path.basename(directory)}-${entry.name}`;
           await writeFile(path.join(process.env.WARDEN_VSCODE_ARTIFACTS, name), log);
         }
         if (testFailure && entry.name === 'Warden.log') {
@@ -139,6 +87,5 @@ try {
   if (testFailure) throw testFailure;
   if (!rendererLogs) throw new Error('Renderer logs were not available for native tree verification');
 } finally {
-  await backend?.close();
   await rm(directory, { recursive: true, force: true });
 }

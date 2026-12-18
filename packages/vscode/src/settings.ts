@@ -1,16 +1,9 @@
 import * as vscode from 'vscode';
-import type { AcpBinding, AcpStatus, AgentReadiness, WorkbenchModel } from '@warden/shared';
-import type { AgentProcessInfo } from './acp/contracts.js';
-import { scriptLabels, scriptValue } from './script-settings.js';
-import type { ScriptKind } from './script-settings.js';
-
-export type AgentProcess =
-  | (AgentProcessInfo & { kind: 'workbench'; status: AgentReadiness['status'] })
-  | (AgentProcessInfo & { kind: 'task'; binding: AcpBinding; status: AcpStatus });
+import type { AcpStatus, AgentReadiness } from '@warden/shared';
+import type { AgentProcess, WorkbenchState } from './model.js';
 
 export class SettingsNode extends vscode.TreeItem {
   readonly kind = 'setting';
-  session?: string;
   process?: AgentProcess;
   children?: SettingsNode[];
   parent?: SettingsNode;
@@ -57,7 +50,7 @@ export class Settings implements vscode.TreeDataProvider<SettingsNode>, vscode.D
   private showing?: Promise<void>;
 
   constructor(
-    private readonly model: () => WorkbenchModel,
+    private readonly state: () => WorkbenchState,
     private readonly extensionUri: vscode.Uri,
     private readonly processes: () => AgentProcess[] = () => [],
   ) {
@@ -65,26 +58,21 @@ export class Settings implements vscode.TreeDataProvider<SettingsNode>, vscode.D
   }
 
   refresh() {
-    const model = this.model();
+    const state = this.state();
     const problem =
-      model.agentConfiguration.status === 'invalid'
-        ? model.agentConfiguration.message
-        : ['error', 'authentication_required'].includes(model.agentReadiness.status)
-          ? model.agentReadiness.message
+      state.agentConfiguration.status === 'invalid'
+        ? state.agentConfiguration.message
+        : ['error', 'authentication_required'].includes(state.agentReadiness.status)
+          ? state.agentReadiness.message
           : undefined;
     this.view.message =
-      [problem, ...model.errors.filter((error) => ['agent', 'settings', 'repository'].includes(error.scope)).map((error) => error.message)]
-        .filter(Boolean)
-        .join('\n') || undefined;
+      [problem, ...state.errors.filter((error) => ['agent', 'settings'].includes(error.scope)).map((error) => error.message)].filter(Boolean).join('\n') ||
+      undefined;
     const signature = JSON.stringify({
-      session: model.session,
-      repository: model.repository,
-      repositoryState: model.repositoryState,
-      configuration: model.agentConfiguration,
-      readiness: model.agentReadiness,
-      config: model.workflow?.workspaceConfig,
-      hasPreviewCommand: model.hasPreviewCommand,
-      busy: model.busy,
+      channel: state.channel,
+      model: state.model,
+      configuration: state.agentConfiguration,
+      readiness: state.agentReadiness,
       processes: this.processes().map((row) => [row.kind, row.pid, row.status, row.profile.label, row.kind === 'task' ? row.binding : undefined]),
     });
     if (this.signature === signature) return;
@@ -104,23 +92,19 @@ export class Settings implements vscode.TreeDataProvider<SettingsNode>, vscode.D
     }
   }
   getTreeItem(node: SettingsNode) {
-    // Menu updates can render a retained row after navigation. Keep its original
-    // session identity instead of reusing a replacement repository's tree handle.
-    return node.session ? { ...node, id: `${node.session}:${node.id}` } : node;
+    return node;
   }
   getParent(node: SettingsNode) {
     return node.parent;
   }
   getChildren(node?: SettingsNode): SettingsNode[] {
-    const model = this.model();
-    if (node?.session && (node.session !== model.session || model.repositoryState !== 'ready' || model.agentReadiness.status !== 'ready' || !model.workflow))
-      return [];
     if (node)
       return (node.children ?? []).map((child) => {
         child.parent = node;
         return child;
       });
-    const { agentConfiguration: configuration, agentReadiness: readiness } = model;
+    const state = this.state();
+    const { agentConfiguration: configuration, agentReadiness: readiness } = state;
     const configured = configuration.status === 'configured';
     const status = configured ? connectionLabels[readiness.status] : configuration.status === 'invalid' ? 'Invalid Configuration' : 'Not Configured';
     const agent = this.agent;
@@ -168,26 +152,16 @@ export class Settings implements vscode.TreeDataProvider<SettingsNode>, vscode.D
     help.tooltip =
       'Install and authenticate on the workspace host, then choose a preset. Use User or Remote User settings for custom agents, arguments and environment variables. On Windows, use a native .exe or configure an explicit launcher.';
     agent.children.push(help);
-    const roots = [agent];
-    if (!configured || readiness.status !== 'ready' || !model.repository || !model.workflow) return roots;
-    const scripts = this.row('scripts', 'Scripts', 'terminal');
-    scripts.session = model.session;
-    scripts.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
-    scripts.tooltip = model.repository;
-    const config = model.workflow.workspaceConfig ?? { hooks: {} };
-    const kinds: ScriptKind[] = ['workspace', ...(config.hooks.reuse && config.hooks.reuse !== config.hooks.create ? ['reuse' as const] : []), 'preview'];
-    scripts.children = kinds.map((kind) => {
-      const item = this.row(`script:${kind}`, scriptLabels[kind], 'file-code', 'warden.editSetupScript', [kind, model.session]);
-      item.session = model.session;
-      // Row eligibility avoids global menu updates rerendering removed tree items during navigation.
-      if (kind === 'preview' && scriptValue(config, kind).trim()) item.contextValue = 'wardenPreviewSetup';
-      item.description = scriptValue(config, kind).trim() ? 'Configured' : 'Not Set';
-      item.tooltip = `${scriptLabels[kind]}\n${model.repository}\nOpen in the text editor. Save to update configuration. ${kind === 'preview' ? 'Runs on preview initialization, updates and configuration changes.' : 'Runs when a task workspace is allocated.'}`;
-      return item;
-    });
-    scripts.children.push(this.row('preview-command', 'Preview Command', 'terminal', 'workbench.action.openSettings', ['warden.previewCommand']));
-    for (const child of scripts.children) child.session = model.session;
-    roots.push(scripts);
+    const channel = this.row('channel', 'Agent Channel', 'radio-tower', 'workbench.action.openSettings', ['warden.agent']);
+    channel.description = state.channel === 'anthropic' ? 'Anthropic API' : 'ACP';
+    channel.tooltip = 'How new tasks reach their model. Existing tasks keep the channel they were created with.';
+    const roots = [channel];
+    if (state.channel === 'anthropic') {
+      const model = this.row('model', 'Model', 'symbol-parameter', 'workbench.action.openSettings', ['warden.anthropicModel']);
+      model.description = state.model;
+      roots.push(model);
+    }
+    roots.push(agent);
     return roots;
   }
 
@@ -209,8 +183,7 @@ export class Settings implements vscode.TreeDataProvider<SettingsNode>, vscode.D
       item.contextValue = 'wardenAgentProcess';
       item.description = `${process.profile.label} · ${processLabels[process.status]} · PID ${process.pid}`;
       item.tooltip = [
-        task ? `Workspace: ${task.workspace}` : 'Workbench ACP connection',
-        task && `Repository: ${task.repository}`,
+        task ? `Folder: ${task.repository}` : 'Workbench ACP connection',
         `Started: ${new Date(process.startedAt).toLocaleString()}`,
         `Executable: ${process.profile.command}`,
       ]
