@@ -1,50 +1,49 @@
-# Warden Workspace Review
+# Warden Big Edit
 
-Develop one requirement on a base branch with independent task workspaces, native read-only
-review and an isolated preview for testing changes together.
+Reviewed edits across many files. You describe a task, an agent proposes a numbered list of edits
+against your files, and nothing is written until you accept them. The agent reads and proposes;
+it does not write files, run tests or run commands. Warden is meant to work with small, fast models.
 
-Warden requires VS Code 1.106 or newer, Workspace Trust and Git in the workspace environment.
-It runs in desktop VS Code, Remote SSH, WSL and Dev Containers.
+Warden requires VS Code 1.106 or newer and Workspace Trust. It runs in desktop VS Code, Remote SSH,
+WSL and Dev Containers. There is no server or CLI to start, and Warden runs no Git command.
 
 ## Get started
 
-1. Install **Warden Workspace Review** (`xbghc.warden`) and open your primary repository folder.
-2. Use **Configure ACP** in the Warden sidebar to open Settings and configure an agent.
-3. Warden connects automatically. Once connected, choose **Warden: Select Base Branch**, using the
-   branch checked out in the primary folder.
+1. Install **Warden Big Edit** (`xbghc.warden`) and open a trusted folder.
+2. Choose how tasks reach a model in **Settings › Agent Channel** (`warden.agent`):
+   - `acp` (default): use **Configure ACP** in the Warden sidebar to pick a preset or add a custom
+     agent. Warden connects at startup, offers the agent its edit tools over MCP and declines the
+     agent's own write and command requests. Use the agent's read-only or ask-first mode.
+   - `anthropic`: Warden calls the Anthropic Messages API with your own credentials and gives the
+     model only read tools and the edit tools. `warden.anthropicModel` chooses the model.
 
-In a multi-root window, use **Warden: Select Repository** after connecting.
-Warden connects at startup and after profile changes, keeps the connection open, and cleans up its
-owned processes on shutdown. Connection errors, authentication and reconnect controls live in Settings.
-For a custom agent, open **Custom Agent Example** in Settings for a bundled, commented JSON template.
-Named objects match the entries inside Zed and JetBrains `agent_servers`; existing arrays remain supported.
-See the [configuration examples](https://github.com/xbghc/warden/blob/main/docs/vscode.md#custom-agent-examples).
+Connection errors, authentication and reconnect controls live in Settings. For a custom agent, open
+**Custom Agent Example** in Settings for a bundled, commented JSON template. See the
+[configuration examples](https://github.com/xbghc/warden/blob/main/docs/vscode.md#custom-agent-examples).
 
-## Work on a requirement
+## The loop
 
-- **Add a task.** Warden automatically allocates its workspace and branch. Rename and order
-  tasks in the native workbench tree.
-- **Develop.** Open Task Chat in the Secondary Side Bar, expand it into an editor when needed,
-  or use external tools in the task workspace. Conversations remain bound to their task.
-- **Connect for preview.** Compose saved primary content and connected task changes in the
-  separate preview folder. Run tests and development servers there.
-  Tasks are top-level sidebar items; preview commands use the heading menu and status uses the status bar.
-- **Review and commit.** Inspect native read-only diffs, then commit the reviewed increment to
-  the base branch with ordinary Git hooks and signing. The task workspace stays available.
-- **Rebase when needed.** Review synchronization checks and explicitly request rebase for the
-  selected workspaces. Browse base-branch history with VS Code's native Source Control Graph.
+1. **Add a task.** Enter a title. Nothing is copied or branched.
+2. **Chat.** Open Task Chat and describe the change. The agent reads your folder as it is and
+   builds a numbered edit list; each edit is written against your file.
+3. **Review.** When the agent submits, the task shows **Review** and expands into the files it
+   would change. Each opens as a native diff of your current file against the proposed content.
+4. **Decide.** **Reject Edits…** returns your comment to the agent, which keeps working.
+   **Accept Edits** matches every edit again in your current files and writes all of them, or none
+   if one no longer matches. An accepted task is finished.
 
-Human edits belong in the primary folder; agent edits belong in task workspaces. Task order,
-preview connections and review selection are independent.
+Testing and committing accepted edits stay with you.
 
 ## Guides
 
-- [VS Code guide](https://github.com/xbghc/warden/blob/main/docs/vscode.md): setup, commands,
-  preview scripts, recovery and existing data.
-- [Working with agents](https://github.com/xbghc/warden/blob/main/docs/agent.md): integration
-  requirements, ACP configuration and task conversations.
-- [Workflow](https://github.com/xbghc/warden/blob/main/docs/workflow.md): review, commits,
-  preview and rebase semantics.
+- [VS Code guide](https://github.com/xbghc/warden/blob/main/docs/vscode.md): workbench, review,
+  Task Chat, settings and agent configuration.
+- [Edit lists](https://github.com/xbghc/warden/blob/main/docs/edits.md): edits, the four agent
+  tools, matching and applying.
+- [Working with agents](https://github.com/xbghc/warden/blob/main/docs/agent.md): channels, what an
+  ACP agent must support and permissions.
+- [Workflow](https://github.com/xbghc/warden/blob/main/docs/workflow.md): responsibilities, the
+  task loop and its boundaries.
 - [Development](https://github.com/xbghc/warden/blob/main/docs/development.md): build a local
   VSIX, debug the extension and run verification.
 
