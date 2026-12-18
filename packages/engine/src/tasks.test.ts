@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { replaceFile } from './atomic.js';
 import { withFileLock } from './lock.js';
 import { TaskStore } from './tasks.js';
 
@@ -123,4 +124,40 @@ describe('withFileLock', () => {
     await writeFile(path.join(lock, 'owner'), String(process.pid));
     await expect(withFileLock(lock, async () => 'taken')).rejects.toMatchObject({ code: 'operation_locked' });
   }, 10_000);
+});
+
+describe('replaceFile', () => {
+  const blocked = (code: string) => Object.assign(new Error(code), { code });
+
+  it('retries a replacement that Windows briefly refuses and leaves no temporary file', async () => {
+    const file = path.join(directory, 'nested', 'state.json');
+    await replaceFile(file, 'old');
+    let calls = 0;
+    await replaceFile(file, 'new', async (from, to) => {
+      // The previous content must stay readable while the replacement is refused.
+      if (++calls < 3) {
+        expect(await readFile(file, 'utf8')).toBe('old');
+        throw blocked(calls === 1 ? 'EPERM' : 'EBUSY');
+      }
+      await rename(from, to);
+    });
+    expect(calls).toBe(3);
+    expect(await readFile(file, 'utf8')).toBe('new');
+    expect(await readdir(path.dirname(file))).toEqual(['state.json']);
+  });
+
+  it('gives up on other errors at once, keeping the previous content', async () => {
+    const file = path.join(directory, 'state.json');
+    await replaceFile(file, 'old');
+    let calls = 0;
+    await expect(
+      replaceFile(file, 'new', async () => {
+        calls++;
+        throw blocked('ENOSPC');
+      }),
+    ).rejects.toMatchObject({ code: 'ENOSPC' });
+    expect(calls).toBe(1);
+    expect(await readFile(file, 'utf8')).toBe('old');
+    expect(await readdir(directory)).toEqual(['state.json']);
+  });
 });

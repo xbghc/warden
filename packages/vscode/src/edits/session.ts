@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { replaceFile } from '@warden/engine';
 import { addEdit, addFile, DiagnosticLog, EditError, editSummary, emptyEditList, parseEditList, planEdits, removeEdit } from '@warden/shared';
 import type { EditList, EditRecord } from '@warden/shared';
 
@@ -71,10 +72,7 @@ export function fileEditStore(file: string): EditStore {
       return saved === undefined ? undefined : parseEditList(JSON.parse(saved));
     },
     async save(list) {
-      await mkdir(path.dirname(file), { recursive: true });
-      const temporary = `${file}.${randomUUID()}.tmp`;
-      await writeFile(temporary, JSON.stringify(list), { mode: 0o600 });
-      await rename(temporary, file);
+      await replaceFile(file, JSON.stringify(list));
     },
   };
 }

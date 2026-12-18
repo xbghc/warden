@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { replaceFile } from './atomic.js';
+import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DiagnosticLog, moveBefore } from '@warden/shared';
@@ -115,10 +116,7 @@ export class TaskStore {
     return withFileLock(`${this.file}.lock`, async () => {
       const state = await this.load();
       const result = apply(state);
-      await mkdir(this.directory, { recursive: true, mode: 0o700 });
-      const temporary = `${this.file}.${randomUUID()}.tmp`;
-      await writeFile(temporary, JSON.stringify(state, null, 2), { mode: 0o600 });
-      await rename(temporary, this.file);
+      await replaceFile(this.file, JSON.stringify(state, null, 2));
       this.log.write('info', 'tasks.changed', { operation, tasks: state.tasks.length });
       return result;
     });

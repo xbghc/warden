@@ -22,6 +22,8 @@ are separate files keyed by the task, so the task list stays small and no value 
 Every change to `tasks.json` re-reads the file under a lock, validates it and replaces it with an
 atomic rename. A file that fails validation is reported as `state_invalid` and is never overwritten.
 The edit list is validated on load and replaced atomically after every tool call that changes it.
+Both replacements retry briefly when Windows refuses the rename because a reader has the file open
+(`replaceFile` in `packages/engine/src/atomic.ts`).
 
 `withFileLock` (`packages/engine/src/lock.ts`) is a directory created with `mkdir`, holding its
 owner's process id. A waiter reclaims a lock whose owner has exited, or one that never recorded an
