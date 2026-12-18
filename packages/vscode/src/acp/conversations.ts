@@ -242,13 +242,29 @@ export class AcpConversations {
       entry.api = { model: task.agent.model };
       entry.session = new ApiSession({ binding, model: task.agent.model, storage, edits: entry.edits, client: this.client, validate, changed, log: this.log });
     } else {
-      entry.tools = await EditToolServer.start(entry.edits, this.log);
+      const tools = await EditToolServer.start(entry.edits, this.log);
+      entry.tools = tools;
+      let warned = false;
+      // Agents start the relay when the session opens. One that has not by its first turn was given the
+      // tools and did not take them, which otherwise shows only as an agent editing files itself.
+      const turnStarted = () => {
+        entry.edits.turnStarted();
+        if (tools.connected || warned) return;
+        warned = true;
+        this.log.write('warn', 'edits.mcp.unconnected', { task: taskId, profile: entry.session.snapshot().record.profileId });
+        void vscode.window
+          .showWarningMessage(
+            `Warden: the agent for “${binding.title}” has not connected to Warden's edit tools, so it may be unable to propose edits. Check that the agent supports MCP servers passed over ACP.`,
+            'Show Output',
+          )
+          .then((choice) => choice && vscode.commands.executeCommand('warden.showOutput'));
+      };
       entry.session = new AcpSession({
         binding,
         modelPreferences: new AcpModelPreferences(this.context.globalState),
         storage,
         validate,
-        tools: { instructions: EDIT_INSTRUCTIONS, mcpServers: [entry.tools.descriptor()], turnStarted: () => entry.edits.turnStarted() },
+        tools: { instructions: EDIT_INSTRUCTIONS, mcpServers: [tools.descriptor()], turnStarted },
         // The user's folder is the only place the agent works; its files may be read without asking.
         readRoots: async () => (autoApproveRepositoryReads() ? [{ path: repository, identity: binding.identity }] : []),
         changed,

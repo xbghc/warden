@@ -33,6 +33,18 @@ The instructions name the four edit tools as the only way to change anything and
 own write tools and commands, including when the request says to implement or fix something. They
 are advice to a model, not enforcement: an agent that writes without asking can still ignore them.
 
+An agent reaches the edit tools by starting the relay named in `mcpServers` when the session opens or
+is loaded. Warden logs `edits.mcp.connected`, `edits.mcp.initialized` with the agent's MCP client name,
+and `edits.mcp.tools_listed` in **Output → Warden**. If a turn starts while the relay is not connected,
+Warden warns once for that conversation and logs `edits.mcp.unconnected`: the agent was offered the
+tools and did not take them, so it can read but cannot propose. A relay that cannot reach Warden
+exits with the reason on its stderr, prefixed `warden edit tools:`.
+
+Checked on Linux on 2026-12-18 through Warden's own session and tool-server code, outside VS Code:
+`@agentclientprotocol/codex-acp` 2.5.0 with Codex CLI 0.167.0, and `agy acp`. Both connected the relay
+at `session/new`, started by Node and by VS Code's Electron binary, and at `session/load` with a new
+socket, started by Node; both proposed and submitted through the tools.
+
 ## Permissions on the ACP channel
 
 Warden answers the agent's permission requests in this order.

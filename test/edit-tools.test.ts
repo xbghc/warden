@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import Anthropic from '@anthropic-ai/sdk';
@@ -240,6 +241,49 @@ describe('edit tools over ACP', () => {
       await acp.respondPermission(acp.snapshot().permissions[0]!.id, 'reject');
       await turn;
     }
+  });
+});
+
+describe('edit tool relay', () => {
+  const launch = (server: ReturnType<EditToolServer['descriptor']>, address = server.args[2]!) =>
+    spawn(server.command, [...server.args.slice(0, 2), address], {
+      env: { ...process.env, ...Object.fromEntries(server.env.map((row) => [row.name, row.value])) },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+  it('reports whether the agent has connected and serves the four tools through the relay', async () => {
+    const tools = await EditToolServer.start(edits().session);
+    try {
+      expect(tools.connected).toBe(false);
+      const relay = launch(tools.descriptor());
+      const lines: string[] = [];
+      relay.stdout.setEncoding('utf8').on('data', (chunk: string) => lines.push(...chunk.split('\n').filter(Boolean)));
+      relay.stdin.write(
+        `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name: 'test' } } })}\n`,
+      );
+      relay.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`);
+      await vi.waitFor(() => expect(lines.length).toBe(2));
+      expect(tools.connected).toBe(true);
+      expect(JSON.parse(lines[0]!).result).toMatchObject({ protocolVersion: '2025-06-18', serverInfo: { name: 'warden' } });
+      expect(JSON.parse(lines[1]!).result.tools.map((tool: { name: string }) => tool.name)).toEqual(['add_edit', 'add_file', 'remove_edit', 'submit']);
+      relay.kill();
+      await vi.waitFor(() => expect(tools.connected).toBe(false));
+    } finally {
+      await tools.close();
+    }
+  });
+
+  it('says why it could not reach Warden when the listener is gone', async () => {
+    const tools = await EditToolServer.start(edits().session);
+    const server = tools.descriptor();
+    // A session resumed by an agent that kept the previous window's server entry reaches a closed listener.
+    await tools.close();
+    const relay = launch(server);
+    let stderr = '';
+    relay.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
+    const code = await new Promise((resolve) => relay.on('exit', resolve));
+    expect(code).toBe(1);
+    expect(stderr).toMatch(/^warden edit tools: /);
   });
 });
 

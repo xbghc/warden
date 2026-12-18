@@ -11,7 +11,8 @@ const MAX_LINE = 8 * 1024 * 1024;
 /** The agent starts this as its stdio MCP server; it only relays bytes to the extension host. */
 const BRIDGE =
   "const s=require('net').connect(process.argv[1]);process.stdin.pipe(s);s.pipe(process.stdout);" +
-  "s.on('error',()=>process.exit(1));s.on('close',()=>process.exit(0));";
+  // The agent shows or logs its MCP server's stderr; say why the relay could not reach Warden.
+  "s.on('error',e=>{process.stderr.write('warden edit tools: '+e.message+'\\n');process.exit(1)});s.on('close',()=>process.exit(0));";
 
 const TOOLS = EDIT_TOOL_SPECS.map(({ name, description, properties, required }) => ({
   name,
@@ -58,6 +59,11 @@ export class EditToolServer {
     return { name: 'warden', command: process.execPath, args: ['-e', BRIDGE, this.address], env: [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] };
   }
 
+  /** Whether the agent's relay is connected now. An agent without it cannot propose anything. */
+  get connected() {
+    return this.sockets.size > 0;
+  }
+
   async close() {
     for (const socket of this.sockets) socket.destroy();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
@@ -66,6 +72,7 @@ export class EditToolServer {
 
   private serve(socket: net.Socket) {
     this.sockets.add(socket);
+    this.log.write('info', 'edits.mcp.connected', { connections: this.sockets.size });
     const calls = new Map<string | number, AbortController>();
     let buffer = '';
     const send = (message: object) => {
@@ -103,7 +110,13 @@ export class EditToolServer {
     if (method === 'notifications/cancelled') return calls.get(params.requestId as string | number)?.abort();
     // Other notifications and responses need no answer.
     if (id == null || !method) return;
-    if (method === 'initialize')
+    if (method === 'initialize') {
+      const client = params.clientInfo as { name?: unknown; version?: unknown } | undefined;
+      this.log.write('info', 'edits.mcp.initialized', {
+        protocolVersion: String(params.protocolVersion).slice(0, 40),
+        client: String(client?.name).slice(0, 80),
+        clientVersion: String(client?.version).slice(0, 40),
+      });
       return send({
         id,
         result: {
@@ -112,8 +125,12 @@ export class EditToolServer {
           serverInfo: { name: 'warden', version: '1' },
         },
       });
+    }
     if (method === 'ping') return send({ id, result: {} });
-    if (method === 'tools/list') return send({ id, result: { tools: TOOLS } });
+    if (method === 'tools/list') {
+      this.log.write('info', 'edits.mcp.tools_listed', { tools: TOOLS.length });
+      return send({ id, result: { tools: TOOLS } });
+    }
     if (method !== 'tools/call') return send({ id, error: { code: -32601, message: `Unsupported method ${method}` } });
     const call = new AbortController();
     calls.set(id, call);
