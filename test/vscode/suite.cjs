@@ -30,7 +30,9 @@ exports.run = async () => {
   const item = async () => workbench.sidebar.getTreeItem(await taskNode());
 
   console.log('Checking that the workbench waits for an agent');
-  assert.equal(workbench.store.folder, fixture.root);
+  // VS Code reports a Windows drive letter in lower case.
+  const root = workbench.store.folder;
+  assert.equal(root.toLowerCase(), fixture.root.toLowerCase());
   assert.equal(workbench.state().ready, false, 'without a configured agent the workbench is not available');
   assert.deepEqual(await workbench.sidebar.getChildren(), []);
   const settingsRows = () => workbench.settings.getChildren().map((row) => [row.id, row.description]);
@@ -55,10 +57,11 @@ exports.run = async () => {
   const task = workbench.tasks[0];
   const entry = [...workbench.conversations.entries.values()].find((row) => row.binding.taskId === task.id);
   assert.equal(entry?.surface?.location, 'sidebar', 'a new task opens its chat in the sidebar');
-  await fs.rm(fixture.journal, { force: true });
   await eventually(() => entry.session.snapshot().status === 'connected', 'the task agent');
-  const created = (await journal()).find((row) => row.method === 'session/new');
-  assert.equal(created.params.cwd, fixture.root, 'the agent works in the user folder; no copy is made');
+  // The workbench connection opens a session too; only a task session is offered the edit tools.
+  const created = (await journal()).find((row) => row.method === 'session/new' && row.params.mcpServers?.length);
+  assert(created, 'the task agent received a session with the edit tools');
+  assert.equal(created.params.cwd.toLowerCase(), root.toLowerCase(), 'the agent works in the user folder; no copy is made');
   assert.equal(created.params.mcpServers.length, 1, 'the edit tools reach an ACP agent as one MCP server');
   assert.equal((await workbench.settings.getChildren()[1].children.find((row) => row.id === 'agent-processes').children).length, 2);
 
@@ -89,7 +92,7 @@ exports.run = async () => {
   await vscode.commands.executeCommand('warden.openDiff', files[0]);
   const diff = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
   assert(diff instanceof vscode.TabInputTextDiff, 'review uses the native diff editor');
-  assert.equal(diff.original.fsPath, readme, 'the left side is the user file as it is');
+  assert.equal(diff.original.fsPath.toLowerCase(), readme.toLowerCase(), 'the left side is the user file as it is');
   assert.equal(diff.modified.scheme, 'warden-review', 'the right side is a read-only snapshot');
   assert.equal((await vscode.workspace.openTextDocument(diff.modified)).getText(), 'Proposed\n');
   await vscode.commands.executeCommand('warden.openDiff', files[1]);

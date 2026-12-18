@@ -40,14 +40,15 @@ describe('TaskStore', () => {
     const before = await readFile(tasks.file, 'utf8');
     for (const title of ['', '   ', 'two\nlines', 'x'.repeat(201)]) await expect(tasks.rename(task.id, title)).rejects.toMatchObject({ code: 'invalid_title' });
     await expect(tasks.create({ title: '', agent: { kind: 'acp' } })).rejects.toMatchObject({ code: 'invalid_title' });
+    // Start each call only when it is awaited: a rejection nobody waits on yet is reported as unhandled.
     for (const action of [
-      tasks.rename('missing', 'x'),
-      tasks.remove('missing'),
-      tasks.markApplied('missing'),
-      tasks.move('missing', null),
-      tasks.task('missing'),
+      () => tasks.rename('missing', 'x'),
+      () => tasks.remove('missing'),
+      () => tasks.markApplied('missing'),
+      () => tasks.move('missing', null),
+      () => tasks.task('missing'),
     ])
-      await expect(action).rejects.toMatchObject({ code: 'task_not_found' });
+      await expect(action()).rejects.toMatchObject({ code: 'task_not_found' });
     await expect(tasks.move(task.id, 'missing')).rejects.toMatchObject({ code: 'task_not_found' });
     expect(await readFile(tasks.file, 'utf8')).toBe(before);
   });
