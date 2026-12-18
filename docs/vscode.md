@@ -15,22 +15,46 @@ code --install-extension packages/vscode/warden-<version>.vsix
 
 ## Workbench
 
-The Warden sidebar stacks two native tree views: **Workbench** and **Settings**.
+The Warden sidebar is one native tree view, the task list. It shows no connection state and no
+settings.
 
-Workbench lists tasks in the order the user arranged. **New Task** asks for a title, saves the task
-and opens its Task Chat. Selecting a task opens its chat. Drag a task, or use **Move Task Up** and
-**Move Task Down** (Alt+Up, Alt+Down), to reorder; order has no other meaning. **Rename Task** and
+It lists tasks in the order the user arranged. **New Task** asks for a title, saves the task
+and opens its Task Chat. Selecting a task opens its chat. Drag a task, or press Alt+Up and Alt+Down
+with the list focused, to reorder; order has no other meaning. **Rename Task** and
 **Delete Task…** are in the task's context menu. Deleting stops the task's agent, discards its
 conversation view and edit list, and changes no file in the user's folder.
 
-Until an agent is available the view shows only **Configure ACP**, which reveals Settings. While the
-first connection is in progress the view stays empty. On the `anthropic` channel the view is
+Until an agent is available the view shows only **Configure ACP**. With no agent configured it opens
+the preset picker; otherwise it opens the [agent menu](#agent-menu). While the first connection is in
+progress the view stays empty. On the `anthropic` channel the view is
 available immediately.
 
 A task row shows what needs attention: **Review** when a submission is waiting, the agent's
 activity while it responds or waits for a permission, **Applied** once its edits were accepted, and
 **Failed** with the reason in its tooltip when its last command failed. The view badge and a status
-bar item count the submissions waiting for review. **Show Output** opens the Warden log channel.
+bar item count the submissions waiting for review. The list refreshes itself; **Warden: Refresh** in
+the Command Palette reads it again on request.
+
+### Agent menu
+
+**Warden: Configure ACP**, in the Command Palette and the view's `…` menu, opens a native picker with
+the actions the current state can use: **Connect ACP**, **Reconnect ACP**, **Cancel Connection** or
+**Authenticate Agent** with the agent and its connection state beside it, **Disconnect ACP**,
+**Choose Agent Preset**, **Agent Profiles**, **Custom Agent Example**, **Agent Processes** while any
+run, **Agent Channel**, **Model** on the `anthropic` channel, and **Show Output**.
+
+A connection that fails, needs authentication or has invalid configuration is announced once by a
+notification carrying the reason, the action that answers it and **Show Output**. The same failure is
+not announced again until a new attempt has started. Nothing else in the window shows connection state.
+
+### TODO comments
+
+While an agent is available, each `TODO` or `FIXME` comment in a file of the user's folder carries an
+**Implement with Warden** CodeLens. It creates a task titled with the comment's words and opens its
+Task Chat with a draft that points the agent at the file and line; nothing is sent until the user
+sends it. The marker must follow a comment opener (`//`, `#`, `/*`, `*`, `<!--`, `--`, `;`, `%`) and
+be upper case. Files over 500,000 characters get no CodeLens. **Warden: Implement TODO with Warden**
+does the same for the line under the cursor.
 
 ## Review
 
@@ -58,7 +82,7 @@ the matching rules.
 
 ## Agent channel
 
-**Settings › Agent Channel** opens `warden.agent` in User or Remote User settings.
+**Agent Channel** in the [agent menu](#agent-menu) opens `warden.agent` in User or Remote User settings.
 
 | Value | Meaning |
 | --- | --- |
@@ -73,9 +97,7 @@ affects new tasks only.
 This section applies to the `acp` channel. On the `anthropic` channel there is no profile and no
 agent process; see [Agent channel](#agent-channel).
 
-Use **Configure ACP** to reveal the native **Settings** view below Workbench and expand its ACP section,
-including when it was previously collapsed or hidden. **Choose Agent Preset** opens the
-native Codex/OpenCode picker. Each preset has one stable profile ID; selecting an existing preset
+**Choose Agent Preset** in the [agent menu](#agent-menu) opens the native Codex/OpenCode picker. Each preset has one stable profile ID; selecting an existing preset
 opens its settings without adding a duplicate. Saving connects automatically, using the new preset.
 At startup Warden uses the last successfully selected profile when available, otherwise the first
 configured profile. No profile picker opens automatically.
@@ -84,8 +106,8 @@ The startup connection initializes ACP and an empty session without a work promp
 It stays open while Warden runs. Configuration replacement, disconnect, failure and shutdown close its
 stream and stop its owned process. Task conversations keep separate connections, all started in
 the user's folder; shutdown closes those too. Saving profiles or reopening Warden never resumes task work.
-If authentication is required, sign in explicitly in Settings or externally and use **Connect ACP**.
-Failures retain their reason and reconnect controls; Warden does not restart a failing agent repeatedly.
+If authentication is required, use **Authenticate Agent**, or sign in externally and use **Connect ACP**.
+A failure is announced with its reason and the action that retries it; Warden does not restart a failing agent repeatedly.
 An empty session cannot guarantee provider behavior deferred until an actual prompt. Existing task
 records and drafts survive connection failures and shutdown.
 
@@ -105,14 +127,12 @@ use **Custom Agent / Edit Settings** to configure `node` with the installed Java
 and any required arguments instead. Saving a preset starts the automatic connection. Warden does not
 download, install or authenticate the agent automatically, or set a model or permission policy.
 
-Expand **Configure ACP → ACP → ACP Setup Guide** in Settings for the upstream installation guides.
-The guide stays collapsed until requested. **Agent Profiles** opens native User or Remote User settings
-for detailed configuration. Other workflow pages link to Settings; Task Chat contains no preset picker
-or setup guide.
+**Agent Profiles** opens native User or Remote User settings for detailed configuration. Task Chat
+contains no preset picker or setup guide.
 
 ### Custom agent examples
 
-Open **Configure ACP → ACP → Custom Agent Example** for the
+Open **Configure ACP → Custom Agent Example** for the
 [commented template](../packages/vscode/examples/acp-agents.jsonc) bundled with the extension.
 It opens in a native text editor, including offline. Opening or editing that example does not change
 your settings. Use **Agent Profiles → Edit in settings.json**, or **Preferences: Open User Settings (JSON)**,
@@ -186,14 +206,14 @@ still work. To convert one, make each `id` the object key, keep its `label`, `co
 and remove the inner `id`. This preserves the profile identity used by existing conversations.
 Preset saves preserve whichever format is already configured; new configurations use objects.
 Saving User or Remote User settings triggers the normal automatic connection. Errors and
-authentication actions appear in Warden Settings; detailed diagnostics are in **Output → Warden**.
+authentication actions arrive as a notification; detailed diagnostics are in **Output → Warden**.
 
 
 ### Task Chat
 
 Open a task's **Chat with Agent** to show **Task Chat** in the Secondary Side Bar. Opening automatically
 resumes the saved session or creates the first session, without a manual connect or create step.
-New ACP conversations use the agent verified in Settings; existing conversations retain their agent.
+New ACP conversations use the connected agent; existing conversations retain their agent.
 A task created on the `anthropic` channel shows the same chat without profile, session selectors or
 permission requests.
 **Switch Task Chat** in the view title chooses another task; selecting a task
@@ -234,12 +254,11 @@ the user's folder. Reopening a disconnected chat loads the original session when
 it. Otherwise **New Session** starts again while retaining previous history. Warden never
 silently resends a prompt whose outcome is uncertain.
 
-**Stop Turn** requests cancellation. **Settings › ACP › Agent Processes** lists the agent processes
+**Stop Turn** requests cancellation. **Configure ACP → Agent Processes** lists the agent processes
 Warden started in this window: the workbench connection and each live task conversation, with its
-agent, status and PID. The tooltip shows the folder, start time and executable. Selecting
-a task row opens its chat. **End Agent Process** closes that connection and its process; a responding or
-permission-waiting process asks for confirmation first, and a row whose process was already replaced
-does nothing. Other windows list their own processes. These actions do not promise that every command
+agent, status, PID, start time and executable. Selecting a row closes that connection and its
+process; a responding or permission-waiting process asks for confirmation first, and a row whose
+process was already replaced does nothing. Other windows list their own processes. These actions do not promise that every command
 started by the agent has stopped. Ending a process withdraws a pending submission and keeps the edit
 list. A turn ending changes no file; only an accepted submission does.
 

@@ -35,17 +35,41 @@ exports.run = async () => {
   assert.equal(root.toLowerCase(), fixture.root.toLowerCase());
   assert.equal(workbench.state().ready, false, 'without a configured agent the workbench is not available');
   assert.deepEqual(await workbench.sidebar.getChildren(), []);
-  const settingsRows = () => workbench.settings.getChildren().map((row) => [row.id, row.description]);
-  assert.deepEqual(settingsRows(), [
+  const agentRows = () => workbench.agentRows().map((row) => [row.action, row.description]);
+  assert.deepEqual(agentRows(), [
+    ['preset', 'Not Configured'],
+    ['profiles', undefined],
+    ['example', undefined],
     ['channel', 'ACP'],
-    ['acp', 'Not Configured'],
+    ['output', undefined],
   ]);
+  const alerts = [];
+  workbench.notify = async (message, ...actions) => {
+    alerts.push([message, actions]);
+    return undefined;
+  };
+
+  console.log('Checking that a failed connection is announced once');
+  const configure = (agents) => vscode.workspace.getConfiguration('warden').update('acpAgents', agents, vscode.ConfigurationTarget.Global);
+  await configure([{ id: 'broken', label: 'Broken agent', command: fixture.node, args: [path.join(fixture.root, 'missing-agent.mjs')] }]);
+  await eventually(() => alerts.length, 'the connection failure notification');
+  assert.equal(workbench.state().agentReadiness.status, 'error');
+  assert.match(alerts[0][0], /^Warden: /);
+  assert.deepEqual(alerts[0][1], ['Connect ACP', 'Show Output'], 'the notification offers the retry itself');
+  assert.equal(workbench.state().ready, false);
+  assert.deepEqual(agentRows()[0], ['connect', 'Broken agent · Connection Failed']);
+  // Rendering again must not repeat a notification the user has already seen.
+  workbench.render();
+  assert.deepEqual(alerts.map((row) => row[0]).slice(1), []);
 
   console.log('Checking the ACP connection');
-  const agent = { id: 'fixture', label: 'Test agent', command: fixture.node, args: [fixture.agent, fixture.journal] };
-  await vscode.workspace.getConfiguration('warden').update('acpAgents', [agent], vscode.ConfigurationTarget.Global);
+  await configure([{ id: 'fixture', label: 'Test agent', command: fixture.node, args: [fixture.agent, fixture.journal] }]);
   await eventually(() => workbench.state().ready, 'the workbench ACP connection');
-  assert.deepEqual(settingsRows()[1], ['acp', 'Connected']);
+  assert.deepEqual(agentRows().slice(0, 2), [
+    ['connect', 'Test agent · Connected'],
+    ['disconnect', undefined],
+  ]);
+  assert.equal(alerts.length, 1, 'a successful connection is silent');
 
   console.log('Checking task creation and its conversation');
   workbench.ask = async () => '  Rename the greeting  ';
@@ -63,7 +87,10 @@ exports.run = async () => {
   assert(created, 'the task agent received a session with the edit tools');
   assert.equal(created.params.cwd.toLowerCase(), root.toLowerCase(), 'the agent works in the user folder; no copy is made');
   assert.equal(created.params.mcpServers.length, 1, 'the edit tools reach an ACP agent as one MCP server');
-  assert.equal((await workbench.settings.getChildren()[1].children.find((row) => row.id === 'agent-processes').children).length, 2);
+  assert.deepEqual(
+    agentRows().find(([action]) => action === 'processes'),
+    ['processes', '2 running'],
+  );
 
   const submit = (calls) => entry.session.send(`mcp ${JSON.stringify([...calls, ['submit', { summary: 'Change the greeting' }]])}`);
   const lastReply = () =>
@@ -177,5 +204,29 @@ exports.run = async () => {
     (await fs.readdir(path.join(workbench.store.directory, 'acp'))).filter((name) => name.endsWith('.json') && !name.includes('owner'));
   assert.equal((await records()).length, 1, 'only the remaining task keeps a conversation record');
   assert.deepEqual(await fs.readdir(path.join(workbench.store.directory, 'edits')), [`${task.id}.json`], 'a deleted task leaves no edit list');
-  assert.equal(workbench.state().errors.length, 0, JSON.stringify(workbench.state().errors));
+
+  console.log('Checking that a TODO becomes a task');
+  const source = path.join(fixture.root, 'greet.js');
+  await fs.writeFile(source, 'const TODO = 1;\n// TODO: greet by name\n');
+  const document = await vscode.workspace.openTextDocument(source);
+  const lenses = (await vscode.commands.executeCommand('vscode.executeCodeLensProvider', document.uri)).filter(
+    (lens) => lens.command?.command === 'warden.implementTodo',
+  );
+  assert.deepEqual(
+    lenses.map((lens) => [lens.range.start.line, lens.command.title]),
+    [[1, 'Implement with Warden']],
+    'only the comment gets the action',
+  );
+  await vscode.commands.executeCommand(lenses[0].command.command, ...lenses[0].command.arguments);
+  const todoTask = workbench.tasks.at(-1);
+  assert.equal(todoTask.title, 'greet by name');
+  const todoEntry = [...workbench.conversations.entries.values()].find((row) => row.binding.taskId === todoTask.id);
+  assert.match(todoEntry.draft.text, /greet\.js:2 and remove the comment:\n\n\/\/ TODO: greet by name$/, 'the draft points the agent at the comment');
+  assert.equal(await read(source), 'const TODO = 1;\n// TODO: greet by name\n', 'creating the task changes no file');
+  // A lens that outlived its comment must not create a task for whatever now sits on that line.
+  await fs.writeFile(source, 'const TODO = 1;\n');
+  await eventually(() => vscode.workspace.openTextDocument(source).then((row) => !row.getText().includes('greet by name')), 'the reloaded file');
+  await vscode.commands.executeCommand(lenses[0].command.command, ...lenses[0].command.arguments);
+  assert.equal(workbench.tasks.length, 2, 'a stale lens creates nothing');
+  assert.match(workbench.state().errors[0]?.message ?? '', /no TODO on this line/);
 };

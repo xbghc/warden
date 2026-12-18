@@ -47,7 +47,7 @@ Warden answers the agent's permission requests in this order.
 Warden connects to the configured ACP agent at startup and after profile changes, with an empty
 session and no prompt. The workbench appears once that succeeds. Each task conversation has its own
 connection and process, started in the user's folder when its chat opens. Reopening Warden resumes
-no work. **Settings › ACP › Agent Processes** lists and ends the processes this window started.
+no work. **Configure ACP → Agent Processes** lists and ends the processes this window started.
 Accepting a task's submission closes its session; ending a process withdraws a waiting submission.
 
 Setup, presets and custom profiles are described in [VS Code](vscode.md#acp-agent-configuration);

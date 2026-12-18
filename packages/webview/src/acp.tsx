@@ -89,7 +89,7 @@ export function AcpApp({ model, send: dispatch }: Props) {
   sendRef.current = dispatch;
   profileRef.current = profileId;
 
-  // Errors can leave an agent process alive; Settings › Agent Processes ends it outside the chat.
+  // Errors can leave an agent process alive; Configure ACP › Agent Processes ends it outside the chat.
   const hasConnection = status !== 'disconnected' && status !== 'resetting';
   const controls = hasConnection ? model.controls : undefined;
   const configOptions = controls?.configOptions ?? [];

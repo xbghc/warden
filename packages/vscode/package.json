@@ -55,15 +55,7 @@
         {
           "id": "warden.task",
           "name": "Workbench",
-          "when": "workspaceFolderCount > 0",
-          "initialSize": 2
-        },
-        {
-          "id": "warden.settings",
-          "name": "Settings",
-          "when": "workspaceFolderCount > 0",
-          "initialSize": 1,
-          "visibility": "visible"
+          "when": "workspaceFolderCount > 0"
         }
       ],
       "warden-chat": [
@@ -206,14 +198,8 @@
         "enablement": "warden.agentReadiness == checking || warden.agentReadiness == authentication_required || warden.agentReadiness == ready"
       },
       {
-        "command": "warden.endAgentProcess",
-        "title": "End Agent Process",
-        "category": "Warden",
-        "icon": "$(debug-stop)"
-      },
-      {
-        "command": "warden.openAgentProcessChat",
-        "title": "Open Task Chat",
+        "command": "warden.implementTodo",
+        "title": "Implement TODO with Warden",
         "category": "Warden"
       }
     ],
@@ -223,11 +209,6 @@
           "command": "warden.createTask",
           "when": "view == warden.task && warden.agentReady",
           "group": "navigation@1"
-        },
-        {
-          "command": "warden.refresh",
-          "when": "view == warden.task && warden.agentReady",
-          "group": "navigation@2"
         },
         {
           "command": "warden.configureAgents",
@@ -251,18 +232,6 @@
         }
       ],
       "commandPalette": [
-        {
-          "command": "warden.endAgentProcess",
-          "when": "false"
-        },
-        {
-          "command": "warden.openAgentProcessChat",
-          "when": "false"
-        },
-        {
-          "command": "warden.chooseAgentPreset",
-          "when": "false"
-        },
         {
           "command": "warden.openDiff",
           "when": "false"
@@ -294,16 +263,6 @@
       ],
       "view/item/context": [
         {
-          "command": "warden.endAgentProcess",
-          "when": "view == warden.settings && viewItem == wardenAgentProcess",
-          "group": "inline@1"
-        },
-        {
-          "command": "warden.endAgentProcess",
-          "when": "view == warden.settings && viewItem == wardenAgentProcess",
-          "group": "1_process@1"
-        },
-        {
           "command": "warden.acceptEdits",
           "when": "view == warden.task && viewItem =~ /^wardenTask:.*:review$/",
           "group": "inline@1"
@@ -332,16 +291,6 @@
           "command": "warden.renameTask",
           "when": "view == warden.task && viewItem =~ /^wardenTask:/",
           "group": "2_task@2"
-        },
-        {
-          "command": "warden.moveTaskUp",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:/",
-          "group": "3_order@1"
-        },
-        {
-          "command": "warden.moveTaskDown",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:/",
-          "group": "3_order@2"
         },
         {
           "command": "warden.deleteTask",

@@ -10,15 +10,16 @@ WSL and Dev Containers. There is no server or CLI to start, and Warden runs no G
 ## Get started
 
 1. Install **Warden Big Edit** (`xbghc.warden`) and open a trusted folder.
-2. Choose how tasks reach a model in **Settings › Agent Channel** (`warden.agent`):
+2. Choose how tasks reach a model in the `warden.agent` setting:
    - `acp` (default): use **Configure ACP** in the Warden sidebar to pick a preset or add a custom
      agent. Warden connects at startup, offers the agent its edit tools over MCP and declines the
      agent's own write and command requests. Use the agent's read-only or ask-first mode.
    - `anthropic`: Warden calls the Anthropic Messages API with your own credentials and gives the
      model only read tools and the edit tools. `warden.anthropicModel` chooses the model.
 
-Connection errors, authentication and reconnect controls live in Settings. For a custom agent, open
-**Custom Agent Example** in Settings for a bundled, commented JSON template. See the
+**Warden: Configure ACP** holds authentication, reconnect controls and agent processes; a failed
+connection is announced by a notification. For a custom agent, open **Custom Agent Example** there
+for a bundled, commented JSON template. See the
 [configuration examples](https://github.com/xbghc/warden/blob/main/docs/vscode.md#custom-agent-examples).
 
 ## The loop
@@ -31,6 +32,8 @@ Connection errors, authentication and reconnect controls live in Settings. For a
 4. **Decide.** **Reject Edits…** returns your comment to the agent, which keeps working.
    **Accept Edits** matches every edit again in your current files and writes all of them, or none
    if one no longer matches. An accepted task is finished.
+
+A `TODO` or `FIXME` comment carries **Implement with Warden**, which starts a task from it.
 
 Testing and committing accepted edits stay with you.
 

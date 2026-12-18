@@ -102,9 +102,9 @@ own empty session metadata. This connection stays alive after initialization; ta
 available automatically, with no manual check page.
 
 An unexpected connection or process exit makes the workbench unavailable. Authentication-required
-responses retain the connection and expose supported login methods in Settings; authentication remains
-explicit. Errors stay in Settings with reconnect controls and do not trigger an automatic restart or
-prompt retry. A provider may defer authentication or network validation until a prompt, so startup
+responses retain the connection and expose supported login methods through **Authenticate Agent**;
+authentication remains explicit. A failure is announced once by a notification that offers the retry,
+and does not trigger an automatic restart or prompt retry. A provider may defer authentication or network validation until a prompt, so startup
 cannot guarantee every later turn will succeed. A task connection of the same profile that fails to
 start, create its session or keep its process also closes the gate.
 
@@ -136,17 +136,17 @@ include project context. Output failures cannot change connection behavior or pr
 Loading and pending connections, including the automatic connection scheduling delay, never show
 **Configure ACP**. Once loading finishes, missing or invalid configuration, authentication, failed
 connections and explicit disconnection expose the **Configure ACP** welcome button, with no task rows
-or setup text. It reveals the native Settings view stacked below Workbench and expands, selects and
-focuses its ACP section, even after it was collapsed or hidden. The two views use VS Code's own
-collapse, resize and keyboard controls. Task Chat offers the same link; connection status, recovery,
-setup links and preset controls live in Settings. Opening Settings does not change profiles or start
-an additional connection.
+or setup text. With no profile configured it opens the preset picker; otherwise it opens a native
+picker of the actions the current state can use, with the connection state beside the first one.
+Task Chat offers the same link; recovery, preset controls and agent processes live in that picker,
+and the sidebar shows no connection state. Opening the picker does not change profiles or start an
+additional connection.
 
 **Custom Agent Example** opens the bundled commented JSON template in a native text editor.
 It covers named profiles, arguments, environment overrides and Windows/JavaScript launchers.
 Opening the example does not copy it into user settings or launch a process.
 
-In Settings, **Choose Agent Preset** opens a native picker with Codex, OpenCode and
+**Choose Agent Preset** opens a native picker with Codex, OpenCode and
 **Custom Agent / Edit Settings**. Each preset has one stable profile ID.
 Codex uses the `codex-acp` adapter; OpenCode uses `opencode` with `args: ["acp"]`. Choosing a preset
 opens a native executable input; Enter appends it to User or Remote User settings, while Escape
@@ -384,7 +384,7 @@ this window, its draft and reading position. It
 leaves the user's files unchanged. External agent histories remain external.
 
 **Stop Turn** sends `session/cancel` and cancels pending permission requests. Warden continues to
-handle the original prompt response. **End Agent Process** in **Settings › ACP › Agent Processes**
+handle the original prompt response. Selecting a process under **Configure ACP → Agent Processes**
 closes the owned connection and its agent process; when a turn is running it asks for confirmation,
 and a pending submission is withdrawn. The list holds only this window's live processes
 (the workbench connection and task conversations), excluding retiring ones. Ending is bound to the

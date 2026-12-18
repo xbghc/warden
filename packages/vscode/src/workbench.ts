@@ -4,7 +4,7 @@ import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import { TaskStore, WardenError } from '@warden/engine';
-import { DiagnosticLog } from '@warden/shared';
+import { DiagnosticLog, findTodos } from '@warden/shared';
 import type { AcpBinding, Task } from '@warden/shared';
 import { AcpConversations } from './acp/conversations.js';
 import { acpDiagnosticSecrets, acpErrorDiagnostic } from './acp/diagnostics.js';
@@ -15,23 +15,16 @@ import { previewEdits, readEditList } from './edits/preview.js';
 import type { AgentChannel, AgentProcess, WorkbenchError, WorkbenchState } from './model.js';
 import { PerformanceLog } from './performance.js';
 import type { PerformanceSpan } from './performance.js';
-import { Settings } from './settings.js';
-import type { SettingsNode } from './settings.js';
+import { agentMenu, agentProblem, agentRemedy, processRow } from './agent-menu.js';
+import type { AgentMenuAction } from './agent-menu.js';
 import { Sidebar } from './sidebar.js';
 import type { SidebarNode } from './sidebar.js';
+import { TodoLens } from './todo-lens.js';
 
-type Node = SidebarNode | SettingsNode;
+type Node = SidebarNode;
 
 /** Commands that stay usable while no agent is available, so the user can fix that. */
-const agentCommands = new Set([
-  'configureAgents',
-  'chooseAgentPreset',
-  'checkAgent',
-  'cancelAgentCheck',
-  'endAgentProcess',
-  'openAgentProcessChat',
-  'showOutput',
-]);
+const agentCommands = new Set(['configureAgents', 'chooseAgentPreset', 'checkAgent', 'cancelAgentCheck', 'showOutput']);
 
 /**
  * The passive workbench: an ordered task list for the open folder, one agent conversation per
@@ -48,7 +41,8 @@ export class Workbench {
   private readonly conversations: AcpConversations;
   private readonly agentSetup: AcpAgentSetup;
   private readonly sidebar: Sidebar;
-  private readonly settings: Settings;
+  private readonly todos = new TodoLens(() => this.ready && !!this.store);
+  private readonly extensionUri: vscode.Uri;
   private readonly errors = new Map<string, WorkbenchError>();
   private readonly contexts = new Map<string, unknown>();
   private store?: TaskStore;
@@ -56,6 +50,7 @@ export class Workbench {
   private loading = true;
   private closing = false;
   private reading?: Promise<void>;
+  private notified?: string;
 
   constructor(context: vscode.ExtensionContext, started = performance.now()) {
     this.log.write('info', 'extension.activate', {
@@ -77,6 +72,7 @@ export class Workbench {
       this.performance,
       this.log.child({ component: 'acp.workbench' }),
     );
+    this.extensionUri = context.extensionUri;
     this.documents = new Documents(context);
     void this.documents.prune().catch((error) => this.log.write('warn', 'review.snapshots.prune.failed', { diagnostic: acpErrorDiagnostic(error) }));
     this.conversations = new AcpConversations(
@@ -102,16 +98,13 @@ export class Workbench {
       (task) => this.editFiles(task),
       (taskId, before) => this.run('tasks', () => this.requireStore().move(taskId, before)),
     );
-    this.settings = new Settings(
-      () => this.state(),
-      context.extensionUri,
-      () => this.agentProcesses(),
-    );
     this.status.command = 'warden.task.focus';
     context.subscriptions.push(
       this.agentSetup,
       this.sidebar,
-      this.settings,
+      this.todos,
+      // Only the user's own saved files: a review snapshot is not theirs to implement against.
+      vscode.languages.registerCodeLensProvider({ scheme: 'file' }, this.todos),
       this.output,
       this.status,
       vscode.workspace.registerTextDocumentContentProvider('warden-review', this.documents),
@@ -144,19 +137,20 @@ export class Workbench {
       copyLocation: () => this.documents.copyLocation(),
       sendSelectionToAgent: () => this.sendSelectionToAgent(),
       showOutput: () => this.output.show(true),
-      configureAgents: () => this.settings.show(),
+      configureAgents: () => this.configureAgents(),
       chooseAgentPreset: () => this.agentSetup.configure(),
-      checkAgent: () => (this.conversations.configuration().status === 'configured' ? this.agentSetup.check() : this.settings.show()),
+      checkAgent: () => (this.conversations.configuration().status === 'configured' ? this.agentSetup.check() : this.configureAgents()),
       cancelAgentCheck: () => this.agentSetup.disconnect(),
-      endAgentProcess: (node) => this.endAgentProcess(node),
-      openAgentProcessChat: (node) => this.openAgentProcessChat(node),
     };
+    context.subscriptions.push(
+      vscode.commands.registerCommand('warden.implementTodo', (uri?: vscode.Uri, line?: number) => this.run('tasks', () => this.implementTodo(uri, line))),
+    );
     for (const [name, action] of Object.entries(commands))
       context.subscriptions.push(
         vscode.commands.registerCommand(`warden.${name}`, (node?: Node) =>
           this.run(agentCommands.has(name) ? 'agent' : node?.kind === 'task' || node?.kind === 'file' ? `task:${node.task.id}` : 'tasks', async () => {
             if (!agentCommands.has(name) && !this.ready) {
-              await this.settings.show();
+              await this.configureAgents();
               return;
             }
             return action(node);
@@ -228,7 +222,7 @@ export class Workbench {
     this.publish('warden.agentReadiness', state.agentReadiness.status);
     this.publish('warden.agentReady', state.ready);
     this.publish('warden.loading', state.loading);
-    // Connection progress lives in Settings; the workbench offers setup only once it needs the user.
+    // A connection in progress needs nothing from the user; setup is offered only once it does.
     this.publish(
       'warden.agentSetupRequired',
       acp && !state.loading && !state.ready && (state.agentConfiguration.status !== 'configured' || !this.agentSetup.connecting),
@@ -244,7 +238,19 @@ export class Workbench {
       this.status.show();
     } else this.status.hide();
     this.sidebar.refresh();
-    this.settings.refresh();
+    this.todos.refresh();
+    // Nothing in the sidebar shows connection state, so a failure has to announce itself once.
+    const problem = state.loading ? undefined : agentProblem(state);
+    // The agent's stderr can refine the message of a failure that was already announced.
+    const announced = this.notified;
+    this.notified = problem;
+    if (!problem || announced) return;
+    const remedy = agentRemedy(state);
+    this.log.write('warn', 'agent.problem.notified', { readiness: state.agentReadiness.status, configuration: state.agentConfiguration.status });
+    void Promise.resolve(this.notify(`Warden: ${problem}`, remedy.label, 'Show Output')).then((choice) => {
+      if (choice === remedy.label) return this.run('agent', () => this.agentAction(remedy.action));
+      if (choice === 'Show Output') this.output.show(true);
+    });
   }
 
   private report(error: unknown, scope: string) {
@@ -253,7 +259,7 @@ export class Workbench {
     this.errors.set(scope, { scope, message, code });
     this.log.write('error', 'workbench.action.failed', { scope, code, diagnostic: acpErrorDiagnostic(error) });
     this.render();
-    if (!(scope === 'agent' && this.settings.view.visible)) void vscode.window.showErrorMessage(`Warden: ${message}`);
+    void vscode.window.showErrorMessage(`Warden: ${message}`);
   }
 
   /** One failure boundary for every command: the reason is logged, shown, and kept on its row. */
@@ -310,6 +316,55 @@ export class Workbench {
   private async confirm(message: string, detail: string, action: string) {
     return (await vscode.window.showWarningMessage(message, { modal: true, detail }, action)) === action;
   }
+  private notify(message: string, ...actions: string[]): Thenable<string | undefined> {
+    return vscode.window.showErrorMessage(message, ...actions);
+  }
+
+  /** Without a configured agent the only useful step is choosing one; otherwise offer what the state allows. */
+  private async configureAgents() {
+    const state = this.state();
+    if (state.channel === 'acp' && state.agentConfiguration.status === 'missing') return this.agentSetup.configure();
+    const picked = await vscode.window.showQuickPick(this.agentRows(), { title: 'Warden Agent' });
+    if (picked) await this.agentAction(picked.action);
+  }
+  private agentRows() {
+    return agentMenu(this.state(), this.agentProcesses());
+  }
+
+  private async agentAction(action: AgentMenuAction) {
+    const setting = (key: string) => vscode.commands.executeCommand('workbench.action.openSettings', key);
+    switch (action) {
+      case 'connect':
+      case 'authenticate':
+        return this.agentSetup.check();
+      case 'cancel':
+      case 'disconnect':
+        return this.agentSetup.disconnect();
+      case 'preset':
+        return this.agentSetup.configure();
+      case 'profiles':
+        return setting('warden.acpAgents');
+      case 'channel':
+        return setting('warden.agent');
+      case 'model':
+        return setting('warden.anthropicModel');
+      case 'example':
+        return vscode.commands.executeCommand('vscode.open', vscode.Uri.joinPath(this.extensionUri, 'examples', 'acp-agents.jsonc'));
+      case 'processes':
+        return this.pickAgentProcess();
+      case 'output':
+        return this.output.show(true);
+    }
+  }
+
+  /** Lists only this window's live processes; other windows own and end their own agents. */
+  private async pickAgentProcess() {
+    const picked = await vscode.window.showQuickPick(
+      this.agentProcesses().map((process) => ({ ...processRow(process), process })),
+      { title: 'End Agent Process', placeHolder: 'Agent processes started by Warden in this window' },
+    );
+    if (picked) await this.endAgentProcess(picked.process);
+  }
 
   private async pickTask(node: Node | undefined, placeholder: string, candidates = this.tasks) {
     if (node?.kind === 'task' || node?.kind === 'file') return this.tasks.find((task) => task.id === node.task.id);
@@ -328,6 +383,32 @@ export class Workbench {
     const task = await store.create({ title, agent: this.channel === 'anthropic' ? { kind: 'anthropic', model: this.model } : { kind: 'acp' } });
     await this.refresh();
     await this.conversations.show(store.folder, task.id);
+  }
+
+  /** A TODO becomes a task whose draft points at the comment; the user adds detail and sends it. */
+  private async implementTodo(uri?: vscode.Uri, line?: number) {
+    const store = this.requireStore();
+    if (!this.ready) return this.configureAgents();
+    const editor = vscode.window.activeTextEditor;
+    const target = uri ?? editor?.document.uri;
+    if (!target) throw new Error('Open the file that holds the TODO first.');
+    const document = await vscode.workspace.openTextDocument(target);
+    // The lens may be older than the text; read the comment as it is now.
+    const todos = findTodos(document.getText());
+    const at = line ?? editor?.selection.active.line;
+    const todo = todos.find((row) => row.line === at);
+    if (!todo) throw new Error('There is no TODO on this line any more.');
+    const relative = path.relative(store.folder, target.fsPath).split(path.sep).join('/');
+    if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('This file is outside the folder Warden works in.');
+    const title = (todo.text || `${todo.marker} in ${relative}`).slice(0, 120);
+    const task = await store.create({ title, agent: this.channel === 'anthropic' ? { kind: 'anthropic', model: this.model } : { kind: 'acp' } });
+    this.log.write('info', 'todo.task.created', { task: task.id, path: relative, line: todo.line + 1, unsaved: document.isDirty });
+    await this.refresh();
+    await this.conversations.append(
+      store.folder,
+      task.id,
+      `Implement the ${todo.marker} comment at ${relative}:${todo.line + 1} and remove the comment:\n\n${document.lineAt(todo.line).text.trim()}${document.isDirty ? '\n\n(The file has unsaved changes; read the saved file.)' : ''}`,
+    );
   }
 
   private async openChat(node?: Node) {
@@ -485,9 +566,7 @@ export class Workbench {
     ];
   }
 
-  private async endAgentProcess(node?: Node) {
-    const process = node?.kind === 'setting' ? node.process : undefined;
-    if (!process) return;
+  private async endAgentProcess(process: AgentProcess) {
     if (process.kind === 'workbench') {
       if (this.agentSetup.readiness.process()?.pid === process.pid) await this.agentSetup.disconnect();
       return;
@@ -502,11 +581,6 @@ export class Workbench {
       if (!(await this.confirm(`End the agent for “${binding.title}”?`, detail, end)) || !live()) return;
     }
     await this.conversations.endProcess(binding.repository, binding.taskId, pid);
-  }
-
-  private async openAgentProcessChat(node?: Node) {
-    const process = node?.kind === 'setting' ? node.process : undefined;
-    if (process?.kind === 'task') await this.conversations.show(process.binding.repository, process.binding.taskId);
   }
 
   async close() {

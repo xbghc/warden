@@ -9,7 +9,7 @@ it does not write files, run tests or run commands. Warden is meant to work with
 Install **Warden Big Edit** (`xbghc.warden`) in VS Code 1.106 or newer and open a trusted folder. It runs in
 desktop VS Code, Remote SSH, WSL and Dev Containers. There is no server or CLI to start.
 
-Choose how tasks reach a model in **Settings › Agent Channel** (`warden.agent`):
+Choose how tasks reach a model in the `warden.agent` setting:
 
 - `acp` (default): configure an ACP agent through **Warden: Configure ACP**. Warden connects at
   startup, offers the agent its edit tools over MCP and declines the agent's own write and command

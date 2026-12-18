@@ -30,7 +30,7 @@ and ships no npm CLI.
 | --- | --- |
 | `packages/engine` | `TaskStore` and `dataDirectory` (`tasks.ts`), `withFileLock` (`lock.ts`), error codes and process liveness |
 | `packages/shared` | Domain types, edit-list records and matching, validated Task Chat actions, diagnostic logging |
-| `packages/vscode` | Workbench, native sidebar and Settings views, review documents, ACP connections (`acp/`) and edit tools (`edits/`) |
+| `packages/vscode` | Workbench, native sidebar, agent menu, review documents, ACP connections (`acp/`) and edit tools (`edits/`) |
 | `packages/webview` | The Task Chat webview: React and shadcn primitives using packaged resources and VS Code theme colors |
 | `test` | Integration tests, the ACP fixture agent (`fixtures/acp-agent.mjs`) and the packaged-host suite (`vscode/suite.cjs`) |
 
@@ -170,7 +170,7 @@ with a configured profile, the successful `acp.connect` end record's `elapsedMs`
 entry through ACP readiness, including the 300 ms connection scheduling delay. Later retries also
 include the time spent waiting for user action; use `durationMs` to compare connection attempts.
 Missing or invalid configuration, and the `anthropic` channel, produce no connection span; inspect
-Settings for the configuration state. Authentication-required and failed attempts are not reported
+**Warden: Configure ACP** for the configuration state. Authentication-required and failed attempts are not reported
 as ready. Nested spans overlap their parent, so do not sum their durations.
 
 This measures extension-host wall time, not VS Code startup before activation, module loading,
@@ -241,10 +241,12 @@ the suite itself passed, and prints recent Warden diagnostics after a failed run
 The host runs one suite, `test/vscode/suite.cjs`, with the fixture agent configured as the ACP
 profile. It checks, in order:
 
-- the workbench is hidden and Settings shows **Not Configured** until an agent is ready;
+- the workbench is hidden and the agent menu shows **Not Configured** until an agent is ready;
+- a connection that fails is announced by one notification offering **Connect ACP**, and rendering
+  again does not repeat it;
 - the ACP connection after a profile is saved;
 - task creation: the trimmed title, Task Chat in the sidebar, `session/new` with the user's folder
-  as cwd and one MCP server, and the two rows under Agent Processes;
+  as cwd and one MCP server, and the two agent processes counted in the agent menu;
 - review: a submission changes no file, the task expands into its files, and the native diff shows
   the user's file against a read-only snapshot (an empty original for a new file);
 - rejection: dismissing the comment input decides nothing, and a comment is returned to the agent
@@ -254,9 +256,13 @@ profile. It checks, in order:
 - acceptance writes every file, marks the task `applied`, closes the agent session and refuses a
   further session, including when only the saved status records the acceptance;
 - ordering with **Move Task Up**, and deletion with a declined and a confirmed prompt, which ends
-  the conversation and leaves the user's files unchanged.
+  the conversation and leaves the user's files unchanged;
+- a `TODO` comment carries the **Implement with Warden** CodeLens while an identifier named `TODO`
+  does not, running it creates a task with a draft naming the file and line and changes no file,
+  and a lens whose comment has gone creates nothing.
 
-The suite replaces the native title, comment and confirmation prompts with fixed answers; their
+The suite replaces the native title, comment, confirmation and failure-notification prompts with
+fixed answers, and never opens the agent picker; their
 VS Code dialogs are not driven. Report what was covered and any gap when a change touches behavior
 outside this list.
 

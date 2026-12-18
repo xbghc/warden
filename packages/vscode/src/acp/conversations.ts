@@ -140,7 +140,7 @@ export class AcpConversations {
   }
   private conversationProfile(entry: Conversation, requestedId: string) {
     const id = entry.session.snapshot().record.profileId ?? this.defaultProfileId();
-    if (!id || id !== requestedId) throw new Error('The agent changed. Reconnect in Warden Settings and try again.');
+    if (!id || id !== requestedId) throw new Error('The agent changed. Reconnect with Warden: Configure ACP and try again.');
     return this.profile(id);
   }
   refresh() {
@@ -287,7 +287,8 @@ export class AcpConversations {
           // Only a live process or attempt can still act for the replaced task. An error status
           // after a crash or failed connect has nothing left to end, so it is replaced too.
           if (previous.connecting || previous.session.process() || ['connecting', 'resetting'].includes(previous.session.currentStatus())) {
-            previous.error = 'This task was replaced. End the original agent process in Settings › Agent Processes, then reopen the task conversation.';
+            previous.error =
+              'This task was replaced. End the original agent process with Warden: Configure ACP › Agent Processes, then reopen the task conversation.';
             return previous;
           }
           // Old transcripts remain under their original allocation identity.
@@ -468,7 +469,7 @@ export class AcpConversations {
     if (entry.api) return entry.session.connect();
     const snapshot = entry.session.snapshot();
     const profileId = requestedId ?? snapshot.record.profileId ?? this.defaultProfileId();
-    if (!profileId) throw new Error('Connect an agent in Warden Settings first.');
+    if (!profileId) throw new Error('Connect an agent with Warden: Configure ACP first.');
     const profile = this.conversationProfile(entry, profileId);
     if (entry.connecting) {
       this.log.write('debug', 'acp.connection.reused', { task: entry.binding.taskId, pending: true });

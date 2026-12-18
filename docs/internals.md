@@ -62,6 +62,11 @@ files inside the user's folder is approved once, after checking that each path r
 folder, is a regular file with one link and is not a known credential name. Directory reads and
 everything else stay with the user.
 
+**TODO comments.** The **Implement with Warden** CodeLens reads the text of documents VS Code has
+already opened, in the extension host, to find `TODO` and `FIXME` comments. Running it saves a task
+and puts the file path, line number and that one comment line into the task's draft. Nothing reaches
+a model until the user sends the draft, and no file is written.
+
 **The MCP endpoint.** The edit tools reach an ACP agent through a Unix socket in a directory only
 the user can enter, or a randomly named pipe on Windows. The agent starts a relay that copies bytes
 between its stdio and that socket. Anything that can connect to the socket can call the four tools
