@@ -6,7 +6,7 @@ it does not write files, run tests or run commands. Warden is meant to work with
 
 ## Install
 
-Install **Warden** (`xbghc.warden`) in VS Code 1.106 or newer and open a trusted folder. It runs in
+Install **Warden Workspace Review** (`xbghc.warden`) in VS Code 1.106 or newer and open a trusted folder. It runs in
 desktop VS Code, Remote SSH, WSL and Dev Containers. There is no server or CLI to start.
 
 Choose how tasks reach a model in **Settings › Agent Channel** (`warden.agent`):

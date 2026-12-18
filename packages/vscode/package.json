@@ -1,6 +1,6 @@
 {
   "name": "warden",
-  "displayName": "Warden",
+  "displayName": "Warden Workspace Review",
   "description": "Give an agent a task, review the edits it proposes as native diffs, and apply them only when you accept.",
   "version": "1.0.1",
   "publisher": "xbghc",
