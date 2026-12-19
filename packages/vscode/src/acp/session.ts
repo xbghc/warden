@@ -26,7 +26,7 @@ import type { AcpProfile, AcpSessionOptions, AgentProcessInfo } from './contract
 import { MAX_ACP_MESSAGE_BYTES } from './contracts.js';
 import { availableCommands, configOptions, emptyControls, isModelOption, sessionModes } from './session-controls.js';
 import { AcpStderr, acpDiagnosticSecrets, acpErrorMessage, acpFailureLog } from './diagnostics.js';
-import { approveRepositoryRead, declineMutation, repositoryReadRequest } from './read-permissions.js';
+import { approveFolderRead, declineMutation, folderReadRequest } from './read-permissions.js';
 import { sameAcpBinding } from './binding.js';
 
 declare const __WARDEN_VERSION__: string;
@@ -93,7 +93,7 @@ type Turn = {
   user?: AcpMessage;
 };
 
-/** A task-bound protocol client. Files, commands and any agent-owned background work remain the agent's responsibility. */
+/** A task-bound protocol client. Warden supervises nothing the agent does with its own tools. */
 const SAVE_INTERVAL_MS = 1_000;
 const STOP_GRACE_MS = 2_000;
 
@@ -244,7 +244,7 @@ export class AcpSession {
         taskId: this.options.binding.taskId,
         profileId: runtime?.profile.id ?? this.record.profileId,
         stderr: runtime?.stderr.text,
-        // Errors echo the typed input, not the stored text with any appended workspace context.
+        // Errors echo the typed input, not the stored text with Warden's instructions appended.
         secrets: [...acpDiagnosticSecrets(runtime?.profile), ...(this.turn ? [this.turn.input] : [])],
       });
       log.write(authRequired(error) ? 'warn' : 'error', 'acp.failure', { stage, ...diagnosticError(error), diagnostic });
@@ -460,7 +460,7 @@ export class AcpSession {
         loadSession: this.record.canLoad,
         authMethods: this.authMethods.length,
         agentVersion: initialized.agentInfo?.version,
-        workspaceContext: runtime.systemPrompt ? 'system' : 'user',
+        instructions: runtime.systemPrompt ? 'system' : 'user',
       });
       stage = runtime.resume ? 'session/load' : 'session/new';
       await this.openSession(runtime);
@@ -568,7 +568,7 @@ export class AcpSession {
       log.write('debug', 'acp.transport.closed', { expected: runtime.stopping || runtime.exited });
       if (this.current(runtime) && !runtime.exited) {
         this.status = 'error';
-        this.error = 'The ACP connection closed. This turn may be incomplete; inspect the code before reconnecting.';
+        this.error = 'The agent connection closed. This turn may be incomplete; read the conversation before reconnecting.';
         this.options.connectionFailed?.(profile, this.error);
         this.controls = emptyControls();
         if (this.turn?.runtime === runtime) this.record.interrupted = true;
@@ -733,7 +733,7 @@ export class AcpSession {
         this.reportFailure('session/prompt', error, runtime);
         runtime.authenticationRequired = authRequired(error);
         this.status = 'error';
-        this.error = `The turn request did not finish: ${message(error)}. Inspect existing changes; Warden will not resend automatically.`;
+        this.error = `The turn did not finish: ${message(error)}. Warden will not send the message again by itself.`;
         if (turn.sent && !turn.cancelling) this.options.connectionFailed?.(runtime.profile, this.error);
       }
       throw error;
@@ -1164,7 +1164,7 @@ export class AcpSession {
       const details = update.content.flatMap((content) => {
         if (content.type === 'terminal') return [];
         if (content.type === 'content' && content.content.type === 'text') return [content.content.text];
-        if (content.type === 'diff') return [`File changes: ${content.path}`];
+        if (content.type === 'diff') return [`Diff reported by the agent: ${content.path}`];
         return ['Non-text content not shown'];
       });
       display.content = text(details.join('\n'));
@@ -1200,7 +1200,7 @@ export class AcpSession {
     }
     const id = randomUUID();
     const turn = this.turn;
-    const read = this.options.readRoots && repositoryReadRequest(request, this.options.binding.repository);
+    const read = this.options.readRoots && folderReadRequest(request, this.options.binding.repository);
     const span = runtime.log.start('acp.permission', { permission: id, turn: this.turn.id, options: request.options.length }, 'info');
     const raw = request.toolCall.rawInput;
     const input = object(raw) ? raw : undefined;
@@ -1247,7 +1247,7 @@ export class AcpSession {
         (async () => {
           await this.options.validate();
           if (!active()) return false;
-          return approveRepositoryRead(
+          return approveFolderRead(
             read.paths,
             () => (active() ? this.options.readRoots!() : Promise.resolve([])),
             async () => {
@@ -1323,7 +1323,7 @@ export class AcpSession {
         runtime.log.write('debug', 'acp.process.signal', { signal: 'SIGTERM' });
         runtime.child.kill('SIGTERM');
         // Shutdown gets about five seconds from VS Code. Termination must reach SIGKILL inside
-        // that, or an agent that ignores SIGTERM outlives the window and keeps editing.
+        // that, or an agent that ignores SIGTERM outlives the window and keeps running.
         const grace = Math.min(this.options.timeoutMs ?? 15_000, STOP_GRACE_MS);
         try {
           await this.timeout(runtime.exit, 'The agent has not exited.', grace);

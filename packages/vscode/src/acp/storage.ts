@@ -181,7 +181,7 @@ export class AcpSessionStorage implements AcpStorage {
     this.ownerFile = paths.owner;
     this.archiveDirectory = path.join(this.directory, 'archives', key);
     // This short lock only serializes metadata. Holding an ACP owner claim never holds
-    // the engine's repository lock and does not supervise agent execution.
+    // the task list's lock and does not supervise agent execution.
     this.lock = `${paths.metadata}.lock`;
   }
 

@@ -120,7 +120,7 @@ export interface AcpViewState {
   profileId: string;
 }
 export interface AcpModel extends AcpSnapshot {
-  /** Panel identity, independent of the currently selected workbench repository. */
+  /** Panel identity, independent of which task the workbench has selected. */
   panelId: string;
   profiles: AcpProfileSummary[];
   /** New conversations use the agent verified in workbench setup. */
@@ -139,7 +139,7 @@ export interface AcpModel extends AcpSnapshot {
 export type AcpAction =
   | ({ type: 'send'; profileId: string } & AcpDraftEdit)
   | { type: 'connect'; profileId: string; resume: boolean }
-  | { type: 'cancel' | 'new' | 'configure' | 'open-sidebar' | 'view-ready' }
+  | { type: 'cancel' | 'new' | 'open-sidebar' | 'view-ready' }
   | ({ type: 'view-state'; requestId?: string } & AcpViewState)
   | ({ type: 'draft' } & AcpDraftEdit)
   | { type: 'permission'; requestId: string; optionId: string }
@@ -175,7 +175,6 @@ export function parseAcpAction(value: unknown): AcpAction {
       return { type: 'connect', profileId: id('profileId'), resume: action.resume };
     case 'cancel':
     case 'new':
-    case 'configure':
     case 'open-sidebar':
     case 'view-ready':
       return { type: action.type };
@@ -209,7 +208,7 @@ export function parseAcpAction(value: unknown): AcpAction {
       return { type: 'set-mode', modeId: id('modeId') };
     case 'open-file': {
       const reference = text('reference', 16000);
-      if (!parseFileReference(reference)) throw new Error('Invalid workspace file reference.');
+      if (!parseFileReference(reference)) throw new Error('Invalid file reference.');
       return { type: 'open-file', reference };
     }
     default:

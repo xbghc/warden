@@ -11,7 +11,7 @@ const model: AcpModel = {
       repository: '/projects/orders',
       taskId: 'orders-filter',
       title: '订单筛选参数',
-      identity: 'orders-filter-allocation',
+      identity: 'orders-filter-identity',
     },
     canLoad: false,
     messages: [],
@@ -47,8 +47,8 @@ export const UnreportedToolOutcome: Story = {
       record: {
         ...model.record,
         messages: [
-          { id: 'cancelled-user', role: 'user', text: 'Run the preview checks.', status: 'Turn cancelled' },
-          { id: 'unfinished-tool', role: 'tool', text: 'Run preview checks\nLint passed. Starting tests…', status: 'in_progress', uncertain: true },
+          { id: 'cancelled-user', role: 'user', text: 'Find every caller of the order filter.', status: 'Turn cancelled' },
+          { id: 'unfinished-tool', role: 'tool', text: 'Search callers\nsrc/orders.ts, src/routes.ts…', status: 'in_progress', uncertain: true },
         ],
       },
     },
@@ -84,14 +84,14 @@ export const WaitingForPermission: Story = {
         messages: [
           { id: 'question', role: 'user', text: model.draft },
           { id: 'response', role: 'agent', text: '我会先查看现有参数处理，再补充筛选。' },
-          { id: 'tool', role: 'tool', text: '读取 src/orders.ts\n工作区：/projects/orders-2', status: 'completed' },
+          { id: 'tool', role: 'tool', text: '读取 src/orders.ts\n文件夹：/projects/orders', status: 'completed' },
         ],
       },
       permissions: [
         {
           id: 'permission-1',
-          title: '更新订单参数处理',
-          detail: '修改 /projects/orders-2/src/orders.ts\n增加可选的 status 查询参数。',
+          title: '读取共享配置',
+          detail: '读取 /projects/shared/orders.schema.json\n该文件在当前文件夹之外。',
           options: [
             { id: 'once', kind: 'allow_once', label: '允许本次操作' },
             { id: 'reject', kind: 'reject_once', label: '拒绝本次操作' },
@@ -226,7 +226,7 @@ export const LegacyModes: Story = {
           currentModeId: 'ask',
           availableModes: [
             { id: 'ask', name: '询问' },
-            { id: 'code', name: '编码', description: '允许 Agent 使用自己的工具修改工作区' },
+            { id: 'code', name: '编码', description: 'Agent 提出修改前不再逐项询问' },
           ],
         },
       },
@@ -260,9 +260,9 @@ export const SidebarLongPermission: Story = {
         {
           id: 'long-permission',
           title: 'Run command',
-          detail: JSON.stringify({ command: JSON.stringify(longPermissionCommand), cwd: '/projects/orders-2' }, null, 2),
+          detail: JSON.stringify({ command: JSON.stringify(longPermissionCommand), cwd: '/projects/orders' }, null, 2),
           command: JSON.stringify(longPermissionCommand),
-          cwd: '/projects/orders-2',
+          cwd: '/projects/orders',
           reason: 'Write a disposable acceptance marker.',
           options: [
             { id: 'once', kind: 'allow_once', label: 'Yes, proceed' },
@@ -397,7 +397,7 @@ export const SidebarLongHistory: Story = {
           role: index % 2 ? 'agent' : 'user',
           text:
             index % 2
-              ? 'The filter now preserves the existing pagination behavior. Review src/orders.ts before running the preview tests.'
+              ? 'The filter now preserves the existing pagination behavior. The edits for src/orders.ts are waiting for your review.'
               : 'Keep the existing pagination defaults when no filter is supplied.',
         })),
       },
@@ -422,7 +422,7 @@ export const GroupedActivity: Story = {
             status: 'completed',
           })),
           { id: 'failure', role: 'tool', text: 'One check needs attention\nTest output', status: 'failed' },
-          { id: 'reply', role: 'agent', text: 'Review [the implementation](src/orders.ts#L12) and [its tests](/projects/orders-2/test/orders.ts:8).' },
+          { id: 'reply', role: 'agent', text: 'Review [the implementation](src/orders.ts#L12) and [its tests](/projects/orders/test/orders.ts:8).' },
         ],
       },
     },
@@ -444,7 +444,7 @@ export const FormattedReply: Story = {
           {
             id: 'answer',
             role: 'agent',
-            text: '## 保留现有默认值\n\n未传筛选条件时，旧调用方式保持兼容。\n\n- `page` 默认是 **1**。\n- `limit` 默认是 **20**。\n\n```ts\nconst page = input.page ?? 1;\nconst limit = input.limit ?? 20;\n```\n\n| 参数 | 默认值 |\n| --- | --- |\n| page | 1 |\n| limit | 20 |\n\n可以先查看任务 Diff，再运行预览测试。',
+            text: '## 保留现有默认值\n\n未传筛选条件时，旧调用方式保持兼容。\n\n- `page` 默认是 **1**。\n- `limit` 默认是 **20**。\n\n```ts\nconst page = input.page ?? 1;\nconst limit = input.limit ?? 20;\n```\n\n| 参数 | 默认值 |\n| --- | --- |\n| page | 1 |\n| limit | 20 |\n\n提交后可以在任务下逐个文件查看 Diff，再决定是否接受。',
           },
         ],
       },

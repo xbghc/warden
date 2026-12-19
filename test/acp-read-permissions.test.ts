@@ -3,7 +3,7 @@ import path from 'node:path';
 import { link, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
-import { approveRepositoryRead, repositoryReadRequest } from '../packages/vscode/src/acp/read-permissions.js';
+import { approveFolderRead, folderReadRequest } from '../packages/vscode/src/acp/read-permissions.js';
 
 let directory: string;
 let root: string;
@@ -25,23 +25,23 @@ function request(): RequestPermissionRequest {
   };
 }
 const roots = () => Promise.resolve([{ path: root, identity: 'allocation' }]);
-const approve = (paths: string[], validate = async () => {}) => approveRepositoryRead(paths, roots, validate);
+const approve = (paths: string[], validate = async () => {}) => approveFolderRead(paths, roots, validate);
 
 describe('ACP automatic read permissions', () => {
   it('uses structured operation and exact option IDs instead of human-readable labels', () => {
-    expect(repositoryReadRequest(request(), root)).toEqual({ paths: [file], optionId: 'one' });
+    expect(folderReadRequest(request(), root)).toEqual({ paths: [file], optionId: 'one' });
     const changed = request();
     changed.toolCall.title = 'Run anything';
     changed.options[0]!.name = 'An agent-provided label';
-    expect(repositoryReadRequest(changed, root)?.optionId).toBe('one');
+    expect(folderReadRequest(changed, root)?.optionId).toBe('one');
   });
 
   it('keeps a request with terminal output manual even when its kind says read', () => {
     const changed = request();
     delete changed.toolCall.rawInput;
-    expect(repositoryReadRequest(changed, root)?.optionId).toBe('one');
+    expect(folderReadRequest(changed, root)?.optionId).toBe('one');
     changed.toolCall.content = [{ type: 'terminal', terminalId: 'shell' }];
-    expect(repositoryReadRequest(changed, root)).toBeUndefined();
+    expect(folderReadRequest(changed, root)).toBeUndefined();
   });
 
   it.each(['.envrc', '.env', '.env.local', 'production.env'])('keeps the environment file %s manual', async (name) => {
@@ -55,7 +55,7 @@ describe('ACP automatic read permissions', () => {
     const changed = request();
     changed.toolCall.kind = kind;
     changed.toolCall.title = 'Read source';
-    expect(repositoryReadRequest(changed, root)).toBeUndefined();
+    expect(folderReadRequest(changed, root)).toBeUndefined();
   });
 
   it('rejects missing, relative, conflicting and ambiguous request metadata', () => {
@@ -94,7 +94,7 @@ describe('ACP automatic read permissions', () => {
     for (const edit of edits) {
       const changed = request();
       edit(changed);
-      expect(repositoryReadRequest(changed, root)).toBeUndefined();
+      expect(folderReadRequest(changed, root)).toBeUndefined();
     }
   });
 
@@ -133,7 +133,7 @@ describe('ACP automatic read permissions', () => {
       .fn()
       .mockResolvedValueOnce(await roots())
       .mockResolvedValueOnce([]);
-    expect(await approveRepositoryRead([file], readRoots, async () => {})).toBe(false);
+    expect(await approveFolderRead([file], readRoots, async () => {})).toBe(false);
     await expect(
       approve([file], async () => {
         throw new Error('Stale binding');

@@ -25,8 +25,8 @@ with the list focused, to reorder; order has no other meaning. **Rename Task** a
 conversation view and edit list, and changes no file in the user's folder.
 
 Until an agent is available the view shows only **Configure ACP**, which opens the
-[agent menu](#agent-menu). While the first connection is in progress the view stays empty. On the `anthropic` channel the view is
-available immediately.
+[agent menu](#agent-menu). While the first connection is in progress the view stays empty. On the
+`anthropic` channel the task list is available immediately.
 
 A task row shows what needs attention: **Review** when a submission is waiting, the agent's
 activity while it responds or waits for a permission, **Applied** once its edits were accepted, and
@@ -39,8 +39,8 @@ the Command Palette reads it again on request.
 **Warden: Configure ACP**, in the Command Palette and the view's `…` menu, opens a native picker with
 the actions the current state can use: **Connect ACP**, **Reconnect ACP**, **Cancel Connection** or
 **Authenticate Agent** with the agent and its connection state beside it, **Disconnect ACP**,
-**Agent Profiles**, **Custom Agent Example**, **Agent Processes** while any
-run, **Agent Channel**, **Model** on the `anthropic` channel, and **Show Output**.
+**Agent Profiles**, **Custom Agent Example**, **Agent Processes** while any run, **Agent Channel**,
+**Model** on the `anthropic` channel, and **Show Output**.
 
 A connection that fails, needs authentication or has invalid configuration is announced once by a
 notification carrying the reason, the action that answers it and **Show Output**. The same failure is
@@ -116,43 +116,17 @@ This section applies to the `acp` channel. On the `anthropic` channel there is n
 agent process; see [Agent channel](#agent-channel).
 
 Warden names no agent and ships no preset. A profile is written by the user, or by an agent the
-user asks to follow [Configuring an ACP agent](agent.md#configuring-an-acp-agent). With none
-configured, the first row of the [agent menu](#agent-menu) is **Add Agent Profile**; with an invalid
-one it is **Fix Agent Configuration**. Both open `warden.acpAgents` in User or Remote User settings,
-as **Agent Profiles** does for a valid configuration. Saving connects automatically.
-At startup Warden uses the last successfully selected profile when available, otherwise the first
-configured profile. No profile picker opens automatically.
+user asks to follow [Configuring an ACP agent](agent.md#configuring-an-acp-agent), which also says
+what Warden expects of the agent.
 
-The startup connection initializes ACP and an empty session without a work prompt or Warden task.
-It stays open while Warden runs. Configuration replacement, disconnect, failure and shutdown close its
-stream and stop its owned process. Task conversations keep separate connections, all started in
-the user's folder; shutdown closes those too. Saving profiles or reopening Warden never resumes task work.
-If authentication is required, use **Authenticate Agent**, or sign in externally and use **Connect ACP**.
-A failure is announced with its reason and the action that retries it; Warden does not restart a failing agent repeatedly.
-An empty session cannot guarantee provider behavior deferred until an actual prompt. Existing task
-records and drafts survive connection failures and shutdown.
+### The setting
 
-On Windows, give the actual native `.exe` path. npm `.cmd` wrappers cannot be launched directly;
-configure `node` with the installed JavaScript entry point and any required arguments instead.
-Warden does not download, install or authenticate an agent, and sets no model or permission policy.
-
-**Agent Profiles** opens native User or Remote User settings for detailed configuration. Task Chat
-contains no setup guide.
-
-### Custom agent examples
-
-Open **Configure ACP → Custom Agent Example** for the
-[commented template](../packages/vscode/examples/acp-agents.jsonc) bundled with the extension.
-It opens in a native text editor, including offline. Opening or editing that example does not change
-your settings. Use **Agent Profiles → Edit in settings.json**, or **Preferences: Open User Settings (JSON)**,
-to copy the setting into your own configuration. In a remote window, use
-**Preferences: Open Remote Settings (JSON)** on that workspace host. Keep existing settings and agents.
-
-Configure `warden.acpAgents` in VS Code User settings, or Remote User settings for SSH, WSL and
-containers. Executable profiles cannot come from workspace or folder settings. The executable must
-exist on the workspace extension host and speak ACP over stdio, either natively or through an adapter.
-It must execute its own file and command tools: Warden does not advertise ACP filesystem or terminal
-capabilities or provide a shell runner, agent sandbox or execution guard.
+Profiles live in `warden.acpAgents`, in User settings or, for SSH, WSL and containers, Remote User
+settings. A workspace or folder setting cannot supply one. **Agent Profiles** in the
+[agent menu](#agent-menu) opens the setting. With no profile that row is **Add Agent Profile**, and
+with an invalid one **Fix Agent Configuration**. Choose **Edit in settings.json** there, or run
+**Preferences: Open User Settings (JSON)** (**Preferences: Open Remote Settings (JSON)** on a remote
+host), and paste the object.
 
 ```json
 {
@@ -167,114 +141,141 @@ capabilities or provide a shell runner, agent sandbox or execution guard.
 }
 ```
 
-Copy the object **inside** `agent_servers` from [Zed](https://zed.dev/docs/ai/external-agents#custom-agents)
-or [JetBrains](https://www.jetbrains.com/help/ai-assistant/acp.html#add-custom-agent) as the value of
-`warden.acpAgents`; do not include the `agent_servers` wrapper or place it at the root of VS Code settings.
-This supports their custom stdio entry shape, not their entire configuration file. Zed's optional
-`"type": "custom"` is accepted. Client-specific options such as MCP forwarding, registry installation
-and JetBrains execution environments are not implemented and must be removed. The agent must still
-meet [what Warden expects of an agent](agent.md#what-the-agent-must-do).
-
 | Field | Meaning |
 | --- | --- |
-| Object key (`local-agent`) | Stable name identifying the agent and its saved conversations. Spaces and Unicode are allowed; do not rename it to change only the display name. |
-| `label` | Optional display name; defaults to the object key. |
-| `command` | Installed executable name on PATH or absolute path on the workspace host. Supply only the executable here. |
-| `args` | Optional array of separate, literal arguments; defaults to `[]`. Use the agent's documented ACP startup arguments. |
-| `env` | Optional string environment overrides, merged with the host environment. For example, `{"EXAMPLE_OPTION": "value"}` only if your agent supports that variable. |
+| Object key (`local-agent`) | The agent's stable name. Saved conversations are bound to it, so do not rename it to change what is displayed. Spaces and Unicode are allowed. |
+| `label` | Optional display name; defaults to the key. |
+| `command` | An executable on PATH, or an absolute path, on the workspace host. Only the executable goes here. |
+| `args` | Optional array of literal arguments, one per element; defaults to `[]`. |
+| `env` | Optional environment variables as strings, laid over the host environment. |
 
-Replace the placeholder executable with an installed ACP agent or adapter. There is no universal ACP
-startup flag: an agent might require `["acp"]`, another `[]` or a different argument list. Warden launches
-the executable directly, with no implicit shell or expansion of `~`, `$VAR`, `${env:NAME}` or
-`${workspaceFolder}`. Keep paths with spaces as one JSON string, without additional shell quotes.
-Warden supplies the process and session cwd; do not hard-code another project in the launch arguments.
-Use the agent's own login or inherited environment on the same host. A normal CLI without ACP support
-cannot use this connection.
+Warden starts the command directly. There is no shell, and `~`, `$VAR`, `${env:NAME}` and
+`${workspaceFolder}` are not expanded. A path with spaces is one JSON string without extra quotes.
+Warden sets the working directory to the user's folder, so the arguments should not name a project.
 
-For a JavaScript adapter, use `node` (or its absolute path) as the command and the adapter entry point
-as its first argument. On Windows, this avoids trying to launch an npm `.cmd` wrapper directly:
+The command must exist on the workspace host and speak ACP over stdio, natively or through an
+adapter; an ordinary CLI without ACP support does not work. There is no universal ACP flag: one
+agent needs `["acp"]`, another `[]`. In a remote window the host is the remote machine, so its
+paths, installation and login apply. Warden does not download, install or sign in to an agent, and
+sets no model or permission policy.
+
+The entry has the shape of a custom agent inside `agent_servers` in
+[Zed](https://zed.dev/docs/ai/external-agents#custom-agents) and
+[JetBrains](https://www.jetbrains.com/help/ai-assistant/acp.html#add-custom-agent), so such an entry
+can be copied as a value of `warden.acpAgents`, without the `agent_servers` wrapper. Zed's optional
+`"type": "custom"` is accepted. Other fields of those clients, such as MCP forwarding, registry
+installation and JetBrains execution environments, are rejected and must be removed.
+
+On Windows, give a native `.exe`. An npm `.cmd` wrapper cannot be started directly; use `node` as
+the command and the adapter's JavaScript entry point as its first argument:
 
 ```json
 {
   "warden.acpAgents": {
     "local-agent": {
       "command": "C:\\Program Files\\nodejs\\node.exe",
-      "args": ["C:\\Agents\\adapter.js"],
-      "env": {}
+      "args": ["C:\\Agents\\adapter.js"]
     }
   }
 }
 ```
 
-Replace those paths with the actual Node executable and installed adapter's documented entry point.
-On Linux/macOS the equivalent is a native Node path and an absolute POSIX adapter path.
-Remote windows launch on the remote host, so use that host's paths, installation and login.
+An array such as `[{"id": "local-agent", "label": "My ACP agent", "command": "/path/to/agent"}]`
+is also read. To convert one, make each `id` the object key and remove the inner `id`; conversations
+stay bound to the same name.
 
-Legacy arrays such as `[{"id": "local-agent", "label": "My ACP agent", "command": "/path/to/agent"}]`
-still work. To convert one, make each `id` the object key, keep its `label`, `command`, `args` and `env`,
-and remove the inner `id`. This preserves the profile identity used by existing conversations.
-Saving User or Remote User settings triggers the normal automatic connection. Errors and
-authentication actions arrive as a notification; detailed diagnostics are in **Output → Warden**.
+**Custom Agent Example** in the agent menu opens a
+[commented template](../packages/vscode/examples/acp-agents.jsonc) that ships with the extension.
+Opening or editing it changes no setting; copy what you need into your own settings.
 
+### Connecting
 
-### Task Chat
+Saving the setting connects by itself. At startup Warden connects to the profile that last connected
+successfully, or else to the first one, and never opens a picker on its own. A failure is announced
+once with its reason and the action that retries it; Warden does not keep restarting a failing agent.
+Details are in **Output → Warden**.
 
-Open a task's **Chat with Agent** to show **Task Chat** in the Secondary Side Bar. Opening automatically
-resumes the saved session, or creates a session when no prompt has reached the agent yet, without a
-manual connect or create step.
-New ACP conversations use the connected agent; existing conversations retain their agent.
-A task created on the `anthropic` channel shows the same chat without profile, session selectors or
-permission requests.
-**Switch Task Chat** in the view title chooses another task; selecting a task
-in the workbench opens the same chat. **Open Chat in Editor** expands the same conversation;
-**Move Chat to Side Bar** returns it. Only one surface edits a task's chat at a time, while different
-tasks may be expanded side by side. Drafts and reading positions survive switching. The composer
-stays at the bottom, and session details and history scroll within the available height.
-Hiding or switching a chat leaves its agent running. Task rows show a waiting review, permission
-requests, activity and failures without stealing focus. VS Code remembers user changes to the view's location.
+This workbench connection initializes ACP and opens an empty session. It sends no prompt and
+belongs to no task, and it stays open while Warden runs. Changing the configuration, disconnecting,
+a failure and shutdown close it and end its process. Each task chat has a connection and process of
+its own, started in the user's folder, and shutdown ends those too. Saving a profile or reopening
+Warden never resumes a task's work.
 
-Opening a chat never sends a prompt. The view shows replies, tool activity and permission choices supplied by
-the agent. Requests to edit, delete, move or run commands are declined by Warden and do not appear. Select an advertised authentication method if needed; terminal-based login must be completed
-separately on the same host. There are no client-side file or terminal tool callbacks.
+A connection that succeeds does not prove that the first prompt will: an agent may check its login
+or its network only then. When an agent reports that it needs authentication, use
+**Authenticate Agent**, or sign in outside VS Code on the same host and use **Connect ACP**. A login
+that needs a terminal has to be done outside VS Code.
 
-Connected conversations display the agent's session configuration selectors, such as model, mode or
-reasoning level. Older agents can expose the legacy mode selector instead. Changes use only the
-agent's offered values and wait for confirmation before another prompt can be sent. Available slash
-commands appear when you type `/` at the start of the message. Type to filter, use Up/Down to choose,
-Enter or Tab to insert, and Escape to dismiss; completion does not send the draft. Streamed thoughts, reported context usage
-and cost, live notices and context-compaction updates are displayed when the agent provides them.
-These reports do not change task state or run Git operations.
-Mode, Model and reasoning effort appear in one row below the message text, followed by Send.
-Only selectors provided by the agent appear; long values truncate rather than wrap. Other agent
-configuration options are not displayed. Submitted edits are reviewed from the task in the native
-sidebar, not from the chat. **More Chat Actions** contains **New Session** and **Info: Show** /
-**Info: Hide**, which toggles the folder path, agent identity, session title and usage. Messages carry no
-You/Agent sender label; user messages are set apart by their background.
-Enter sends, Shift+Enter inserts a line, and the send button becomes Stop Turn while responding.
-Permission requests, live notices and connection errors remain directly visible.
+## Task Chat
 
-**Warden: Add Selection to Task Chat** appends selected editor text to a chosen task's draft; it does not send
-the message. The excerpt includes its file or proposed-content snapshot, line range and an unsaved
-content label when applicable.
+**Chat with Agent** on a task opens its conversation in **Task Chat**, in the Secondary Side Bar.
+Selecting a task in the workbench opens the same chat, and **Switch Task Chat** in the view title
+chooses another task. **Open Chat in Editor** moves the conversation into an editor tab and
+**Move Chat to Side Bar** moves it back. A task's chat is shown in one place at a time, while chats
+of different tasks can be open side by side in editors. Drafts and reading positions survive
+switching, and hiding or switching a chat leaves its agent running. VS Code remembers where the
+user moved the view.
 
-The conversation retains its original task and folder. One extension window owns each
-task's executable connection; other tasks can run independently. Conversation records persist outside
-the user's folder. Reopening a disconnected chat loads the original session when the agent supports
-it. Otherwise **New Session** starts again while retaining previous history. Warden never
-silently resends a prompt whose outcome is uncertain.
+Opening a chat connects by itself and never sends a prompt. It resumes the saved session, or starts
+one when no prompt has reached the agent yet. A new ACP conversation uses the connected agent, and a
+conversation keeps the agent it began with. A task created on the `anthropic` channel shows the same
+chat without a profile, session selectors or permission requests.
 
-**Stop Turn** requests cancellation. **Configure ACP → Agent Processes** lists the agent processes
+### What the chat shows
+
+The chat shows what the agent reports: replies, thoughts, tool activity and the permission choices
+it offers, and, when it provides them, context usage and cost, notices and context compaction. None
+of these change a task's state. Requests to edit, delete, move or run a command are declined by
+Warden and do not appear. Messages carry no sender label; the user's are set apart by their
+background.
+
+A submission is reviewed from the task in the sidebar, not from the chat. Task rows show a waiting
+review, a permission request, activity and failures without taking focus.
+
+### Composer
+
+Enter sends and Shift+Enter starts a new line. While the agent responds, the send button is
+**Stop Turn**. Permission requests, notices and connection errors stay visible above the composer.
+
+A row below the message holds the agent's mode, model and reasoning selectors, in that order. Only
+selectors the agent provides appear, and [which of them](agent.md#what-the-agent-must-do) depends on
+the categories the agent gives them; an older agent may offer its legacy mode list instead. A change
+uses only values the agent offers, and another prompt can be sent once the agent has confirmed it.
+Long values are cut short rather than wrapped.
+
+Typing `/` at the start of the message lists the agent's slash commands. Type to filter, choose
+with Up and Down, insert with Enter or Tab, dismiss with Escape. Inserting a command does not send
+the message.
+
+**Warden: Add Selection to Task Chat** appends the selected editor text to a task's draft without
+sending it. The excerpt names its file, or the proposed-content snapshot it came from, and its line
+range, and says so when the content is unsaved.
+
+**More Chat Actions** holds **New Session** and **Info: Show** / **Info: Hide**, which toggles the
+folder path, the agent, the session title and usage.
+
+### Reconnecting and new sessions
+
+Conversation records are kept outside the user's folder, bound to their task. One window holds a
+task's connection at a time; other tasks run independently. Reopening a disconnected chat loads its
+session when the agent can load sessions. When it cannot, **New Session** starts again and keeps
+the earlier history. Warden never resends a prompt whose outcome is uncertain.
+
+### Stopping
+
+**Stop Turn** asks the agent to cancel. **Configure ACP → Agent Processes** lists the processes
 Warden started in this window: the workbench connection and each live task conversation, with its
-agent, status, PID, start time and executable. Selecting a row closes that connection and its
-process; a responding or permission-waiting process asks for confirmation first, and a row whose
-process was already replaced does nothing. Other windows list their own processes. These actions do not promise that every command
-started by the agent has stopped. Ending a process withdraws a pending submission and keeps the edit
-list. A turn ending changes no file; only an accepted submission does.
+agent, status, PID, start time and executable. Selecting a row closes that connection and ends its
+process, after a confirmation when it is responding or waiting for a permission. A row whose process
+has since been replaced does nothing, and other windows list their own processes.
 
-The implementation is tested with an SDK-compatible child-agent fixture and packaged extension flows.
-That does not establish support for an untested authenticated third-party agent. See
-[Working with agents](agent.md) and the [ACP design](acp-design.md) for the supported boundary.
+Ending a process withdraws a waiting submission and keeps the edit list. Neither action proves that
+every command the agent started has stopped. A turn that ends changes no file; only an accepted
+submission does.
 
+Warden is tested with a fixture agent and the packaged extension, which does not establish that a
+particular third-party agent works. See [Working with agents](agent.md) and the
+[ACP design](acp-design.md).
 
 ## Settings
 
@@ -284,15 +285,3 @@ That does not establish support for an untested authenticated third-party agent.
 | `warden.anthropicModel` | User, Remote User | Model ID for tasks created on the `anthropic` channel |
 | `warden.acpAgents` | User, Remote User | Named ACP agents: command, arguments and optional environment |
 | `warden.acpAutoApproveReads` | User, Remote User | Approve an ACP agent's explicit reads of existing files in the user's folder once, without asking |
-
-## Automated publishing
-
-Only an explicitly requested `vX.Y.Z` tag publishes `xbghc.warden`. The extension manifest is the version
-source; the repository root is a private workspace without an npm binary or publishing entry.
-`pnpm check:release` validates release metadata; `pnpm check:vscode` validates the packaged assets.
-
-CI runs the unit and agent-process tests on Windows, Linux and macOS, packages one JavaScript VSIX,
-and exercises that same artifact in minimum-supported and stable VS Code hosts on all three platforms.
-The release workflow publishes the tested bytes through the existing `vscode-marketplace` Entra
-federated identity. Manual runs only verify Marketplace authentication. No local publication is performed.
-The existing publisher Contributor permission and GitHub environment identity configuration remain in use.

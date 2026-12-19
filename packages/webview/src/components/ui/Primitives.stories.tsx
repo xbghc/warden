@@ -15,7 +15,7 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** The shared primitives as the Rebase and Task Chat webviews use them. */
+/** The shared primitives as Task Chat uses them. */
 export const Controls: Story = {
   render: () => (
     <section className="w-[560px] max-w-full space-y-6">
@@ -24,7 +24,7 @@ export const Controls: Story = {
         <Button variant="secondary" size="sm">
           I Have Signed In — Reconnect
         </Button>
-        <Button disabled>Rebase Selected</Button>
+        <Button disabled>Reconnect</Button>
       </div>
       <div className="actions">
         <IconButton label="Check Again">
@@ -82,10 +82,10 @@ export const Controls: Story = {
       </Select>
       <div className="flex flex-wrap gap-2">
         <StatusBadge status="connected">Connected</StatusBadge>
-        <StatusBadge status="current">Up to Date</StatusBadge>
         <StatusBadge status="waiting_permission">Permission Required</StatusBadge>
-        <StatusBadge status="conflict">Conflicts Expected</StatusBadge>
-        <StatusBadge status="unknown">Unknown</StatusBadge>
+        <StatusBadge status="uncertain">Outcome Unknown</StatusBadge>
+        <StatusBadge status="error">Failed</StatusBadge>
+        <StatusBadge status="running">Responding</StatusBadge>
       </div>
     </section>
   ),

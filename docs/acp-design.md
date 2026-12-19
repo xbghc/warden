@@ -1,457 +1,529 @@
-# ACP integration in the VS Code extension
+# ACP design
 
-This is the adopted scope for Warden's ACP integration, one of the two channels through which a task
-reaches a model. The other channel calls the Anthropic Messages API directly and is described under
-[Messages API channel](#messages-api-channel). What Warden needs from an ACP agent is listed in
-[Working with agents](agent.md#configuring-an-acp-agent). VS Code remains the only product
-entry point.
-What the agent proposes, how the user reviews it and how accepted edits are written are described in
-[Edit lists](edits.md).
+ACP is one of the two channels through which a task reaches a model; the other calls the Anthropic
+Messages API and is described under [Messages API channel](#messages-api-channel). This page records
+how the ACP channel is built and why. What Warden expects of an agent is in
+[Working with agents](agent.md#configuring-an-acp-agent), what the user sees is in
+[VS Code](vscode.md), and the edit list is in [Edit lists](edits.md).
 
-## Responsibility boundary
+## What Warden owns
 
-Warden connects to a configured ACP agent or adapter over stdio using the official SDK's stable
-protocol v1 client. Task connections additionally use the draft client system prompt field described
-below when the agent advertises it; the workbench startup connection never does.
+Warden connects to the configured agent over stdio with the official SDK's client for the stable
+protocol, version 1. It owns the process it started, the routing of sessions to tasks, the text
+prompts, the display of streamed updates and tool activity, and the answers to permission requests.
 
-Warden owns the agent process that carries its stdio connection, session routing, text prompts,
-streamed updates, tool-activity display and permission answers. It does not advertise or implement
-ACP client filesystem or terminal capabilities. There are no `fs/read_text_file`,
-`fs/write_text_file` or `terminal/*` client handlers, Warden shell runner or agent sandbox. An agent
-that requires those client capabilities is outside this version's scope. Displaying a reported tool
-call does not execute it in Warden.
+It offers the agent no filesystem and no terminal. There are no `fs/read_text_file`,
+`fs/write_text_file` or `terminal/*` handlers, no shell runner and no sandbox, and an agent that
+needs them does not fit. Showing a tool call the agent reports does not run anything in Warden.
 
-The agent reads the user's folder with its own tools. It changes nothing there: it proposes an
-edit list through four tools that Warden serves (`add_edit`, `add_file`, `remove_edit`, `submit`),
-and files are written only when the user accepts a submission. Each task conversation starts one
-local MCP server for those tools (`packages/vscode/src/edits/mcp.ts`) and names it as the single
-stdio entry in `mcpServers` of `session/new` and `session/load`.
+The agent reads the user's folder with its own tools and changes nothing there. It proposes through
+four tools that Warden serves (`add_edit`, `add_file`, `remove_edit`, `submit`), and files are
+written only when the user accepts a submission. Each task conversation starts one local MCP server
+for those tools (`packages/vscode/src/edits/mcp.ts`) and names it as the only stdio entry in
+`mcpServers` of `session/new` and `session/load`.
 
-Warden answers the agent's own permission requests of kind `edit`, `delete`, `move` or `execute`,
-and any request whose tool call carries diff or terminal content, with the offered one-time
-rejection, or with the cancelled outcome when none is offered (`declineMutation` in
-`packages/vscode/src/acp/read-permissions.ts`). Requests for Warden's own four tools are left for
-the user. This stops an agent that asks before writing. It cannot stop an agent configured to write
-or run commands without asking, so the agent's own read-only mode still has to be selected.
+A task conversation runs with the user's folder, the first VS Code workspace folder, as the working
+directory of its process and session. That gives the agent its project; it does not confine what a
+local process can read, write or run. An agent's own permissions remain the agent's business.
 
-For task conversations, the user's folder (the first VS Code workspace folder) is the process and
-session cwd. This supplies project context; it does not confine a local agent's filesystem or
-process privileges. Agent permissions and execution policies remain the agent's responsibility.
+### Declining writes
 
-## Task instructions
+Warden answers a permission request of kind `edit`, `delete`, `move` or `execute`, and any request
+whose tool call carries a diff or terminal content, with the one-time rejection the agent offers, or
+with the cancelled outcome when it offers none (`declineMutation` in
+`packages/vscode/src/acp/read-permissions.ts`). Requests for Warden's own four tools are left to the
+user.
 
-Every ACP task conversation receives the same Warden instructions
-(`packages/vscode/src/edits/instructions.ts`). They explain that edits take effect only after the
-user accepts them, that the agent always reads the original files, how to use the four tools and
-what to do when `submit` returns feedback or reports an edit that cannot be applied. The text is
-fixed. It contains no paths, task titles, credentials or current file state, and it neither
-authorizes tools nor supplies a sandbox.
+This stops an agent that asks before writing. It cannot stop an agent configured to write or run
+commands without asking, so the agent's read-only or ask-first mode still has to be selected.
 
-If `initialize` advertises an object at `agentCapabilities.sessionCapabilities.systemPrompt`,
-the task client sends `systemPrompt: { mode: "append", content: [{ type: "text", text: ... }] }`
-with both `session/new` and `session/load`. This uses the
-[client system prompt draft](https://agentclientprotocol.com/rfds/client-system-prompt),
-which is not part of the stable schema. It preserves the agent's default instructions, never requests
-`override`, and renegotiates support for each connection. An agent may defer changes to instructions
-on restoration until compaction. Rejection remains a visible connection error, without retrying the
-request with the instructions removed.
-
-An absent, null or malformed capability selects the ordinary-message fallback. Each user-triggered
-`session/prompt` keeps the user's text in its first text block and appends a second block labelled
-`[Warden instructions — provided by Warden as user-level context]`. Repeating this fixed text avoids
-relying on retained history after restoration or compaction. The transcript includes the complete
-sent text and its label; the composer draft remains the user's original input. **Show Full Message**
-reveals a long sent message. This fallback does not claim system priority.
-Neither task setup nor workbench initialization sends a work prompt, and the workbench's empty
-availability session receives no instructions and no MCP server.
+### The binding
 
 A binding is `{ repository, taskId, title, identity }` (`packages/shared/src/acp.ts`): the user's
-folder, the task and a hash of the folder, task ID and creation time. Session creation, loading,
-prompt submission, permission answers and record saves revalidate the binding against the saved task
-list, so a deleted task cannot be marked ready or receive a pending prompt.
+folder, the task, its title and a hash of the folder, the task ID and its creation time. Creating
+and loading a session, sending a prompt, answering a permission and saving a record all check the
+binding against the saved task list first. A deleted task therefore cannot become ready or receive a
+prompt that was waiting.
 
-## Profiles and authentication
+## Instructions
 
-`warden.agent` selects the channel for new tasks: `acp` (the default) or `anthropic`. A task keeps
-the channel it was created with. The rest of this section applies to `acp`.
+Every ACP task conversation receives the same instructions
+(`packages/vscode/src/edits/instructions.ts`). They say that edits take effect only when the user
+accepts them, that the agent always reads the original files, how to use the four tools, and what to
+do when `submit` returns a comment or reports an edit that cannot be applied. The text is fixed. It
+contains no path, task title, credential or file state, and it neither authorizes a tool nor supplies
+a sandbox.
 
-`warden.acpAgents` is an object mapping stable agent names to `{ command, args?, env?, label?, type? }`,
-matching the custom stdio entries inside Zed and JetBrains `agent_servers`. Names identify saved
-conversations; `label` optionally overrides the display name, and Zed's `type: "custom"` is accepted.
-Other client-specific fields are rejected rather than silently ignored. Arrays of
-`{ id, label, command, args, env? }` are also accepted, with each `id` identifying saved
-conversations.
-Profiles are configured in VS Code User settings, or Remote User settings when the extension runs in
-SSH, WSL or a container. Workspace and folder settings cannot supply executable profiles. The command
-must be available on the workspace extension host. An executable and argument array are launched
-directly, without a shell; task text and agent replies never become executable configuration.
-The transport waits for successful process startup before sending its first ACP request. A missing
-executable fails without writing to a pipe with no reader; conversation ownership is still released.
+When `initialize` advertises an object at `agentCapabilities.sessionCapabilities.systemPrompt`,
+Warden sends `systemPrompt: { mode: "append", content: [{ type: "text", text: ... }] }` with
+`session/new` and `session/load`. This is the
+[client system prompt draft](https://agentclientprotocol.com/rfds/client-system-prompt), which is
+not part of the stable schema. Warden keeps the agent's own instructions, never asks for `override`,
+and negotiates the capability again on every connection. An agent may apply changed instructions to
+a restored session only at its next compaction. If the agent rejects the field, the connection
+fails visibly; Warden does not retry without the instructions.
 
-On the `acp` channel the workbench automatically connects at startup in a trusted workspace and after
-User or Remote User profile changes. It uses the last successfully connected profile ID when still
-configured, otherwise the first profile. Settings changes are coalesced, the old connection is retired first, and startup never
-opens a profile picker.
+When the capability is absent, null or malformed, the instructions travel with each message. Every
+`session/prompt` the user starts carries the user's text in its first text block and a second block
+labelled `[Warden instructions — provided by Warden as user-level context]`. Repeating the fixed text
+means it does not depend on history that restoration or compaction may have dropped. The transcript
+shows the complete text that was sent, with its label, and **Show Full Message** reveals a long one;
+the composer draft stays the user's own input. This fallback does not claim the priority of a system
+prompt.
 
-Initialization launches the profile on the workspace host with the user's folder as cwd, negotiates
-ACP and creates an empty `session/new`. It starts once the saved task list has been read. It
-advertises no client filesystem or terminal tools, cancels startup permission requests and never
-sends `session/prompt`. No Warden task or conversation record is created. The agent may retain its
-own empty session metadata. This connection stays alive after initialization; task controls become
-available automatically, with no manual check page.
+The workbench connection sends no instructions and no MCP server, and neither it nor opening a task
+chat sends a prompt.
 
-An unexpected connection or process exit makes the workbench unavailable. Authentication-required
-responses retain the connection and expose supported login methods through **Authenticate Agent**;
-authentication remains explicit. A failure is announced once by a notification that offers the retry,
-and does not trigger an automatic restart or prompt retry. A provider may defer authentication or network validation until a prompt, so startup
-cannot guarantee every later turn will succeed. A task connection of the same profile that fails to
-start, create its session or keep its process also closes the gate.
+## Profiles and connections
 
-Disconnect, configuration changes and extension shutdown cancel pending attempts and retire the owned
-stdio process with bounded termination. The workbench connection escalates from SIGTERM to SIGKILL
-after about one second; task connections after about two seconds, inside the time VS Code allows for
-shutdown. Late results cannot mark a replaced connection ready. Task conversations keep their own
-process and session, independently of this startup connection. Shutdown also closes those
-connections, flushes local conversation and draft state and releases their claims. It does not
-supervise agent-owned child commands. Existing tasks, edit lists, conversations and drafts remain
-available for explicit recovery. Availability is held in the current window; startup remembers the
-selected profile ID, not a persistent success flag.
+`warden.agent` selects the channel for new tasks, `acp` by default, and a task keeps the channel it
+was created with. The rest of this section applies to `acp`.
 
-Workbench connections emit local [startup performance diagnostics](development.md#startup-performance)
-for cleanup, process creation, initialization and session creation. Failed, timed-out, cancelled and
-authentication-required attempts retain their own outcomes; replacement attempts have distinct IDs.
-Records contain no profile commands, credentials, protocol payloads or raw errors and are never uploaded.
+### Profiles
 
-Both workbench and task connections also use the local [diagnostic log](development.md#diagnostic-logs).
-Connection IDs distinguish retries and replacements; task, conversation, turn and operation IDs
-correlate session creation/loading, requests, permission waits, cancellation, persistence and cleanup.
-Debug records include request methods and durations, process IDs/exits, protocol capabilities and tool
-status; Trace records update types without their text or payloads. Failures retain bounded, redacted
-provider error details and recent stderr, including failures during automatic startup. Stderr buffering
-handles credentials split across chunks and drops oversized lines whole. Routine logs never serialize
-prompts, thoughts, tool input/output or executable configuration. Arbitrary agent error text may still
-include project context. Output failures cannot change connection behavior or prompt results.
+`warden.acpAgents` maps stable agent names to `{ command, args?, env?, label?, type? }`, the shape
+of a custom stdio entry inside `agent_servers` in Zed and JetBrains. A name identifies saved
+conversations, `label` overrides what is displayed, and Zed's `type: "custom"` is accepted. Other
+fields of those clients are rejected rather than ignored. An array of
+`{ id, label, command, args, env? }` is also read, with each `id` identifying saved conversations.
 
-Loading and pending connections, including the automatic connection scheduling delay, never show
-**Configure ACP**. Once loading finishes, missing or invalid configuration, authentication, failed
-connections and explicit disconnection expose the **Configure ACP** welcome button, with no task rows
-or setup text. It opens a native picker of the actions the current state can use, with the
-connection state beside the first one.
-Task Chat offers the same link; recovery, profile settings and agent processes live in that picker,
-and the sidebar shows no connection state. Opening the picker does not change profiles or start an
-additional connection.
+Profiles come only from User settings, or Remote User settings when the extension runs in SSH, WSL
+or a container. The command and its arguments are started directly, without a shell, on the
+workspace host. Task text and agent replies never become executable configuration, and neither the
+configuration nor credentials are sent to the webview or stored in a conversation.
 
-**Custom Agent Example** opens the bundled commented JSON template in a native text editor.
-It covers named profiles, arguments, environment overrides and Windows/JavaScript launchers.
-Opening the example does not copy it into user settings or launch a process.
+Warden ships no preset and names no agent, and it never writes the setting. An invalid setting is
+repaired by the user and is never replaced with defaults. There is no vendor SDK, bundled agent or
+installer, and no claim that a given coding CLI speaks ACP.
 
-Warden ships no preset and names no agent. With no profile configured the picker's first row is
-**Add Agent Profile**, and with an invalid one **Fix Agent Configuration**; both open
-`warden.acpAgents` in User or Remote User settings. Warden never writes that setting, so invalid
-settings are repaired by the user and never replaced with defaults. Task Chat does not duplicate the
-picker or an ACP setup guide.
+### The workbench connection
 
-Profiles may describe a native ACP agent or an adapter. There is no vendor-specific SDK, bundled
-agent, automatic installation or claim that an arbitrary coding CLI supports ACP. The agent's own
-login and inherited environment remain available; optional profile environment overrides are
-ordinary user configuration. Executable configuration and credentials are not sent to the webview
-or stored in conversation history.
+On the `acp` channel the workbench connects by itself at startup in a trusted workspace, once the
+saved task list has been read, and again after a change to the profiles. It uses the profile that
+last connected successfully if it is still configured, and otherwise the first one. Several settings
+changes in a row count as one, the old connection is retired first, and startup never opens a
+picker.
 
-An advertised authentication method does not mean login is required. Task Chat shows login choices
-only after an explicit ACP authentication-required response on its live connection, not while opening
-a session or after an unrelated error. **I Have Signed In — Reconnect** replaces that task connection
-so the agent can read credentials saved externally. It retains the conversation and draft, resumes
-the saved session when available and never sends a prompt or starts a new login flow. Other failures
-offer **Reconnect** without implying that the user's login is missing.
+The connection starts the profile with the user's folder as working directory, negotiates ACP and
+creates an empty session with `session/new`. It offers no client filesystem or terminal, cancels any
+permission request and never sends `session/prompt`. It creates no task and no conversation record,
+though the agent may keep its own record of the empty session. The connection then stays open, and
+the task controls become available without any manual check.
 
-A user can select an authentication method advertised by the agent. Agents requiring an interactive
-terminal login should be authenticated separately on the same host, using their documented login
-command. Warden supplies no ACP terminal-auth facility. Authentication failure remains visible and
-never triggers an automatic prompt retry.
+Availability belongs to the current window. Startup remembers which profile was selected, not that
+it once succeeded. An agent may check its login or network only at the first prompt, so a successful
+connection does not guarantee a later turn.
 
-## Task-bound conversations
+The workbench becomes unavailable when the connection or its process ends unexpectedly. It also does
+when a task connection of the same profile fails to start, to create its session or to keep its
+process. A failure is announced once by a notification that offers the retry; Warden neither
+restarts the agent nor repeats a prompt.
 
-Each conversation belongs to one task of one folder. Creating a task, selecting it or choosing
-**Chat with Agent** opens the conversation in a shared Task Chat view, contributed to the Secondary
-Side Bar (VS Code 1.106+). Explicit chat selection changes which conversation the view presents.
-**Open Chat in Editor** and **Move Chat to Side Bar** transfer its one editable surface without
-creating a session or process. Multiple tasks can have editor chats open.
-Before switching or moving, the host requests and acknowledges the latest draft and reading position;
-a failed capture leaves the current view available. Each mount receives a fresh routing token, and
-queued messages from an old mount are ignored. Drafts and reading position belong to the task;
-changing presentation never transfers them to another task.
+### Closing
 
-Opening a chat shows saved history and automatically prepares its agent connection. A saved session
-that a prompt reached is resumed with `session/load`; otherwise a session is created with
-`session/new`; see [Ownership, cancellation and recovery](#ownership-cancellation-and-recovery).
-Opening a chat sends no prompt. New conversations use the profile of the live workbench connection,
-independent of settings order or an older saved view selection. Existing records retain their
-original profile, including after the workbench agent changes. A conversation whose first connection
-failed before any session existed is still new and keeps no profile. The host rejects stale profile
-choices for new conversations. Repeated opens share a pending connection attempt or reuse the active
-session, without delaying navigation. Sending after a disconnect also restores the session before
-submitting the new message. One executable connection is allowed per task; separate tasks can have
-separate conversations. Each connection accepts one prompt at a time while other tasks and review
-remain usable.
+Disconnecting, a configuration change and shutdown cancel a pending attempt and end the process
+Warden started. The workbench connection escalates from SIGTERM to SIGKILL after about one second
+and a task connection after about two, within the time VS Code allows for shutdown. A result that
+arrives late cannot mark a replaced connection ready.
+
+Task conversations have their own processes and sessions, independent of the workbench connection.
+Shutdown closes them too, saves conversations and drafts and releases their claims. Warden does not
+supervise commands an agent started itself. Tasks, edit lists, conversations and drafts stay
+available afterwards.
+
+A missing executable fails before the first ACP request, because the transport waits for the process
+to start instead of writing to a pipe nobody reads. The claim on the conversation is released all
+the same.
+
+### Authentication
+
+An authentication method the agent advertises does not mean that a login is needed. Warden shows the
+choices only after the agent answers with an authentication-required error on a live connection, not
+while a session is opening or after an unrelated error.
+
+A response that requires authentication keeps the connection, and **Authenticate Agent** offers the
+agent's methods. **I Have Signed In — Reconnect** replaces the task connection so the agent can read
+credentials saved outside VS Code. It keeps the conversation and its draft, resumes the saved
+session when there is one, and neither sends a prompt nor starts a login. Other failures offer
+**Reconnect** without suggesting that a login is missing.
+
+A login that needs an interactive terminal is done outside VS Code on the same host, with the
+agent's own command; Warden has no terminal to offer. A failed authentication stays visible and
+never causes a prompt to be sent again.
+
+### The Configure ACP button
+
+While loading or connecting, including the short delay before the automatic connection, the view
+shows no **Configure ACP**. Once loading has finished, a missing or invalid configuration, a needed
+authentication, a failed connection and an explicit disconnection each show the button, with no task
+rows and no setup text.
+
+The button opens a native picker of the actions the current state can use, with the connection
+state beside the first. With no profile the first row is **Add Agent Profile**, and with an invalid
+one **Fix Agent Configuration**; both open the setting. **Custom Agent Example** opens the bundled
+commented template in a text editor, which changes no setting and starts no process. Task Chat
+names the **Warden: Configure ACP** command and holds no setup control or guide of its own. Opening the picker changes no profile and
+starts no connection.
+
+### Diagnostics
+
+Workbench connections write local [startup performance records](development.md#startup-performance)
+for cleanup, process creation, initialization and session creation. Each attempt has its own ID and
+keeps its own outcome, whether it failed, timed out, was cancelled or needed authentication. The
+records hold no command, credential, protocol payload or raw error, and are never uploaded.
+
+Both kinds of connection also write to the [diagnostic log](development.md#diagnostic-logs).
+Connection IDs tell retries and replacements apart; task, conversation, turn and operation IDs tie
+together session creation and loading, requests, permission waits, cancellation, saving and cleanup.
+Debug records add request methods and durations, process IDs and exits, negotiated capabilities and
+tool status. Trace records add the type of each update, without its text.
+
+A failure keeps bounded, redacted error details and recent stderr, also when it happens during the
+automatic connection. Stderr buffering copes with a credential split across chunks and drops an
+oversized line whole. Routine records never contain prompts, thoughts, tool input or output, or
+executable configuration, though free-form error text from an agent may still mention the project.
+A logging failure cannot change what a connection or a prompt does.
+
+## Task conversations
+
+### One conversation per task
+
+A conversation belongs to one task of one folder. Creating a task, selecting it or choosing
+**Chat with Agent** opens it in the shared Task Chat view, which is contributed to the Secondary
+Side Bar (VS Code 1.106 or newer). **Open Chat in Editor** and **Move Chat to Side Bar** move the
+one editable surface of a conversation without creating a session or a process, and several tasks
+can have editor chats open.
+
+Before a switch or a move, the host asks the view for its latest draft and reading position and
+waits for the answer; if that fails, the current view stays. Each mount gets a fresh routing token,
+and messages queued for an old mount are ignored. A draft and a reading position belong to their
+task and are never carried to another.
+
+### Opening
+
+Opening a chat shows the saved history and prepares the connection by itself, without sending a
+prompt. A saved session that a prompt reached is resumed with `session/load`; otherwise a session is
+created with `session/new`, as [Recovery](#recovery) describes.
+
+A new conversation uses the profile of the live workbench connection, whatever the order of the
+settings or an older selection in the view, and the host rejects a stale profile choice for it. An
+existing record keeps its profile, also after the workbench agent changes. A conversation whose
+first connection failed before any session existed is still new and has no profile.
+
+Opening the same chat again joins the pending attempt or reuses the session, without delaying
+navigation. Sending after a disconnection restores the session first and then sends the message.
+A task has one connection, different tasks have their own, and a connection takes one prompt at a
+time while other tasks and review stay usable.
+
+### Submissions
 
 A submission waits in the native sidebar while the agent's `submit` call stays open. Rejecting it
-returns the user's comment as the tool result in the same turn. Accepting it writes the edits, marks
-the task `applied` and, once that turn has settled, closes the agent session. An applied task keeps
-its transcript and starts no further session. See [Edit lists](edits.md).
+returns the user's comment as the tool result, in the same turn. Accepting it writes the edits,
+marks the task `applied` and, once that turn has settled, closes the agent session. An applied task
+keeps its transcript and starts no further session. See [Edit lists](edits.md).
 
-The client includes text prompts, streamed agent text and thoughts, reported tool activity, user
-permission requests, authentication, cancellation, disconnect, new sessions and supported session loading.
-It does not automatically attach editor buffers or diagnostics.
-Users can paste chosen context or use **Warden: Add Selection to Task Chat** to append selected
-editor text to an open task's draft without sending it. The excerpt identifies its file or the read-only proposed
-content it came from, its line range and any unsaved content. Rich context attachments and client
-tool execution are outside this scope; the only MCP server Warden passes to the agent is its own.
+### What a conversation carries
 
-Drafts belong to the task panel independently of the agent transcript. Host append/clear versions
-and acknowledged local edit revisions preserve selections across delayed messages and edits across
-new conversations. Reopened panels receive the current draft and subsequent completion acknowledgements.
-Sending from a panel that has not yet received appended context requires reviewing the updated draft first.
-A newer local edit can be sent across a delayed acknowledgement that only clears the previous draft;
-it cannot bypass unseen appended context. Sending stays unavailable until the completed transcript
-is persisted and its draft acknowledgement is settled, including when a panel is reopened mid-turn.
-New chats start with an empty composer and Warden inserts no task text into it. While a submitted
-draft is unchanged and its turn is running, the composer displays an empty input for a follow-up;
-the host retains the original draft until completion. A failed turn restores that text only if the
-user has not edited the draft. View
-moves remap the submission revision so neither a sent draft nor newer typing is lost or resurrected.
+A conversation carries text prompts, streamed replies and thoughts, the tool activity the agent
+reports, permission requests, authentication, cancellation, disconnection, new sessions and, where
+the agent supports it, session loading.
 
-Permission requests that Warden does not decline retain the agent's supplied description and choices.
-With the User or Remote User `warden.acpAutoApproveReads` policy enabled (the default), Warden
-automatically selects an offered `allow_once` for an explicit structured read of existing files inside
-the user's folder. It uses the operation kind and every reported path, never the title or option
-label. Directories, known sensitive paths, hardlinked files, symlinks that leave the folder and
-ambiguous or unverifiable requests remain interactive. See
-[permissions on the ACP channel](agent.md#permissions-on-the-acp-channel).
-Warden returns only an offered option identifier or the protocol's cancelled outcome; it never
-selects persistent approval automatically. Pending scope checks are bounded and cancel immediately
-with the turn. A late check or click cannot answer a request from an old connection, turn, panel or window.
-Long agent-provided permission labels, including commands and paths without spaces, wrap inside
-the available sidebar width. A single request reserves space for its complete choice list while
-command context scrolls separately. Short windows use a compact follow-up input without clearing
-its draft and temporarily hide session selectors that cannot change during a permission wait;
-sending and Stop Turn retain their existing behavior. Multiple or unusually large requests
-remain reachable by vertical scrolling, without clipping the authorization scope horizontally.
-Only an `allow_once` choice uses the default button style; persistent approvals remain secondary.
-Agent-provided labels, ordering, IDs and authorization scope are unchanged.
-When supplied, command, working-directory and justification fields appear as readable text before
-the choices. Commands preserve line breaks and remain scrollable rather than being cut to two lines.
-Raw request details remain available separately; presentation never changes the offered choices.
-An additional JSON string layer around a command is decoded once for display, while shell escapes
-and the original request remain available without interpretation or execution. A decoded command is
-explicitly labelled as decoded JSON, including its hover text, and the disclosure retains the original
-request. No shell unescaping or recursive decoding is applied.
+Warden attaches no editor buffer and no diagnostics by itself. The user can paste context, or use
+**Warden: Add Selection to Task Chat** to append selected editor text to a task's draft without
+sending it. The excerpt names its file, or the read-only proposed content it came from, its line
+range and whether the content is unsaved. Rich attachments and tools run by the client are out of
+scope, and the only MCP server Warden gives the agent is its own.
 
-The webview receives a finite, validated action vocabulary. Folder and session identity come from
-the host-owned view binding, not arbitrary message fields. View-state messages contain only bounded
-reading positions and profile IDs; they cannot change the binding or execute commands. Agent content
-is stored as text and rendered with safe Markdown, including lists, tables and copyable code blocks.
-Raw HTML is displayed as text; remote images are not loaded. HTTP(S) links open normally. Local
-Markdown references use a finite `open-file` action, not a URI handler: the host validates the task
-binding, resolves the real path inside the user's folder and rejects traversal, escaping symlinks,
-binary files and files over 2 MB. An accepted reference opens the user's file at the supplied line.
-Agent content cannot invoke a VS Code command or supply executable profile settings. Consecutive
-completed tools and thoughts fold into compact groups; running tools, failures and agent replies stay
-visible, and all recorded details remain accessible.
+### Drafts
+
+A draft belongs to the task's panel, independently of the transcript. The host numbers its appends
+and clears, and the panel numbers its local edits; acknowledging both keeps a selection that
+arrives during a delayed message and an edit made across a new conversation. A reopened panel
+receives the current draft and the acknowledgements that follow.
+
+A panel that has not yet received appended context must show the updated draft before it can send.
+A newer local edit may be sent across a delayed acknowledgement that only clears the previous draft,
+but it cannot skip appended context the user has not seen. Sending stays unavailable until the
+finished transcript is saved and its acknowledgement has settled, also when a panel is reopened in
+the middle of a turn.
+
+A new chat starts with an empty composer; Warden puts no task text into it. While a sent draft is
+unchanged and its turn is running, the composer shows an empty input for a follow-up and the host
+keeps the original until the turn completes. A failed turn restores that text only if the user has
+not typed since. Moving the view renumbers the pending submission, so neither a sent draft nor newer
+typing is lost or brought back.
+
+### Permission requests
+
+A request that Warden does not decline keeps the description and the choices the agent supplied.
+Warden returns only an option the agent offered or the protocol's cancelled outcome, and never
+picks a persistent approval by itself.
+
+With `warden.acpAutoApproveReads` on, which is the default, Warden picks an offered `allow_once` for
+an explicit, structured read of existing files inside the user's folder. It judges by the kind of
+operation and every reported path, never by a title or an option label. Directories, known sensitive
+paths, hard-linked files, symlinks that leave the folder and anything ambiguous stay with the user;
+see [Permissions on the ACP channel](agent.md#permissions-on-the-acp-channel). The checks are bounded
+and end with the turn. A late check or click cannot answer a request from an old connection, turn,
+panel or window.
+
+Task Chat shows a request so that its scope can be read in full:
+
+- Command, working directory and justification, when supplied, appear as text above the choices. A
+  command keeps its line breaks and scrolls instead of being cut short.
+- A command wrapped in one extra layer of JSON string is decoded once for display and labelled as
+  decoded, also in its hover text. Nothing is unescaped for a shell or decoded further, and the
+  original request stays available.
+- Long labels, including commands and paths without spaces, wrap within the sidebar. One request
+  reserves room for all its choices while the command scrolls separately; several or very large
+  requests are reached by scrolling vertically, never clipped horizontally.
+- Only an `allow_once` choice has the default button style. Labels, order, IDs and scope are the
+  agent's and are not changed.
+- In a short window the follow-up input becomes compact without losing its draft, and selectors that
+  cannot change during a permission wait are hidden. Send and Stop Turn behave as usual.
+
+### What the webview may do
+
+The webview sends a fixed, validated set of actions. Folder and session identity come from the
+binding the host holds, not from message fields. A view-state message carries only a bounded reading
+position and a profile ID; it cannot change the binding or run a command.
+
+Agent content is stored as text and rendered as safe Markdown, with lists, tables and code blocks
+that can be copied. Raw HTML is shown as text and remote images are not loaded. HTTP and HTTPS links
+open normally. A local reference is an `open-file` action, not a URI handler: the host checks the
+binding, resolves the real path inside the user's folder and refuses traversal, symlinks that leave
+the folder, binary files and files over 2 MB. An accepted reference opens the user's file at the
+given line. Agent content can neither run a VS Code command nor supply a profile.
+
+Consecutive finished tools and thoughts fold into compact groups. Running tools, failures and
+replies stay visible, and every recorded detail can still be opened.
 
 ## Session controls and updates
 
-The connection supports `session/set_config_option` and the older `session/set_mode`.
-Session creation and loading read the agent's initial selectors. When `configOptions` is present,
-including an empty array, it takes precedence over `modes`. Select options preserve agent ordering
-and grouped labels; boolean options are enabled through the corresponding initialization capability.
-Selectors can expose models, modes, reasoning levels or other agent-defined settings without
-provider-specific configuration. Only identifiers and values currently offered by the agent are accepted.
-Warden waits for the agent's confirmed state rather than changing selectors optimistically. A
-configuration change and a prompt cannot run concurrently in the same task conversation.
+### Selectors
 
-After a successful model selection, Warden saves the agent-confirmed model in the task's conversation
-record and as the default for that ACP profile in extension global state. New tasks and explicit new
-sessions inherit this default; resumed conversations restore their own saved choice. Records
-without a saved choice keep the agent's loaded model. Opening or restoring a conversation never
-changes the profile default. Profile identity includes the executable, arguments and environment
-variable names, so changing providers does not reuse an unrelated model preference; rotating credential
-values does not discard it. Only bounded configuration and value IDs are saved, with no executable
-configuration, credentials or cached model lists.
+Warden supports `session/set_config_option` and the older `session/set_mode`. It reads the agent's
+selectors when a session is created or loaded. When `configOptions` is present, even as an empty
+array, it takes precedence over `modes`. Select options keep the agent's order and group labels, and
+boolean options are enabled through the matching capability at initialization.
 
-Restoration waits for fresh session controls and only applies a saved value still offered by the
-same model selector. A model selector is a select option of category `model`, under whatever ID the
-agent advertises; an option without that category is never taken for one, whatever its ID.
-Missing selectors and removed values retain the agent's current model. A rejected restoration shows
-a notice; a timeout retires the connection because the model is uncertain. Restoration sends no prompt,
-and sending remains unavailable until it finishes. Failed, interrupted or stale selections do not
+Only identifiers and values the agent currently offers are accepted. Warden waits for the agent to
+confirm a change and never shows it in advance, and a configuration change and a prompt cannot run
+at once in one conversation. `config_option_update` replaces the whole list. Mode, command, usage and
+session-title updates are accepted between turns as well.
+
+Selectors are state of the live connection: disconnecting clears them, and restoring a session
+obtains them again before a saved model is applied. A session title the agent sets does not rename
+the task or change its binding.
+
+### The model choice
+
+After the agent confirms a model, Warden saves it in the task's conversation record and as the
+default for that profile, in the extension's global state. A new task and an explicit new session
+take the default; a resumed conversation restores its own choice. A record without a saved choice
+keeps the model the agent loaded. Opening or restoring a conversation never changes the default.
+
+A profile's identity covers its executable, its arguments and the names of its environment
+variables. Changing provider therefore does not reuse an unrelated preference, and rotating a
+credential's value does not discard one. Only bounded option and value IDs are saved, never
+executable configuration, credentials or a list of models.
+
+A model selector is a select option of category `model`, under whatever ID the agent advertises; an
+option without that category is never taken for one, whatever its ID. Restoring waits for fresh
+selectors and applies a saved value only if the same selector still offers it. A missing selector
+or a removed value leaves the agent's current model. A rejected restoration shows a notice; one that
+times out retires the connection, because the model is then unknown. Restoring sends no prompt, and
+sending stays unavailable until it has finished. A failed, interrupted or stale selection does not
 replace the saved preference. Other settings, including modes and permission choices, are not copied
 between conversations.
 
-Reasoning configuration follows the agent's actual
+### Reasoning
+
+Reasoning follows the agent's
 [session config options](https://agentclientprotocol.com/protocol/v1/session-config-options).
-`thought_level` identifies a semantic category, not a required option ID or a universal set of levels.
-Servers can advertise different IDs, named levels, budget values or no reasoning selector at all;
-uncategorized options remain usable. Warden sends the exact advertised ID and value, never translates
-them into fixed low/medium/high levels, and refreshes the complete option list after changing models.
-Agent-specific configuration outside ACP is not inferred or edited by Warden.
+`thought_level` is a category, not a required option ID or a fixed set of levels: an agent may
+advertise other IDs, named levels, budget values or no such selector. Warden sends the ID and value
+exactly as advertised, never maps them to low, medium and high, and refreshes the whole list after
+the model changes. Configuration an agent keeps outside ACP is neither guessed nor edited.
 
-Task Chat keeps mode, model and reasoning effort (`thought_level`) selectors in one composer footer
-row, in that order, followed by Send/Stop Turn. Unavailable categories are omitted; an agent with
-none of them shows its first three selectors instead. Other options are not shown. Footer selectors
-and Send/Stop Turn share one control height; labels shrink independently of their square chevrons
-and the fixed action.
-Long values truncate without wrapping the footer and retain their full names on hover. Keyboard-accessible
-picker menus open upward, stay within the viewport and show complete agent-provided names, groups and
-descriptions. Selecting a value returns focus to the message input while confirmation is pending;
-Escape closes a picker and restores its trigger focus without sending or changing the draft.
-A pending configuration change or active turn closes an open picker; confirmed agent state remains the
-source of displayed values. The **More Chat Actions** menu
-contains task and session info and **New Session**; executable profiles, setup instructions and
-process controls are absent.
-Enter sends, Shift+Enter inserts a line, and Ctrl/Command+Enter remains supported. IME composition
-never submits. Outside slash completion, Tab cycles the displayed mode selector (`mode` config option,
-otherwise `modes`) in agent order through the same `set-config` or `set-mode` action as the picker.
-The send control becomes Stop Turn during an active turn.
+### The composer footer
 
-The layout draws on VS Code's [shared chat control sizing](https://github.com/microsoft/vscode/blob/9be315fcbf470a87d94d95a04e2f916d1fae5765/src/vs/workbench/contrib/chat/browser/widget/media/chat.css)
-and [responsive picker layout](https://github.com/microsoft/vscode/blob/9be315fcbf470a87d94d95a04e2f916d1fae5765/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPickerResponsiveLayout.ts).
-Warden implements its footer with themed webview primitives and keeps provider-confirmed ACP state.
+Task Chat shows the mode, model and reasoning (`thought_level`) selectors in one row below the
+message, in that order, followed by Send or Stop Turn. It shows the first selector of each of those
+categories and no other option. Only an agent that uses none of the three categories has its first
+three selectors shown instead.
 
-`config_option_update` replaces the entire configuration list. Mode, command, usage and session-title
-updates are also accepted between turns. These controls are live connection state: disconnecting
-clears them, and restoration obtains fresh state from the agent before applying a saved model choice.
-An agent's session title does not rename the Warden task or change its binding.
+- Selectors and the action share one height. Labels shrink while their chevrons and the action keep
+  their size, and a long value is cut short with its full name on hover.
+- A picker opens upward, stays within the viewport, works from the keyboard and shows the agent's
+  full names, groups and descriptions. Choosing a value returns focus to the message while the
+  confirmation is pending. Escape closes the picker and returns focus to its trigger without
+  sending or changing the draft.
+- A pending change or a running turn closes an open picker. What is displayed is always the state
+  the agent confirmed.
+- Enter sends, Shift+Enter starts a new line, and Ctrl+Enter or Command+Enter also sends. An IME
+  composition never sends.
+- Outside slash completion, Tab moves the mode selector to its next value in the agent's order,
+  through the same action as the picker.
 
-`available_commands_update` supplies slash commands and optional input hints. There is no permanent
-command button. Typing `/` as the first message token opens a filtered list above the composer,
-without moving focus out of the input. Arrow keys change the selection; Enter or Tab completes it,
-Escape dismisses it, and Shift+Enter still inserts a newline. Composition keystrokes do not complete
-or send. Paths in prose and arguments do not open the list. Choosing a command replaces only the
-command token and retains existing arguments and other unsent text. The user still sends the prompt
-explicitly;
-Warden never executes command text as a shell command.
+**More Chat Actions** holds the task and session info and **New Session**. It holds no profile,
+setup text or process control.
 
-Agent-provided thoughts are displayed separately from replies. Usage updates show the reported context
-window and optional cumulative cost. These values describe agent reports, not local metering or
-execution state. Live notices are displayed without adding them to saved history. Context compaction
-updates keep one timeline entry per compaction ID, support replacement and streamed summaries, and
-preserve summary/error patch state in saved history. Unknown extension metadata is ignored.
+The layout follows VS Code's
+[chat control sizing](https://github.com/microsoft/vscode/blob/9be315fcbf470a87d94d95a04e2f916d1fae5765/src/vs/workbench/contrib/chat/browser/widget/media/chat.css)
+and
+[responsive picker layout](https://github.com/microsoft/vscode/blob/9be315fcbf470a87d94d95a04e2f916d1fae5765/src/vs/workbench/contrib/chat/browser/widget/input/chatInputPickerResponsiveLayout.ts),
+built from the webview's themed primitives.
 
-Tool activity also accepts the ACP v1 `terminal_output_delta` and `terminal_output` conventions:
-append bounded output chunks only when their terminal ID matches the enclosing tool call, retain
-the reported exit code or signal, and preserve the text through conversation saves and session replay.
-Status-only and content updates do not erase output. Unknown or malformed metadata is ignored.
-Reported exit codes and signals are stored as separate validated fields and shown beside the tool's
-reported status in its collapsed row. A nonzero code does not change that status, and output text is
-never parsed to invent an exit result. The generic terminal placeholder disappears when real output
-arrives; an identical sentence supplied as ordinary agent output is preserved.
-This is a passive transcript of what the agent reports; Warden provides no terminal execution or control.
-After a turn ends or saved history is restored, unfinished activities show **Outcome Unknown**
-without a running spinner. Their last reported status and output remain stored. A later turn or
-session replay can supply a final status. Cancellation does not establish process termination.
+### Slash commands
 
-The client advertises support for notices, context compaction, boolean configuration options and
-`_meta.terminal_output_delta` display updates.
-It continues to advertise no filesystem or terminal capabilities. Rich attachments,
-global agent-session management and experimental v2 APIs are outside this integration.
+`available_commands_update` supplies the agent's slash commands and their input hints. There is no
+permanent command button. Typing `/` as the first token of a message opens a filtered list above the
+composer while focus stays in the input. The arrow keys move the selection, Enter or Tab completes
+it, Escape dismisses it, and Shift+Enter still starts a new line. A composition keystroke neither
+completes nor sends, and a path in prose or in an argument does not open the list.
 
-## Ownership, cancellation and recovery
+Completing a command replaces only the command token and keeps its arguments and the rest of the
+unsent text. The user still sends the message, and Warden never runs command text in a shell.
 
-A cross-window owner claim prevents two extension hosts from opening executable connections for
-the same task. It protects connection ownership only: it is not a lock on the user's files or on
-agent tools. A claim is released only by its owner, or reclaimed after its owning process on the
-same host has exited; a live owner cannot be displaced merely because its timestamp is old.
-Another window can read saved history without taking that connection, and cannot save or archive
-the record while the claim is held.
+### Reports from the agent
 
-Confirmed task deletion closes this window's task connection first, so a late `submit` cannot reach
-the user's files, then removes the task from the saved list. Connection claims and record saves
-validate the task while holding the record's metadata lock, so a deleted task cannot receive new
-connections or prompts or recreate its conversation record. While deletion is in progress, chat
-draft and view capture still complete and executable actions are blocked. Deletion removes the
-task's edit list, its conversation record and archived sessions and, for a conversation open in
-this window, its draft and reading position. It
-leaves the user's files unchanged. External agent histories remain external.
+Thoughts are shown apart from replies. Usage updates show the reported context window and, when
+given, the cumulative cost; these are the agent's figures, not Warden's measurements. Notices are
+shown while live and are not saved. Context compaction keeps one timeline entry per compaction ID,
+accepts replacements and streamed summaries, and saves the summary or the error. Extension metadata
+Warden does not know is ignored.
 
-**Stop Turn** sends `session/cancel` and cancels pending permission requests. Warden continues to
-handle the original prompt response. Selecting a process under **Configure ACP → Agent Processes**
-closes the owned connection and its agent process; when a turn is running it asks for confirmation,
-and a pending submission is withdrawn. The list holds only this window's live processes
-(the workbench connection and task conversations), excluding retiring ones. Ending is bound to the
-listed PID, so a stale row cannot end a replacement process. Neither a cancelled response, a completed
-prompt nor an exited stdio process proves that all agent-started background commands have stopped.
-Warden does not supervise those commands or kill unrelated terminals.
-Stopping never changes the user's files, the conversation or the edit list.
+Tool activity also accepts the `_meta` conventions `terminal_output_delta` and `terminal_output`.
+An output chunk is appended only when its terminal ID matches the enclosing tool call, the reported
+exit code or signal is kept, and the text survives saving and replay. An update that carries only a
+status or content does not erase output, and malformed metadata is ignored.
 
-Session metadata and conversation records are stored outside the user's folder, under `acp/` in the
-folder's Warden data directory, and bound to the original task and profile. A reload or connection
-loss preserves the last known record and marks uncertain work accordingly. Reopening the task chat
-restores its connection; a connection failure alone does not trigger a restart loop. A prompt that
-may have reached the agent is never resent automatically.
-Record replacement remains atomic while bounded retries tolerate brief filesystem contention.
-If replacement keeps failing, the previous record is retained and the save error remains visible.
+Exit codes and signals are stored as separate, validated fields and shown beside the tool's reported
+status in its collapsed row. A nonzero code does not change that status, and output text is never
+parsed to guess a result. The generic terminal placeholder disappears when real output arrives,
+while the same sentence sent as ordinary output is kept. All of this is a transcript of what the
+agent reports; Warden runs and controls no terminal.
 
-On opening a disconnected or failed task chat, retire any failed connection and revalidate the binding
-and profile. A turn the agent has not settled, including one whose cancellation timed out, is not a
-failed connection: showing or selecting its chat leaves the process running. If the same agent supports
-`session/load`, load its saved session and treat replayed updates as display history, not tool
-execution or new prompts. Preserve the prior local record when loading fails. If loading is
-unsupported, offer **New Session** while retaining the previous record; local transcript storage is not
-a promise of restored model state. Changing agents likewise starts an explicit new conversation.
-**New Session** archives the previous record and keeps the task's edit list.
-A conversation that no prompt reached is never loaded: its session holds no context, and an agent
-need not have kept a session that received no prompt or be able to load at all. That is a
-conversation with no messages, or only user messages that were cancelled before sending or failed
-before sending (`acpSessionHasContext` in `packages/shared/src/acp.ts`, used by the host and by
-Task Chat). Opening it starts a session with `session/new` in the same record, keeping the
-transcript and draft and restoring a model chosen there; other selections made before the first
-message belong to the old session and are not carried over, and the old session is not closed.
-The saved session ID is replaced only when the new session exists. A conversation with a delivered
-or possibly delivered message, anything the agent reported or an interrupted turn is always loaded,
-and a failed load is never answered with a new session, whatever the error says: the record and its
-session ID are kept, and replacing the session is the user's **New Session**. Task Chat blocks
-sending and reconnecting only for such a conversation on an agent that cannot load.
-While the new record is saved and its temporary ownership claim is released, the panel shows
-**Starting New Session** and disables connection and sending. It becomes disconnected
-only after reset cleanup finishes, then connects automatically, so a newly visible record cannot race
-that cleanup. **New Session** remains an explicit reset, not a prerequisite for first use.
+When a turn ends or saved history is restored, an activity that never finished shows
+**Outcome Unknown** without a spinner. Its last status and output stay stored, and a later turn or a
+replay may still supply the final status. A cancellation does not establish that a process ended.
 
-Renaming a task updates the live conversation binding, persisted record and Task Chat title
-without replacing the task identity or agent session.
+At initialization a task connection announces notices, context compaction, boolean config options
+and the `_meta.terminal_output_delta` convention, and no filesystem or terminal capability. Rich
+attachments, managing the agent's sessions globally and the experimental version 2 API are out of
+scope.
+
+## Ownership, stopping and recovery
+
+### One window per task
+
+A claim that spans windows keeps two extension hosts from opening a connection for the same task. It
+covers the connection only: it is not a lock on the user's files or on the agent's tools. A claim is
+released by its owner, or taken over once the owning process on the same host has exited; an old
+timestamp alone does not displace a live owner. Another window can read the saved history without
+taking the connection, and cannot save or archive the record while the claim is held.
+
+### Deleting a task
+
+A confirmed deletion first closes this window's connection for the task, so a late `submit` cannot
+reach the user's files, and then removes the task from the saved list. Claims and record saves check
+the task while holding the record's metadata lock, so a deleted task cannot get a connection or a
+prompt, and its record cannot come back.
+
+While a deletion runs, the chat's draft and position are still captured and anything executable is
+blocked. Deleting removes the task's edit list, its conversation record and its archived sessions,
+and, for a conversation open in this window, its draft and reading position. The user's files are
+left as they are, and histories the agent keeps itself are the agent's.
+
+### Stopping
+
+**Stop Turn** sends `session/cancel` and cancels pending permission requests; Warden still handles
+the response to the original prompt. Selecting a process under **Configure ACP → Agent Processes**
+closes the connection and ends its process, after a confirmation when a turn is running, and
+withdraws a waiting submission.
+
+That list holds this window's live processes only, the workbench connection and the task
+conversations, without those already being retired. Ending is tied to the listed PID, so a stale row
+cannot end a replacement.
+
+A cancelled response, a finished prompt or an exited process does not prove that every command the
+agent started in the background has stopped. Warden does not supervise those commands and kills no
+unrelated terminal. Stopping changes neither the user's files nor the conversation nor the edit
+list.
+
+### Recovery
+
+Conversation records live outside the user's folder, under `acp/` in the folder's data directory,
+bound to their task and profile. A reload or a lost connection keeps the last record and marks
+unfinished work as uncertain. Reopening the chat restores its connection, a failed connection alone
+never starts a restart loop, and a prompt that may have reached the agent is never sent again.
+A record is replaced atomically, with a few retries for brief contention on the file; if replacing
+keeps failing, the previous record stays and the error stays visible.
+
+Opening a disconnected or failed chat retires the failed connection and checks the binding and the
+profile again. A turn the agent has not settled, including one whose cancellation timed out, is not
+a failed connection: showing its chat leaves the process running.
+
+A conversation that a prompt reached, or may have reached, is loaded with `session/load` when the
+agent supports it. The replayed updates are history to display, not tools to run or prompts to
+send. If loading fails, the record and its session ID are kept, whatever the error says, and
+replacing the session is the user's **New Session**. If the agent cannot load, Task Chat blocks
+sending and reconnecting for that conversation and offers **New Session**; a saved transcript is not
+a promise that the model remembers it. Changing agents also takes an explicit new conversation.
+
+A conversation that no prompt reached is never loaded. Its session holds no context, and an agent
+need not have kept a session that received no prompt, or be able to load at all. Such a conversation
+has no interrupted turn, and either no messages or only user messages that were cancelled or failed
+before they were sent; one with an interrupted turn is always loaded (`acpSessionHasContext` in
+`packages/shared/src/acp.ts`, used by the host and by Task Chat). Opening it starts a session with
+`session/new` in the same record. The transcript and the draft are kept and
+a model chosen there is restored; other selections made before the first message belonged to the
+old session and are not carried over. The old session is not closed, and the saved session ID is
+replaced only once the new session exists.
+
+**New Session** archives the previous record and keeps the task's edit list. While the new record is
+saved and the temporary claim is released, the panel shows **Starting New Session** with connecting
+and sending disabled. It becomes disconnected only when that cleanup has finished and then connects
+by itself, so a new record cannot race the cleanup. **New Session** is a reset the user asks for,
+never a step required before first use.
+
+Renaming a task updates the live binding, the saved record and the Task Chat title. The task's
+identity and its agent session stay the same.
 
 ## Messages API channel
 
 With `warden.agent` set to `anthropic`, new tasks call the Anthropic Messages API directly
-(`packages/vscode/src/edits/agent.ts`) with the model in `warden.anthropicModel` (default
-`claude-haiku-5-5`) and the user's own credentials from the environment. Task Chat presents the
-conversation through the same view (`packages/vscode/src/edits/api-session.ts`). There is no ACP
-profile, agent process, permission request, authentication step or session selector, and the
-workbench needs no connection before tasks can be created. The model has only the tools Warden
-supplies, listed in [Edit lists](edits.md). Stop Turn aborts the request in flight. The transcript
-is saved under `acp/` like an ACP record; the model's own context starts again after the window
-reloads.
+(`packages/vscode/src/edits/agent.ts`), with the model in `warden.anthropicModel` (default
+`claude-haiku-5-5`) and the user's own credentials from the environment. Task Chat shows the
+conversation through the same view (`packages/vscode/src/edits/api-session.ts`).
+
+There is no profile, agent process, permission request, authentication step or session selector, and
+the workbench needs no connection before a task can be created. The model has only the tools Warden
+supplies, listed in [Edit lists](edits.md). **Stop Turn** aborts the request in flight. The
+transcript is saved under `acp/` like an ACP record, and the model's own context starts again after
+the window reloads.
 
 ## Implementation and verification
 
 | Layer | Responsibility |
 | --- | --- |
-| `packages/vscode/src/acp` | Profile validation, stdio/session lifecycle, task binding, connection ownership, permission answers and external records |
+| `packages/vscode/src/acp` | Profile validation, the stdio and session lifecycle, task binding, connection ownership, permission answers and saved records |
 | `packages/vscode/src/edits` | Edit tools, their MCP server, the instructions, the Messages API agent and its Task Chat session |
 | `packages/shared/src/acp.ts` | Conversation models and validated panel actions |
-| `packages/webview/src/acp.tsx` | Task conversation, tool activity, permission choices and session controls |
-| `packages/vscode/src/workbench.ts`, `sidebar.ts` | Task list, native review of a submission and the accept or reject decision |
+| `packages/webview/src/acp.tsx` | The conversation, tool activity, permission choices and session controls |
+| `packages/vscode/src/workbench.ts`, `sidebar.ts` | The task list, native review of a submission and the decision |
 
-Tests use `test/fixtures/acp-agent.mjs`, an SDK-compatible child agent that reports updates over ACP
-and calls the MCP server it is given. They exercise capability negotiation without client tools, the
-appended instructions and their fallback, task routing, permission and cancel behavior, declined
-writes and commands, connection ownership, interruption and automatic restoration on opening. The
-packaged extension-host suite covers the shipped bridge from task creation through review to an
-accepted submission. See [ACP verification](development.md#acp-verification).
+Tests use `test/fixtures/acp-agent.mjs`, a child agent built on the SDK that reports updates over
+ACP and calls the MCP server it is given. They cover capability negotiation without client tools,
+the instructions and their fallback, task routing, permissions and cancellation, declined writes and
+commands, connection ownership, interruption and restoring on opening. The packaged extension-host
+suite covers the shipped path from creating a task through review to an accepted submission. See
+[ACP verification](development.md#acp-verification).
 
-These tests establish the implemented protocol and packaging behavior. They do not establish
-compatibility with a third-party authenticated agent or every adapter. A vendor-specific support
-claim requires a recorded test of that agent/version and its authentication, cancellation and
-session-loading behavior; no particular vendor is required to use the generic profile mechanism.
+These tests establish what Warden implements. They do not establish that a particular third-party
+agent or adapter works: such a claim needs a recorded test of that agent and version, including its
+authentication, cancellation and session loading.
 
 ## Protocol references
 

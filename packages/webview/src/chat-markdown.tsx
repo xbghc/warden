@@ -64,7 +64,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({ text, openFile }: { tex
                 {children}
               </a>
             ) : href && openFile && parseFileReference(href) ? (
-              <button className="acp-file-link" type="button" title={`Open task file: ${href}`} onClick={() => openFile(href)}>
+              <button className="acp-file-link" type="button" title={`Open file: ${href}`} onClick={() => openFile(href)}>
                 {children}
               </button>
             ) : (

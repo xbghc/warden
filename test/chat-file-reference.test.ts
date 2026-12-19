@@ -3,7 +3,7 @@ import path from 'node:path';
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseAcpAction, parseFileReference } from '@warden/shared';
-import { readWorkspaceReference } from '../packages/vscode/src/acp/file-reference.js';
+import { readFolderReference } from '../packages/vscode/src/acp/file-reference.js';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -31,16 +31,16 @@ describe('task chat file references', () => {
     await mkdir(workspace);
     await writeFile(path.join(workspace, 'a b.ts'), 'first\nsecond\n');
     await writeFile(path.join(root, 'outside.txt'), 'outside');
-    expect(await readWorkspaceReference(workspace, './a%20b.ts#L2C3')).toMatchObject({ path: 'a b.ts', line: 2, column: 3, content: 'first\nsecond\n' });
-    expect(await readWorkspaceReference(workspace, `${path.join(workspace, 'a b.ts')}:2`)).toMatchObject({ line: 2 });
+    expect(await readFolderReference(workspace, './a%20b.ts#L2C3')).toMatchObject({ path: 'a b.ts', line: 2, column: 3, content: 'first\nsecond\n' });
+    expect(await readFolderReference(workspace, `${path.join(workspace, 'a b.ts')}:2`)).toMatchObject({ line: 2 });
     expect(parseFileReference('README.md:12')).toEqual({ path: 'README.md', line: 12 });
-    await expect(readWorkspaceReference(workspace, '../outside.txt')).rejects.toThrow('inside the project folder');
-    await expect(readWorkspaceReference(workspace, '%2e%2e/outside.txt')).rejects.toThrow('inside the project folder');
+    await expect(readFolderReference(workspace, '../outside.txt')).rejects.toThrow('inside the project folder');
+    await expect(readFolderReference(workspace, '%2e%2e/outside.txt')).rejects.toThrow('inside the project folder');
     await writeFile(path.join(workspace, 'binary'), Buffer.from([0, 255]));
-    await expect(readWorkspaceReference(workspace, 'binary')).rejects.toThrow('binary');
+    await expect(readFolderReference(workspace, 'binary')).rejects.toThrow('binary');
     await writeFile(path.join(workspace, 'large'), Buffer.alloc(2_000_001, 65));
-    await expect(readWorkspaceReference(workspace, 'large')).rejects.toThrow('2 MB');
+    await expect(readFolderReference(workspace, 'large')).rejects.toThrow('2 MB');
     await symlink(root, path.join(workspace, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
-    await expect(readWorkspaceReference(workspace, 'escape/outside.txt')).rejects.toThrow('inside the project folder');
+    await expect(readFolderReference(workspace, 'escape/outside.txt')).rejects.toThrow('inside the project folder');
   });
 });

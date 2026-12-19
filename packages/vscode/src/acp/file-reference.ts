@@ -2,10 +2,10 @@ import path from 'node:path';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { parseFileReference } from '@warden/shared';
 
-/** Agent links can reveal saved files in this task only, never invoke URI handlers. */
-export async function readWorkspaceReference(workspace: string, reference: string) {
+/** Agent links can reveal saved files in the user's folder only, never invoke URI handlers. */
+export async function readFolderReference(workspace: string, reference: string) {
   const parsed = parseFileReference(reference);
-  if (!parsed) throw new Error('Invalid workspace file reference.');
+  if (!parsed) throw new Error('Invalid file reference.');
   const root = await realpath(workspace);
   const candidate = path.resolve(workspace, parsed.path);
   const within = (file: string, base = root) => {

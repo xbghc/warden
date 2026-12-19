@@ -1,4 +1,4 @@
-/** Parse display-only file references. Resolution and workspace containment belong to the host. */
+/** Parse display-only file references. Resolving them and keeping them inside the user's folder belong to the host. */
 export function parseFileReference(reference: string): { path: string; line?: number; column?: number } | undefined {
   if (!reference || reference.length > 16000) return undefined;
   let value: string;

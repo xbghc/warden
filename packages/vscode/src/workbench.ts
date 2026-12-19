@@ -10,7 +10,7 @@ import { DiagnosticLog, findTodos } from '@warden/shared';
 import type { AcpBinding, Task } from '@warden/shared';
 import { AcpConversations } from './acp/conversations.js';
 import { acpDiagnosticSecrets, acpErrorDiagnostic } from './acp/diagnostics.js';
-import { readWorkspaceReference } from './acp/file-reference.js';
+import { readFolderReference } from './acp/file-reference.js';
 import { AcpAgentSetup } from './acp/setup.js';
 import { Documents } from './documents.js';
 import { previewEdits, readEditList } from './edits/preview.js';
@@ -84,9 +84,6 @@ export class Workbench {
       (binding, reference) => this.openReference(binding, reference),
       () => this.render(),
       (error) => this.log.write('error', 'conversation.failed', { diagnostic: acpErrorDiagnostic(error) }),
-      async () => {
-        await vscode.commands.executeCommand('warden.configureAgents');
-      },
       (profile, message) => this.agentSetup.readiness.unavailable(profile, message),
       () => {
         const readiness = this.agentSetup.readiness.snapshot();
@@ -593,7 +590,7 @@ export class Workbench {
 
   /** File links in Task Chat open the user's own file; they never invoke URI handlers. */
   private async openReference(binding: AcpBinding, reference: string) {
-    const file = await readWorkspaceReference(binding.repository, reference);
+    const file = await readFolderReference(binding.repository, reference);
     const line = (file.line ?? 1) - 1;
     const column = (file.column ?? 1) - 1;
     await vscode.window.showTextDocument(vscode.Uri.file(path.join(binding.repository, file.path)), {

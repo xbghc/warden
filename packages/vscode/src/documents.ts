@@ -47,7 +47,7 @@ export class Documents implements vscode.TextDocumentContentProvider {
   }
   /**
    * Snapshots persist only so restored editors keep their exact review content. At startup, files
-   * that no open tab references are removed, so copies of repository content do not accumulate.
+   * that no open tab references are removed, so copies of the user's files do not accumulate.
    */
   async prune() {
     const live = new Set(this.contents.keys());

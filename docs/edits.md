@@ -44,16 +44,17 @@ awaited call with no timeout. Accepting a submission ends the loop without anoth
 `ApiSession` presents this agent to Task Chat in the same shape as an ACP session, and
 `scripts/edit-agent.ts` runs it from a terminal.
 
-**ACP.** ACP agents own their tools, and the protocol lets a client add tools only as MCP servers
+**ACP.** An ACP agent owns its tools, and the protocol lets a client add tools only as MCP servers
 named in `session/new`. `EditToolServer` listens on a local socket inside a directory private to
 the user (a randomly named pipe on Windows) and offers the agent a stdio MCP entry that relays
-bytes to that socket. `AcpSessionOptions.tools` passes the entry and the edit instructions to a
-session. Warden
-answers the agent's permission requests for edits, deletions, moves and commands with the offered
-one-time rejection, or cancels them when none is offered. That stops an agent which asks before
-writing. It does not stop one configured to write without asking, so the agent's own read-only
-mode still has to be selected. How long an agent waits for an MCP tool result is also the agent's
-setting, and a pending `submit` can time out there unless that limit is raised.
+bytes to that socket. `AcpSessionOptions.tools` passes the entry and the instructions to a session.
+
+Warden answers the agent's permission requests for edits, deletions, moves and commands with the
+one-time rejection the agent offers, or cancels them when it offers none. That stops an agent that
+asks before writing. It does not stop one configured to write without asking, so the agent's
+read-only or ask-first mode still has to be selected. How long an agent waits for an MCP tool
+result is the agent's setting too: a waiting `submit` can time out there unless that limit is
+raised.
 
 Paths are relative to the user's folder. Paths that leave it, pass through a symlink that leaves
 it, or name Git metadata are refused. The list is saved after every change and validated when

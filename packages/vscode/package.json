@@ -1,7 +1,7 @@
 {
   "name": "warden",
   "displayName": "Warden Big Edit",
-  "description": "Give an agent a task, review the edits it proposes as native diffs, and apply them only when you accept.",
+  "description": "Stay in control of what an agent changes: it proposes edits, you review them as native diffs, and nothing is written until you accept.",
   "version": "1.1.2",
   "publisher": "xbghc",
   "license": "MIT",
@@ -332,7 +332,7 @@
           "type": "boolean",
           "default": true,
           "scope": "machine",
-          "markdownDescription": "Automatically approve explicit ACP reads of existing files in the workspace folder. Directory reads, known credential files and ambiguous requests still require a choice. Uses only the agent's allow-once option; agent sandbox policies still apply. Configure in User or Remote User settings."
+          "markdownDescription": "Automatically approve explicit ACP reads of existing files in the workspace folder. Directory reads, known credential files and ambiguous requests still require a choice. Warden picks only the agent's allow-once option, and the agent's own restrictions still apply. Configure in User or Remote User settings."
         },
         "warden.acpAgents": {
           "type": [

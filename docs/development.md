@@ -184,7 +184,8 @@ callbacks or Warden-run agent commands would test an unsupported architecture.
 
 `test/acp.test.ts` covers protocol initialization with no client filesystem/terminal capabilities,
 streamed updates, permission answers, cancellation, explicit authentication, session loading and its
-failures, a new session for a conversation that no prompt reached, stale task bindings and cross-window connection ownership. Instruction coverage includes
+failures, a new session for a conversation that no prompt reached, stale task bindings and
+cross-window connection ownership. Instruction coverage includes
 the appended system prompt on creation and restoration, the visible ordinary-message fallback,
 renegotiation on reconnect, a task replaced during session setup or persistence, and interrupted
 prompts that are not resent. Automatic read approvals cover explicit files in the user's folder,
@@ -201,8 +202,8 @@ timed-out restoration, a task replaced during selection and disconnection during
 The other files each cover one module: `acp-readiness` (the workbench connection: kept alive without
 a prompt, missing executable, authentication, cancelled and replaced attempts, unexpected exit),
 `acp-storage` (records, archives, atomic replacement and owner claims), `acp-profiles` (profile
-parsing and the bundled example), `agent-menu` (the Configure ACP rows of each state), `acp-draft` (draft synchronization), `acp-diagnostics`
-(redaction and bounds), `acp-model-preferences`, `acp-tool-output` (terminal output and exit codes)
+parsing and the bundled example), `agent-menu` (the Configure ACP rows of each state), `acp-draft`
+(draft synchronization), `acp-diagnostics` (redaction and bounds), `acp-model-preferences`, `acp-tool-output` (terminal output and exit codes)
 and `chat-file-reference` (file links).
 
 `test/edit-tools.test.ts` covers the edit tools end to end: the MCP server reached by the fixture
@@ -296,9 +297,16 @@ arbitrary VS Code command bridge.
 
 ## Release
 
-Release only when explicitly requested. Change `packages/vscode/package.json`, update installation
-examples, run `pnpm check:release`, commit `Release X.Y.Z`, tag `vX.Y.Z`, and push main and the tag.
-Follow exact-commit CI and Marketplace publication to completion. The private root workspace does not
-publish to npm. The tag starts `.github/workflows/publish.yml`, which runs the entire CI workflow,
-downloads the VSIX that passed it and publishes that file through the existing Entra federation.
-Never publish locally.
+Release only when explicitly requested. The extension manifest holds the version; the repository
+root is a private workspace that publishes nothing to npm.
+
+1. Change the version in `packages/vscode/package.json` and in the installation example of
+   `README.md`.
+2. Run `pnpm check:release`, which validates the release metadata.
+3. Commit `Release X.Y.Z`, tag `vX.Y.Z`, and push `main` and the tag.
+4. Follow CI for that commit and the Marketplace publication to completion.
+
+Only a `vX.Y.Z` tag publishes `xbghc.warden`. The tag starts `.github/workflows/publish.yml`, which
+runs the whole CI workflow, downloads the VSIX that passed it and publishes that file through the
+`vscode-marketplace` Entra federated identity. A manual run of the workflow only checks that
+Marketplace authentication works. Never publish from a local machine.

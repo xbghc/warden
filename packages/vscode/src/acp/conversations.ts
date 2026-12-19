@@ -8,7 +8,7 @@ import { DiagnosticLog, diagnosticError, parseAcpAction } from '@warden/shared';
 import type { AcpAction, AcpBinding, AcpConfiguration, AcpModel, AcpStatus, AcpViewState } from '@warden/shared';
 import type { AcpProfile, AgentProcessInfo } from './contracts.js';
 import { resolveAcpBinding, validateAcpBinding } from './binding.js';
-import { autoApproveRepositoryReads, readAcpProfiles } from './setup.js';
+import { autoApproveFolderReads, readAcpProfiles } from './setup.js';
 import { AcpSession } from './session.js';
 import { AcpSessionStorage } from './storage.js';
 import { AcpModelPreferences } from './model-preferences.js';
@@ -82,7 +82,7 @@ export interface TaskAgentProcess extends AgentProcessInfo {
   status: AcpStatus;
 }
 
-/** Conversation routing never depends on the workbench's currently selected repository. */
+/** Conversation routing never depends on what the workbench has selected. */
 export class AcpConversations {
   private readonly entries = new Map<string, Conversation>();
   private readonly opening = new Map<string, Promise<Conversation>>();
@@ -101,7 +101,6 @@ export class AcpConversations {
     private readonly openFile: (binding: AcpBinding, reference: string) => Promise<void>,
     private readonly changed: () => void,
     private readonly report: (error: unknown) => void,
-    private readonly configureAgents: () => Promise<void>,
     private readonly connectionFailed: (profile: AcpProfile, message: string) => void,
     private readonly defaultProfileId: () => string | undefined,
     private readonly log = new DiagnosticLog(),
@@ -266,7 +265,7 @@ export class AcpConversations {
         validate,
         tools: { instructions: EDIT_INSTRUCTIONS, mcpServers: [tools.descriptor()], turnStarted },
         // The user's folder is the only place the agent works; its files may be read without asking.
-        readRoots: async () => (autoApproveRepositoryReads() ? [{ path: repository, identity: binding.identity }] : []),
+        readRoots: async () => (autoApproveFolderReads() ? [{ path: repository, identity: binding.identity }] : []),
         changed,
         connectionFailed: this.connectionFailed,
         log: this.log,
@@ -297,7 +296,7 @@ export class AcpConversations {
           try {
             binding = await resolveAcpBinding(previous.store, taskId);
           } catch (error) {
-            // A missing or busy checkout must not hide an existing connection's stop controls.
+            // A task that cannot be resolved right now must not hide an existing connection's stop controls.
             previous.error = error instanceof Error ? error.message : String(error);
             return previous;
           }
@@ -309,7 +308,7 @@ export class AcpConversations {
               'This task was replaced. End the original agent process with Warden: Configure ACP › Agent Processes, then reopen the task conversation.';
             return previous;
           }
-          // Old transcripts remain under their original allocation identity.
+          // Old transcripts stay with the identity of the task they were written for.
           await this.release(previous);
           await previous.session.close();
           await previous.tools?.close();
@@ -331,7 +330,7 @@ export class AcpConversations {
     return entry;
   }
 
-  /** Live task agent processes in this window, across every repository with an open conversation. */
+  /** Live task agent processes in this window, across every open conversation. */
   processes(): TaskAgentProcess[] {
     return [...this.entries.values()].flatMap((entry) => {
       const process = entry.session.process();
@@ -735,10 +734,6 @@ export class AcpConversations {
       entry.draft.update(action);
       this.saveDraft(entry);
       this.render(entry);
-      return;
-    }
-    if (action.type === 'configure') {
-      await this.configureAgents();
       return;
     }
     if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace first.');

@@ -7,7 +7,6 @@ const actions: AcpAction[] = [
   { type: 'connect', profileId: 'local-agent', resume: true },
   { type: 'cancel' },
   { type: 'new' },
-  { type: 'configure' },
   { type: 'open-file', reference: 'src/example.ts#L12' },
   { type: 'open-sidebar' },
   { type: 'view-ready' },

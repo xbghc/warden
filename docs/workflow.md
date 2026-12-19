@@ -1,8 +1,13 @@
 # Workflow
 
-Warden is an enhanced completion tool, not an autonomous coding agent. The user describes a small
-change, an agent proposes edits, and the user's files change only when the user accepts them.
-The design assumes a small, fast model: the agent reads and proposes, and does nothing else.
+Warden keeps the user in control of what an agent changes. The user describes a change, an agent
+proposes edits, and the user's files change only when the user accepts them. The agent reads and
+proposes, and does nothing else.
+
+Two things follow from an agent that never writes. The user decides on every change before it
+exists in a file, instead of undoing it afterwards. And tasks do not disturb each other or the
+user's own work, so several can be in progress in one folder at once, with no worktree or copy.
+Warden is not an autonomous coding agent: it runs nothing and finishes nothing on its own.
 
 ## Responsibilities
 
@@ -30,20 +35,26 @@ The design assumes a small, fast model: the agent reads and proposes, and does n
      the task is finished and its agent session is closed. If any does not, it writes nothing and
      tells the agent which edit cannot be applied; the loop returns to step 2.
 
-Tasks are independent. Their order is the user's own arrangement and schedules nothing. Two tasks
-may propose changes to the same file; whichever is accepted second is matched against the file as
-the first left it, and fails cleanly if its text is gone.
+Tasks are independent, and their order is the user's own arrangement: it schedules nothing. Two
+tasks may propose changes to the same file. Whichever is accepted second is matched against the file
+as the first left it, and is not applied if its text is gone. Matching compares text, not meaning:
+an edit whose text is still there is applied even when an earlier acceptance changed what it means,
+so the user's review is the only check on that.
 
 ## Boundaries
 
-- Edits are exact text replacements and whole new files. Deleting or renaming files is not part of
-  an edit list.
-- There is no three-way merge and no conflict marker. An edit either matches exactly once or the
-  whole submission is not applied.
-- Acceptance is all or nothing per submission. Edit records are stored individually, so a later
-  per-edit decision needs no storage change.
-- A finished task accepts no further messages. Follow-up work is a new task.
-- Warden does not run tests, builds or Git commands. An accepted submission is ordinary unsaved-to-Git
-  working-tree content that the user checks and commits.
-- On the ACP channel Warden can decline what an agent asks permission for, but cannot stop an agent
+- An edit replaces exact text, or adds a whole new file. An edit list cannot delete or rename a
+  file.
+- There is no three-way merge and there are no conflict markers. Either every edit matches exactly
+  once, or nothing of the submission is applied.
+- A decision covers a whole submission. Edits are stored one by one, so deciding on single edits
+  later would need no change to what is stored.
+- A finished task takes no further messages. Follow-up work is a new task.
+- Several tasks progress at once only on the checked-out branch. A task of another branch waits
+  until that branch is checked out or the task is moved to the current one.
+- Warden runs no test, build or Git command. Accepted edits are ordinary changes in the working
+  tree, which the user checks and commits.
+- The agent cannot verify its own proposal by running it. Whatever the user finds goes back as a
+  rejection comment.
+- On the ACP channel Warden declines what an agent asks permission for, but cannot stop an agent
   configured to write without asking. See [Working with agents](agent.md).

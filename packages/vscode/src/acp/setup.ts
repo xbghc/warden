@@ -16,9 +16,9 @@ export function readAcpProfiles() {
   return parseAcpProfiles(profileValue());
 }
 
-export function autoApproveRepositoryReads() {
+export function autoApproveFolderReads() {
   const inspected = vscode.workspace.getConfiguration('warden').inspect<boolean>('acpAutoApproveReads');
-  // Repository content cannot enable approvals that the User or Remote User profile disabled.
+  // A folder's own settings cannot enable approvals that the User or Remote User profile disabled.
   return (inspected?.globalValue ?? inspected?.defaultValue) === true;
 }
 

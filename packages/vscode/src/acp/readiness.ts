@@ -33,7 +33,7 @@ class ConnectionTimeout extends Error {
   override name = 'TimeoutError';
 }
 
-/** The workbench owns this live ACP connection; task conversations keep their own workspace-bound connections. */
+/** The workbench owns this live ACP connection; task conversations keep their own connections. */
 export class AcpReadinessCheck {
   private state: AcpReadiness = { status: 'unchecked' };
   private profile?: AcpProfile;

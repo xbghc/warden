@@ -238,7 +238,7 @@ export function AcpApp({ model, send: dispatch }: Props) {
       if (!timer.current && (savedDraft.current.version !== draftVersion.current || savedDraft.current.revision !== draftRevision.current)) scheduleDraft();
     }
     if (pending) {
-      // Agents without system prompts receive visible workspace context appended to the stored text.
+      // Agents without system prompts receive Warden's instructions as visible text appended to the stored text.
       const sent = record.messages.find((item) => item.role === 'user' && !pending.messageIds.has(item.id) && item.text.startsWith(pending.text));
       if (model.error || (!busy && record.interrupted)) {
         setPending(undefined);
@@ -354,7 +354,7 @@ export function AcpApp({ model, send: dispatch }: Props) {
           )}
         </header>
 
-        {!availableProfile && <p className="notice">Check the agent connection in the Warden workbench to continue.</p>}
+        {!availableProfile && <p className="notice">Connect an agent with Warden: Configure ACP to continue.</p>}
         {needsRestore && (
           <p className="notice">
             {cannotRestore
@@ -364,7 +364,7 @@ export function AcpApp({ model, send: dispatch }: Props) {
         )}
         {record.interrupted && !busy && (
           <p className="notice">
-            The previous turn was interrupted. Existing file changes are preserved. Review the conversation and task diff before continuing.
+            The previous turn was interrupted and may be incomplete. Read the conversation before continuing; Warden sends nothing again by itself.
           </p>
         )}
         {!!controls?.notices.length && (
@@ -801,7 +801,7 @@ const Message = memo(
               </span>
             </summary>
             <div className="acp-tool-detail">
-              {unknown && <p className="muted">The agent did not report a final outcome. Its command may still be running.</p>}
+              {unknown && <p className="muted">The agent did not report how this ended. What it started may still be running.</p>}
               <pre className="acp-message-text">{body.join('\n') || title}</pre>
               <CopyText text={message.text} label="Copy Activity" />
             </div>

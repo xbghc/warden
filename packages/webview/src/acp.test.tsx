@@ -52,4 +52,14 @@ describe('Task Chat for a disconnected conversation', () => {
     expect(loadable).not.toContain(unsupported);
     expect(loadable).toMatch(reconnectEnabled);
   });
+
+  // The turn may have been interrupted after an accepted submission was written, so the notice
+  // must not say what happened to the edit list or to the user's files.
+  it('reports an interrupted turn without claiming what was or was not applied', () => {
+    const base = model([answered], true);
+    const html = renderToStaticMarkup(<AcpApp model={{ ...base, record: { ...base.record, interrupted: true } }} send={() => {}} />);
+    const notice = /<p class="notice">(The previous turn was interrupted[^<]*)<\/p>/.exec(html)?.[1];
+    expect(notice).toBeDefined();
+    expect(notice).not.toMatch(/appl|edit list|file/i);
+  });
 });

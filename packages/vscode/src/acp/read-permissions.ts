@@ -14,7 +14,7 @@ const validPath = (value: unknown): value is string =>
   !Array.from(value).some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127);
 
 /** Only structured file reads qualify. Tool titles and permission labels are not authority. */
-export function repositoryReadRequest(request: RequestPermissionRequest, workspace: string) {
+export function folderReadRequest(request: RequestPermissionRequest, workspace: string) {
   const tool = request.toolCall;
   const choices = request.options.filter((option) => option.kind === 'allow_once');
   // Terminal output marks a command, whatever kind the agent reported for it.
@@ -75,7 +75,7 @@ async function observe(paths: string[], roots: ReadRoot[]) {
   return JSON.stringify([roots, observations]);
 }
 
-export async function approveRepositoryRead(paths: string[], roots: () => Promise<ReadRoot[]>, validate: () => Promise<void>) {
+export async function approveFolderRead(paths: string[], roots: () => Promise<ReadRoot[]>, validate: () => Promise<void>) {
   const before = await observe(paths, await roots());
   if (!before) return false;
   await validate();
