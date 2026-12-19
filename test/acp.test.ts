@@ -59,7 +59,7 @@ async function fixture(name = 'task', mode = 'normal', timeoutMs = 15_000) {
   await writeFile(path.join(workspace, 'context.txt'), `${name} context\n`);
   const file = path.join(directory, `${name}.wire`);
   const binding: AcpBinding = {
-    repository: workspace,
+    folder: workspace,
     taskId: name,
     title: name,
     identity: `allocation-${name}`,
@@ -321,7 +321,7 @@ describe('ACP subprocess conversations', () => {
     expect((await journal(f.file)).filter((row) => row.method === 'session/prompt')).toHaveLength(1);
   });
 
-  it('approves explicit source reads once across repository directories without showing a permission prompt', async () => {
+  it('approves explicit source reads once across several read roots without showing a permission prompt', async () => {
     const f = await fixture();
     const other = await fixture('other');
     const preview = await fixture('preview');
@@ -397,7 +397,7 @@ describe('ACP subprocess conversations', () => {
     expect(f.diagnostics.some((row) => row.event === 'acp.permission.auto_read')).toBe(false);
   });
 
-  it('rejects foreign-session reads before inspecting repository scope', async () => {
+  it('rejects foreign-session reads before inspecting the folder', async () => {
     const f = await fixture();
     f.readRoots.mockResolvedValue([{ path: f.workspace, identity: 'task' }]);
     await f.session.connect(f.profile, { resume: false });

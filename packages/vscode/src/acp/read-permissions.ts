@@ -14,7 +14,7 @@ const validPath = (value: unknown): value is string =>
   !Array.from(value).some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127);
 
 /** Only structured file reads qualify. Tool titles and permission labels are not authority. */
-export function folderReadRequest(request: RequestPermissionRequest, workspace: string) {
+export function folderReadRequest(request: RequestPermissionRequest, folder: string) {
   const tool = request.toolCall;
   const choices = request.options.filter((option) => option.kind === 'allow_once');
   // Terminal output marks a command, whatever kind the agent reported for it.
@@ -31,7 +31,7 @@ export function folderReadRequest(request: RequestPermissionRequest, workspace: 
     if (!object(tool.rawInput)) return;
     for (const [key, value] of Object.entries(tool.rawInput)) {
       if (pathKeys.has(key)) {
-        if (!validPath(value) || !paths.includes(path.resolve(workspace, value))) return;
+        if (!validPath(value) || !paths.includes(path.resolve(folder, value))) return;
       } else if (!rangeKeys.has(key) || !Number.isSafeInteger(value) || (value as number) < 0) return;
     }
   }

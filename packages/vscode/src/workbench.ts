@@ -93,7 +93,7 @@ export class Workbench {
       // The zero-argument client reads the user's own Anthropic credentials from the environment.
       () => new Anthropic(),
       () => void this.refresh(),
-      (_repository, taskId) => this.elsewhere(this.tasks.find((task) => task.id === taskId)),
+      (_folder, taskId) => this.elsewhere(this.tasks.find((task) => task.id === taskId)),
     );
     this.sidebar = new Sidebar(
       () => this.state(),
@@ -192,7 +192,7 @@ export class Workbench {
     // A submission of another branch's task keeps waiting, but is offered for a decision only on its branch.
     const here = new Set(this.tasks.filter((task) => onBranch(task, this.branch)).map((task) => task.id));
     const reviewing = folder
-      ? this.conversations.reviews().flatMap((row) => (row.binding.repository === folder && here.has(row.binding.taskId) ? [row.binding.taskId] : []))
+      ? this.conversations.reviews().flatMap((row) => (row.binding.folder === folder && here.has(row.binding.taskId) ? [row.binding.taskId] : []))
       : [];
     const activity: Record<string, string> = {};
     for (const task of this.tasks) {
@@ -543,14 +543,13 @@ export class Workbench {
   /** Left is the user's file as it is now; right is a read-only snapshot of what accepting would write. */
   private async openDiff(node?: Node) {
     if (node?.kind !== 'file') return;
-    const folder = this.requireStore().folder;
     const file = (await this.preview(node.task)).files.find((row) => row.path === node.path);
     if (!file) throw new Error('This file is no longer part of the submitted edits.');
     if (file.proposed === undefined)
       throw new Error('These edits no longer match your files. Reject them so the agent can redo them against the current content.');
     const name = path.posix.basename(file.path);
-    const left = file.original === undefined ? await this.documents.add(name, '', folder, file.path) : vscode.Uri.file(file.absolute);
-    const right = await this.documents.add(name, file.proposed, folder, file.path);
+    const left = file.original === undefined ? await this.documents.add(name, '', file.path) : vscode.Uri.file(file.absolute);
+    const right = await this.documents.add(name, file.proposed, file.path);
     await vscode.commands.executeCommand('vscode.diff', left, right, `${file.path} (${node.task.title})`, { preview: true });
   }
 
@@ -590,10 +589,10 @@ export class Workbench {
 
   /** File links in Task Chat open the user's own file; they never invoke URI handlers. */
   private async openReference(binding: AcpBinding, reference: string) {
-    const file = await readFolderReference(binding.repository, reference);
+    const file = await readFolderReference(binding.folder, reference);
     const line = (file.line ?? 1) - 1;
     const column = (file.column ?? 1) - 1;
-    await vscode.window.showTextDocument(vscode.Uri.file(path.join(binding.repository, file.path)), {
+    await vscode.window.showTextDocument(vscode.Uri.file(path.join(binding.folder, file.path)), {
       preview: true,
       selection: new vscode.Range(line, column, line, column),
     });
@@ -647,7 +646,7 @@ export class Workbench {
       const detail = 'The current turn stops and a pending submission is withdrawn. The conversation and proposed edits are kept.';
       if (!(await this.confirm(`End the agent for “${binding.title}”?`, detail, end)) || !live()) return;
     }
-    await this.conversations.endProcess(binding.repository, binding.taskId, pid);
+    await this.conversations.endProcess(binding.folder, binding.taskId, pid);
   }
 
   async close() {

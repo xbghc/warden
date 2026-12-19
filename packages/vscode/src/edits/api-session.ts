@@ -92,7 +92,7 @@ export class ApiSession {
     this.agent ??= new EditAgent({
       client: this.options.client(),
       model: this.options.model,
-      root: this.options.binding.repository,
+      root: this.options.binding.folder,
       session: this.options.edits,
       log: this.options.log,
       onText: (delta) => this.append('agent', delta),

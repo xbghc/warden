@@ -39,7 +39,7 @@ commands without asking, so the agent's read-only or ask-first mode still has to
 
 ### The binding
 
-A binding is `{ repository, taskId, title, identity }` (`packages/shared/src/acp.ts`): the user's
+A binding is `{ folder, taskId, title, identity }` (`packages/shared/src/acp.ts`): the user's
 folder, the task, its title and a hash of the folder, the task ID and its creation time. Creating
 and loading a session, sending a prompt, answering a permission and saving a record all check the
 binding against the saved task list first. A deleted task therefore cannot become ready or receive a
@@ -84,8 +84,8 @@ was created with. The rest of this section applies to `acp`.
 `warden.acpAgents` maps stable agent names to `{ command, args?, env?, label?, type? }`, the shape
 of a custom stdio entry inside `agent_servers` in Zed and JetBrains. A name identifies saved
 conversations, `label` overrides what is displayed, and Zed's `type: "custom"` is accepted. Other
-fields of those clients are rejected rather than ignored. An array of
-`{ id, label, command, args, env? }` is also read, with each `id` identifying saved conversations.
+fields of those clients are rejected rather than ignored, and so is any value that is not an object
+of named agents.
 
 Profiles come only from User settings, or Remote User settings when the extension runs in SSH, WSL
 or a container. The command and its arguments are started directly, without a shell, on the
@@ -258,6 +258,11 @@ typing is lost or brought back.
 A request that Warden does not decline keeps the description and the choices the agent supplied.
 Warden returns only an option the agent offered or the protocol's cancelled outcome, and never
 picks a persistent approval by itself.
+
+Declining goes by the kind the agent reports and by diff or terminal content in the tool call. A
+request to run a command that arrives with another kind, or with none, and without such content is
+therefore not declined. It reaches the user, and Task Chat shows the command it carries so that the
+user can reject it there.
 
 With `warden.acpAutoApproveReads` on, which is the default, Warden picks an offered `allow_once` for
 an explicit, structured read of existing files inside the user's folder. It judges by the kind of

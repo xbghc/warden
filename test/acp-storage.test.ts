@@ -16,12 +16,12 @@ beforeEach(async () => {
   root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'warden-acp-storage-')));
   directory = path.join(root, 'data', 'acp');
   binding = {
-    repository: path.join(root, 'project'),
+    folder: path.join(root, 'project'),
     taskId: 'task-one',
     title: 'Task one',
     identity: 'checkout-one',
   };
-  await mkdir(binding.repository);
+  await mkdir(binding.folder);
 });
 
 afterEach(async () => {
@@ -60,10 +60,12 @@ describe('external ACP session storage', () => {
     const current = conversation();
     await storage.save(current);
     const saved = JSON.parse(await readFile(storage.file, 'utf8'));
-    expect(Object.keys(saved.binding).sort()).toEqual(['identity', 'repository', 'taskId', 'title']);
+    expect(Object.keys(saved.binding).sort()).toEqual(['folder', 'identity', 'taskId', 'title']);
     expect(await storage.load()).toEqual(current);
-    await writeFile(storage.file, JSON.stringify({ ...current, binding: current.binding }));
-    expect(await storage.load()).toEqual(current);
+    // A record written before the field was renamed is not converted; it is kept and reported.
+    const { folder, ...rest } = current.binding;
+    await writeFile(storage.file, JSON.stringify({ ...current, binding: { ...rest, repository: folder } }));
+    await expect(storage.load()).rejects.toThrow('The original file has been preserved');
     await writeFile(storage.file, JSON.stringify({ ...current, binding: { ...current.binding, identity: 'replaced' } }));
     await expect(storage.load()).rejects.toThrow('The original file has been preserved');
   });
@@ -139,7 +141,7 @@ describe('external ACP session storage', () => {
     const record = conversation();
     await storage.save(record);
     expect(await new AcpSessionStorage(directory, binding).load()).toEqual(record);
-    expect(await readdir(binding.repository)).toEqual([]);
+    expect(await readdir(binding.folder)).toEqual([]);
     expect((await readdir(directory)).filter((name) => !name.endsWith('.metadata.lock'))).toEqual([path.basename(storage.file)]);
   });
 
@@ -410,13 +412,13 @@ describe('external ACP session storage', () => {
   });
 
   it('refuses storage inside code roots and archive directory redirection', async () => {
-    expect(() => new AcpSessionStorage(path.join(binding.repository, 'acp'), binding)).toThrow("outside the user's folder");
+    expect(() => new AcpSessionStorage(path.join(binding.folder, 'acp'), binding)).toThrow("outside the user's folder");
     const storage = new AcpSessionStorage(directory, binding);
     const record = conversation();
     await storage.save(record);
-    await symlink(binding.repository, path.join(directory, 'archives'), process.platform === 'win32' ? 'junction' : 'dir');
+    await symlink(binding.folder, path.join(directory, 'archives'), process.platform === 'win32' ? 'junction' : 'dir');
     await expect(storage.archive(record)).rejects.toThrow('redirected');
-    expect(await readdir(binding.repository)).toEqual([]);
+    expect(await readdir(binding.folder)).toEqual([]);
     expect(await storage.load()).toEqual(record);
   });
 });

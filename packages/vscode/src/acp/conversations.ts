@@ -110,7 +110,7 @@ export class AcpConversations {
     /** The saved task list changed outside a workbench command. */
     private readonly taskChanged: () => void = () => {},
     /** Why a task cannot take a message now, if it cannot. */
-    private readonly blocked: (repository: string, taskId: string) => string | undefined = () => undefined,
+    private readonly blocked: (folder: string, taskId: string) => string | undefined = () => undefined,
   ) {
     this.subscriptions.push(
       vscode.window.registerWebviewViewProvider(
@@ -128,8 +128,8 @@ export class AcpConversations {
     );
   }
 
-  private key(repository: string, taskId: string) {
-    return JSON.stringify([repository, taskId]);
+  private key(folder: string, taskId: string) {
+    return JSON.stringify([folder, taskId]);
   }
   private profiles(): AcpProfile[] {
     return readAcpProfiles();
@@ -155,36 +155,36 @@ export class AcpConversations {
       return { status: 'invalid', message: error instanceof Error ? error.message : String(error) };
     }
   }
-  private store(repository: string) {
-    let store = this.stores.get(repository);
+  private store(folder: string) {
+    let store = this.stores.get(folder);
     if (!store) {
-      store = new TaskStore(repository, undefined, this.log);
-      this.stores.set(repository, store);
+      store = new TaskStore(folder, undefined, this.log);
+      this.stores.set(folder, store);
     }
     return store;
   }
   /** Resolve task bindings before the user opens Task Chat. */
-  prewarm(repository: string, taskIds: string[] = []) {
-    if (this.closed || !vscode.workspace.isTrusted || !repository) return;
+  prewarm(folder: string, taskIds: string[] = []) {
+    if (this.closed || !vscode.workspace.isTrusted || !folder) return;
     for (const taskId of taskIds) {
-      const key = this.key(repository, taskId);
+      const key = this.key(folder, taskId);
       if (this.entries.has(key) || this.opening.has(key) || this.prewarmedBindings.has(key) || this.deleting.has(key)) continue;
-      const warming = resolveAcpBinding(this.store(repository), taskId);
+      const warming = resolveAcpBinding(this.store(folder), taskId);
       this.prewarmedBindings.set(key, warming);
       void warming.catch(() => {
         if (this.prewarmedBindings.get(key) === warming) this.prewarmedBindings.delete(key);
       });
     }
   }
-  private async create(repository: string, taskId: string) {
-    const key = this.key(repository, taskId);
+  private async create(folder: string, taskId: string) {
+    const key = this.key(folder, taskId);
     const prewarmed = this.prewarmedBindings.get(key);
     this.prewarmedBindings.delete(key);
-    const store = this.store(repository);
+    const store = this.store(folder);
     const task = await store.task(taskId);
     const binding = (await prewarmed?.catch(() => undefined)) ?? (await resolveAcpBinding(store, taskId));
     const draftKey = `warden.acpDraft:${createHash('sha256')
-      .update(JSON.stringify([repository, taskId, binding.identity]))
+      .update(JSON.stringify([folder, taskId, binding.identity]))
       .digest('hex')}`;
     const entry = {
       binding,
@@ -198,7 +198,7 @@ export class AcpConversations {
       sending: false,
     } as Conversation;
     entry.edits = new EditSession({
-      root: repository,
+      root: folder,
       store: fileEditStore(entry.editsFile),
       // The agent's submit call stays open until the user answers in the workbench.
       review: (submission, signal) =>
@@ -265,7 +265,7 @@ export class AcpConversations {
         validate,
         tools: { instructions: EDIT_INSTRUCTIONS, mcpServers: [tools.descriptor()], turnStarted },
         // The user's folder is the only place the agent works; its files may be read without asking.
-        readRoots: async () => (autoApproveFolderReads() ? [{ path: repository, identity: binding.identity }] : []),
+        readRoots: async () => (autoApproveFolderReads() ? [{ path: folder, identity: binding.identity }] : []),
         changed,
         connectionFailed: this.connectionFailed,
         log: this.log,
@@ -278,14 +278,14 @@ export class AcpConversations {
       await entry.tools?.close();
       throw new Error('The Warden session is closed.');
     }
-    this.entries.set(this.key(repository, taskId), entry);
+    this.entries.set(this.key(folder, taskId), entry);
     this.log.write('debug', 'acp.conversation.opened', { task: taskId });
     return entry;
   }
 
-  private async ensure(repository: string, taskId: string) {
+  private async ensure(folder: string, taskId: string) {
     if (this.closed || !vscode.workspace.isTrusted) throw new Error('Open and trust a workspace first.');
-    const key = this.key(repository, taskId);
+    const key = this.key(folder, taskId);
     if (this.deleting.has(key)) throw new Error('This task is being deleted.');
     let opening = this.opening.get(key);
     if (!opening) {
@@ -316,7 +316,7 @@ export class AcpConversations {
           clearTimeout(previous.renderTimer);
           this.entries.delete(key);
         }
-        return this.create(repository, taskId);
+        return this.create(folder, taskId);
       })();
       this.opening.set(key, opening);
     }
@@ -338,8 +338,8 @@ export class AcpConversations {
     });
   }
 
-  async endProcess(repository: string, taskId: string, pid: number) {
-    const entry = this.entries.get(this.key(repository, taskId));
+  async endProcess(folder: string, taskId: string, pid: number) {
+    const entry = this.entries.get(this.key(folder, taskId));
     if (!entry || this.closed || entry.session.process()?.pid !== pid) return;
     entry.error = undefined;
     await entry.session.disconnect();
@@ -352,13 +352,13 @@ export class AcpConversations {
     return [...this.entries.values()].flatMap((entry) => (entry.review ? [entry.review] : []));
   }
 
-  review(repository: string, taskId: string): PendingReview | undefined {
-    return this.entries.get(this.key(repository, taskId))?.review;
+  review(folder: string, taskId: string): PendingReview | undefined {
+    return this.entries.get(this.key(folder, taskId))?.review;
   }
 
   /** Titles are not part of a binding's identity, so a rename updates live conversations in place. */
-  retitle(repository: string, taskId: string, title: string) {
-    const key = this.key(repository, taskId);
+  retitle(folder: string, taskId: string, title: string) {
+    const key = this.key(folder, taskId);
     this.prewarmedBindings.delete(key);
     const entry = this.entries.get(key);
     if (!entry || entry.binding.title === title) return;
@@ -367,13 +367,13 @@ export class AcpConversations {
     if (entry.panel) entry.panel.title = `${title} · Agent`;
   }
 
-  hasConnection(repository: string, taskId: string) {
-    const entry = this.entries.get(this.key(repository, taskId));
+  hasConnection(folder: string, taskId: string) {
+    const entry = this.entries.get(this.key(folder, taskId));
     return !!entry && (!!entry.connecting || entry.session.currentStatus() !== 'disconnected');
   }
 
-  async prepareDeletion(repository: string, taskId: string) {
-    const key = this.key(repository, taskId);
+  async prepareDeletion(folder: string, taskId: string) {
+    const key = this.key(folder, taskId);
     if (this.deleting.has(key)) throw new Error('This task is already being deleted.');
     this.deleting.add(key);
     this.prewarmedBindings.delete(key);
@@ -394,14 +394,14 @@ export class AcpConversations {
   }
 
   /** Call while the task still exists and after prepareDeletion: its records are found through its binding. */
-  async deleteRecords(repository: string, taskId: string) {
-    const store = this.store(repository);
+  async deleteRecords(folder: string, taskId: string) {
+    const store = this.store(folder);
     await new AcpSessionStorage(path.join(store.directory, 'acp'), await resolveAcpBinding(store, taskId)).remove();
     this.log.write('info', 'acp.records.deleted', { task: taskId });
   }
 
-  async forgetTask(repository: string, taskId: string) {
-    const key = this.key(repository, taskId);
+  async forgetTask(folder: string, taskId: string) {
+    const key = this.key(folder, taskId);
     this.prewarmedBindings.delete(key);
     const entry = this.entries.get(key);
     if (!entry) return;
@@ -419,13 +419,13 @@ export class AcpConversations {
     this.changed();
   }
 
-  show(repository: string, taskId: string, location: ChatSurface['location'] = 'sidebar') {
+  show(folder: string, taskId: string, location: ChatSurface['location'] = 'sidebar') {
     // Serialize only presentation changes; background turns and permission answers stay independent.
     const opening = this.transition.then(async () => {
       const sidebar = location === 'sidebar' && !this.sidebar ? this.openSidebar() : undefined;
       let entry: Conversation;
       try {
-        entry = await this.ensure(repository, taskId);
+        entry = await this.ensure(folder, taskId);
       } catch (error) {
         void sidebar?.catch(() => undefined);
         throw error;
@@ -479,7 +479,7 @@ export class AcpConversations {
   }
 
   private async connect(entry: Conversation, requestedId?: string) {
-    if (this.deleting.has(this.key(entry.binding.repository, entry.binding.taskId))) throw new Error('This task is being deleted.');
+    if (this.deleting.has(this.key(entry.binding.folder, entry.binding.taskId))) throw new Error('This task is being deleted.');
     // The saved status also covers a window reloaded after the edits were applied.
     if (entry.edits.snapshot().finished || (await entry.store.task(entry.binding.taskId)).status === 'applied')
       throw new Error('This task is finished. Its edits were applied.');
@@ -530,7 +530,7 @@ export class AcpConversations {
 
   async expand() {
     const entry = this.sidebarEntry;
-    if (entry) await this.show(entry.binding.repository, entry.binding.taskId, 'editor');
+    if (entry) await this.show(entry.binding.folder, entry.binding.taskId, 'editor');
   }
 
   private openSidebar() {
@@ -712,7 +712,7 @@ export class AcpConversations {
   }
 
   private async handle(entry: Conversation, action: AcpAction) {
-    if (!['draft', 'view-state', 'view-ready'].includes(action.type) && this.deleting.has(this.key(entry.binding.repository, entry.binding.taskId)))
+    if (!['draft', 'view-state', 'view-ready'].includes(action.type) && this.deleting.has(this.key(entry.binding.folder, entry.binding.taskId)))
       throw new Error('This task is being deleted.');
     if (this.closed) return;
     if (action.type === 'view-ready') {
@@ -727,7 +727,7 @@ export class AcpConversations {
       return;
     }
     if (action.type === 'open-sidebar') {
-      await this.show(entry.binding.repository, entry.binding.taskId, 'sidebar');
+      await this.show(entry.binding.folder, entry.binding.taskId, 'sidebar');
       return;
     }
     if (action.type === 'draft') {
@@ -744,7 +744,7 @@ export class AcpConversations {
       case 'send': {
         if (entry.sending || !action.text.trim()) throw new Error('Wait for the current response or stop this turn first.');
         // Checked before the draft is taken, so a refused message stays in the input.
-        const blocked = this.blocked(entry.binding.repository, entry.binding.taskId);
+        const blocked = this.blocked(entry.binding.folder, entry.binding.taskId);
         if (blocked) throw new Error(blocked);
         const submission = entry.draft.begin(action);
         entry.submittedDraft = { version: entry.draft.snapshot().draftVersion, revision: action.revision };
@@ -796,8 +796,8 @@ export class AcpConversations {
     this.render(entry);
   }
 
-  activity(repository: string, taskId: string) {
-    const entry = this.entries.get(this.key(repository, taskId));
+  activity(folder: string, taskId: string) {
+    const entry = this.entries.get(this.key(folder, taskId));
     const status = entry?.session.currentStatus();
     return status === 'waiting_permission'
       ? 'Agent: Permission Required'
@@ -812,9 +812,9 @@ export class AcpConversations {
               : undefined;
   }
 
-  async append(repository: string, taskId: string, excerpt: string) {
-    await this.show(repository, taskId);
-    const entry = this.entries.get(this.key(repository, taskId));
+  async append(folder: string, taskId: string, excerpt: string) {
+    await this.show(folder, taskId);
+    const entry = this.entries.get(this.key(folder, taskId));
     if (!entry) return;
     entry.draft.append(excerpt);
     this.saveDraft(entry);

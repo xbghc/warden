@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { parseAcpProfiles } from '../packages/vscode/src/acp/profiles.js';
 
-const profile = { id: 'local-agent', label: 'Local agent', command: '/path/to/agent' };
+const profile = { label: 'Local agent', command: '/path/to/agent' };
+const named = (options: Record<string, unknown>) => ({ 'local-agent': options });
 
 describe('ACP executable profiles', () => {
   it('accepts named Zed and JetBrains agent entries with stable names and optional labels', () => {
@@ -16,7 +17,6 @@ describe('ACP executable profiles', () => {
       { id: 'My Agent', label: 'My Agent', command: '/agent', args: ['acp'], env: { OPTION: 'literal' } },
       { id: 'local-agent', label: 'Renamed display', command: '/other', args: [] },
     ]);
-    expect(parseAcpProfiles({ 'local-agent': { label: profile.label, command: profile.command } })).toEqual(parseAcpProfiles([profile]));
     expect(parseAcpProfiles({})).toEqual([]);
   });
 
@@ -54,15 +54,12 @@ describe('ACP executable profiles', () => {
       args: ['--acp', '$(echo literal)', `\${workspaceFolder}`, '`literal`', 'argument with spaces', ''],
       env: { AGENT_CONTEXT: `\${workspaceFolder}`, AGENT_OPTION: '$(echo literal)', EMPTY_VALUE: '' },
     };
-    expect(parseAcpProfiles([configured])).toEqual([configured]);
-    const { id, ...options } = configured;
-    expect(parseAcpProfiles({ [id]: options })).toEqual([configured]);
+    expect(parseAcpProfiles(named(configured))).toEqual([{ id: 'local-agent', ...configured }]);
   });
 
   it('supports no configured agent and an executable with no arguments', () => {
     expect(parseAcpProfiles(undefined)).toEqual([]);
-    expect(parseAcpProfiles([])).toEqual([]);
-    expect(parseAcpProfiles([profile])).toEqual([{ ...profile, args: [] }]);
+    expect(parseAcpProfiles(named(profile))).toEqual([{ id: 'local-agent', ...profile, args: [] }]);
   });
 
   it('accepts 40 profiles and rejects a 41st', () => {
@@ -71,25 +68,28 @@ describe('ACP executable profiles', () => {
     expect(() => parseAcpProfiles(agents(41))).toThrow('40');
   });
 
-  it('rejects duplicate identifiers even when they name different executables', () => {
-    expect(() => parseAcpProfiles([profile, { ...profile, label: 'Other agent', command: '/another/agent' }])).toThrow('IDs must be unique');
+  // The array of `{ id, label, command }` that earlier versions read is no longer a profile list.
+  it.each([
+    ['an empty array', []],
+    ['an array of profiles', [{ id: 'local-agent', ...profile }]],
+    ['a string', '/path/to/agent'],
+    ['null', null],
+  ])('rejects %s in place of the object of named agents', (_name, input) => {
+    expect(() => parseAcpProfiles(input)).toThrow('must be an object of named agents');
   });
 
   it.each([
     ['unkeyed profile object', profile],
-    ['invalid array entry', [null]],
-    ['missing identifier', [{ label: 'Agent', command: '/agent' }]],
-    ['identifier with a path separator', [{ ...profile, id: '../agent' }]],
-    ['blank label', [{ ...profile, label: '  ' }]],
-    ['blank executable', [{ ...profile, command: '  ' }]],
-    ['NUL in executable', [{ ...profile, command: '/agent\0--argument' }]],
-    ['shell command as argument list', [{ ...profile, args: '--acp --extra' }]],
-    ['non-string argument', [{ ...profile, args: [true] }]],
-    ['NUL in argument', [{ ...profile, args: ['--acp\0--extra'] }]],
-    ['environment array', [{ ...profile, env: ['TOKEN=value'] }]],
-    ['invalid environment name', [{ ...profile, env: { 'BAD=NAME': 'value' } }]],
-    ['non-string environment value', [{ ...profile, env: { AGENT_FLAG: true } }]],
-    ['NUL in environment value', [{ ...profile, env: { AGENT_FLAG: 'a\0b' } }]],
+    ['blank label', named({ ...profile, label: '  ' })],
+    ['blank executable', named({ ...profile, command: '  ' })],
+    ['NUL in executable', named({ ...profile, command: '/agent\0--argument' })],
+    ['shell command as argument list', named({ ...profile, args: '--acp --extra' })],
+    ['non-string argument', named({ ...profile, args: [true] })],
+    ['NUL in argument', named({ ...profile, args: ['--acp\0--extra'] })],
+    ['environment array', named({ ...profile, env: ['TOKEN=value'] })],
+    ['invalid environment name', named({ ...profile, env: { 'BAD=NAME': 'value' } })],
+    ['non-string environment value', named({ ...profile, env: { AGENT_FLAG: true } })],
+    ['NUL in environment value', named({ ...profile, env: { AGENT_FLAG: 'a\0b' } })],
   ])('rejects malformed profiles: %s', (_name, input) => {
     expect(() => parseAcpProfiles(input)).toThrow();
   });

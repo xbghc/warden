@@ -34,7 +34,7 @@ describe('ACP panel action validation', () => {
       args: ['--execute', 'anything'],
       env: { TOKEN: 'untrusted-value' },
       workspace: '/other-task',
-      repository: '/other-primary',
+      folder: '/other-primary',
       sessionId: 'other-session',
       binding: { taskId: 'other-task' },
       automaticApproval: true,

@@ -16,7 +16,7 @@ async function fixture() {
   const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), 'warden-acp-output-')));
   const workspace = path.join(directory, 'task');
   await mkdir(workspace);
-  const binding: AcpBinding = { repository: workspace, taskId: 'output', title: 'Output', identity: 'output' };
+  const binding: AcpBinding = { folder: workspace, taskId: 'output', title: 'Output', identity: 'output' };
   const storage = new AcpSessionStorage(path.join(directory, 'data'), binding);
   const journal = path.join(directory, 'wire.jsonl');
   const profile = {

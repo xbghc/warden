@@ -335,53 +335,11 @@
           "markdownDescription": "Automatically approve explicit ACP reads of existing files in the workspace folder. Directory reads, known credential files and ambiguous requests still require a choice. Warden picks only the agent's allow-once option, and the agent's own restrictions still apply. Configure in User or Remote User settings."
         },
         "warden.acpAgents": {
-          "type": [
-            "object",
-            "array"
-          ],
+          "type": "object",
           "default": {},
           "scope": "machine",
-          "items": {
-            "type": "object",
-            "required": [
-              "id",
-              "label",
-              "command"
-            ],
-            "additionalProperties": false,
-            "properties": {
-              "id": {
-                "type": "string",
-                "pattern": "^[a-zA-Z0-9_-]+$",
-                "description": "Unique profile ID"
-              },
-              "label": {
-                "type": "string",
-                "description": "Display name"
-              },
-              "command": {
-                "type": "string",
-                "description": "Executable on the local or remote extension host; launched without an implicit shell"
-              },
-              "args": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                },
-                "default": []
-              },
-              "env": {
-                "type": "object",
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "description": "Optional environment variables. Prefer the agent's own authentication setup instead of storing credentials in settings."
-              }
-            }
-          },
-          "markdownDescription": "Named ACP agents, using the object inside Zed or JetBrains `agent_servers`. Each entry supplies `command`, `args` and optional `env`; its name identifies saved conversations. Legacy profile arrays remain supported. Configure only in User or Remote User settings. Open **Warden: Configure ACP → Custom Agent Example** for a commented template. Warden offers the agent its edit tools over MCP and declines its own write and command requests.",
+          "markdownDescription": "Named ACP agents, using the object inside Zed or JetBrains `agent_servers`. Each entry supplies `command`, `args` and optional `env`; its name identifies saved conversations. Configure only in User or Remote User settings. Open **Warden: Configure ACP → Custom Agent Example** for a commented template. Warden offers the agent its edit tools over MCP and declines its own write and command requests.",
           "maxProperties": 40,
-          "maxItems": 40,
           "propertyNames": {
             "minLength": 1,
             "maxLength": 100,

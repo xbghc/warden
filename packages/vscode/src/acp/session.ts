@@ -499,7 +499,7 @@ export class AcpSession {
 
   private spawn(profile: AcpProfile, generation: number, release: () => Promise<void>, resume: boolean, log: DiagnosticLog): Runtime {
     const child = spawn(profile.command, profile.args, {
-      cwd: this.options.binding.repository,
+      cwd: this.options.binding.folder,
       env: { ...process.env, ...profile.env },
       shell: false,
       windowsHide: true,
@@ -599,7 +599,7 @@ export class AcpSession {
           () =>
             runtime.connection.agent.request('session/load', {
               sessionId,
-              cwd: this.options.binding.repository,
+              cwd: this.options.binding.folder,
               mcpServers: this.options.tools.mcpServers,
               ...environment,
             }),
@@ -628,7 +628,7 @@ export class AcpSession {
         'session/new',
         () =>
           runtime.connection.agent.request('session/new', {
-            cwd: this.options.binding.repository,
+            cwd: this.options.binding.folder,
             mcpServers: this.options.tools.mcpServers,
             ...environment,
           }),
@@ -1200,7 +1200,7 @@ export class AcpSession {
     }
     const id = randomUUID();
     const turn = this.turn;
-    const read = this.options.readRoots && folderReadRequest(request, this.options.binding.repository);
+    const read = this.options.readRoots && folderReadRequest(request, this.options.binding.folder);
     const span = runtime.log.start('acp.permission', { permission: id, turn: this.turn.id, options: request.options.length }, 'info');
     const raw = request.toolCall.rawInput;
     const input = object(raw) ? raw : undefined;

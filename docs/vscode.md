@@ -180,10 +180,6 @@ the command and the adapter's JavaScript entry point as its first argument:
 }
 ```
 
-An array such as `[{"id": "local-agent", "label": "My ACP agent", "command": "/path/to/agent"}]`
-is also read. To convert one, make each `id` the object key and remove the inner `id`; conversations
-stay bound to the same name.
-
 **Custom Agent Example** in the agent menu opens a
 [commented template](../packages/vscode/examples/acp-agents.jsonc) that ships with the extension.
 Opening or editing it changes no setting; copy what you need into your own settings.

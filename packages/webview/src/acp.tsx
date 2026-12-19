@@ -340,7 +340,7 @@ export function AcpApp({ model, send: dispatch }: Props) {
 
           {showInfo && (
             <section className="acp-context" aria-label="Task and Session Info">
-              <p className="path">Folder: {binding.repository}</p>
+              <p className="path">Folder: {binding.folder}</p>
               {(record.agentName || availableProfile) && <p>Agent: {record.agentName ?? model.profiles.find((profile) => profile.id === profileId)?.label}</p>}
               {controls?.title && <p className="acp-message-text">Agent session: {controls.title}</p>}
               {controls?.usage && (
@@ -469,7 +469,7 @@ export function AcpApp({ model, send: dispatch }: Props) {
       {!!model.permissions.length && (
         <section className="acp-permissions" aria-label="Pending Permissions">
           {model.permissions.map((permission) => (
-            <Permission key={permission.id} permission={permission} task={binding.title} workspace={binding.repository} status={status} send={send} />
+            <Permission key={permission.id} permission={permission} task={binding.title} folder={binding.folder} status={status} send={send} />
           ))}
         </section>
       )}
@@ -863,13 +863,13 @@ const Message = memo(
 function Permission({
   permission,
   task,
-  workspace,
+  folder,
   status,
   send,
 }: {
   permission: AcpPermission;
   task: string;
-  workspace: string;
+  folder: string;
   status: AcpStatus;
   send: Props['send'];
 }) {
@@ -910,7 +910,7 @@ function Permission({
         <details className="acp-permission-details">
           <summary>Details</summary>
           <p>Task: {task}</p>
-          <p className="path">Folder: {workspace}</p>
+          <p className="path">Folder: {folder}</p>
           <pre className="acp-message-text">{permission.detail}</pre>
         </details>
       </div>

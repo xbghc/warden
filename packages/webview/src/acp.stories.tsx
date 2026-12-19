@@ -8,7 +8,7 @@ const model: AcpModel = {
     schemaVersion: 1,
     id: 'orders-conversation',
     binding: {
-      repository: '/projects/orders',
+      folder: '/projects/orders',
       taskId: 'orders-filter',
       title: '订单筛选参数',
       identity: 'orders-filter-identity',

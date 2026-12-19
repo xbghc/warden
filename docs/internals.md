@@ -39,7 +39,10 @@ State that does not survive a window reload: a waiting submission (the agent's `
 with its process; the edit list is kept), and the model context of an `anthropic` conversation
 (the visible transcript is kept, the next message starts a fresh context).
 
-Data from versions before the edit-list model is not read or migrated.
+Earlier formats are not read or migrated. A conversation record saved by version 1.1 or earlier
+names the user's folder `repository` and is rejected: its Task Chat does not open, and the way out is
+to delete the task or the record under `acp/`. Data from versions before the edit-list model is not
+read either.
 
 ## Security model
 

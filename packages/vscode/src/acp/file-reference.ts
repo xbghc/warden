@@ -3,16 +3,16 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { parseFileReference } from '@warden/shared';
 
 /** Agent links can reveal saved files in the user's folder only, never invoke URI handlers. */
-export async function readFolderReference(workspace: string, reference: string) {
+export async function readFolderReference(folder: string, reference: string) {
   const parsed = parseFileReference(reference);
   if (!parsed) throw new Error('Invalid file reference.');
-  const root = await realpath(workspace);
-  const candidate = path.resolve(workspace, parsed.path);
+  const root = await realpath(folder);
+  const candidate = path.resolve(folder, parsed.path);
   const within = (file: string, base = root) => {
     const relative = path.relative(base, file);
     return relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
   };
-  if (!within(candidate, path.resolve(workspace))) throw new Error('File references must stay inside the project folder.');
+  if (!within(candidate, path.resolve(folder))) throw new Error('File references must stay inside the project folder.');
   const resolved = await realpath(candidate);
   if (!within(resolved)) throw new Error('File references must stay inside the project folder.');
   const info = await stat(resolved);

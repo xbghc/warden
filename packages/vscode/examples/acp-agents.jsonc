@@ -37,5 +37,5 @@
 // path in the agent's arguments. Sign in using the agent's own setup on this host.
 // Zed's optional "type": "custom" is accepted. Other client-specific options
 // (MCP forwarding, WSL launch settings, registry agents) are not implemented.
-// Existing [{ "id", "label", "command", "args", "env" }] arrays still work.
-// To convert one, use each old id as the object key to preserve session bindings.
+// An array of profiles is not read. To convert one, use each old id as the object
+// key, so that saved conversations stay bound to it, and remove the inner "id".

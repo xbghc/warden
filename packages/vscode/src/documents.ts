@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 
 interface Snapshot {
   content: string;
-  repository: string;
   path: string;
 }
 
@@ -27,7 +26,7 @@ export class Documents implements vscode.TextDocumentContentProvider {
       const data = JSON.parse(
         Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.joinPath(this.directory(), `${key}.json`))).toString('utf8'),
       ) as Snapshot;
-      if (typeof data.content !== 'string' || typeof data.path !== 'string' || typeof data.repository !== 'string') throw new Error('invalid snapshot');
+      if (typeof data.content !== 'string' || typeof data.path !== 'string') throw new Error('invalid snapshot');
       this.contents.set(key, data);
       return data;
     } catch {
@@ -37,9 +36,9 @@ export class Documents implements vscode.TextDocumentContentProvider {
   async provideTextDocumentContent(uri: vscode.Uri) {
     return (await this.snapshot(uri)).content;
   }
-  async add(name: string, content: string, repository: string, relativePath: string) {
+  async add(name: string, content: string, relativePath: string) {
     const key = randomUUID();
-    const snapshot = { content, repository, path: relativePath };
+    const snapshot = { content, path: relativePath };
     await vscode.workspace.fs.createDirectory(this.directory());
     await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(this.directory(), `${key}.json`), Buffer.from(JSON.stringify(snapshot)));
     this.contents.set(key, snapshot);

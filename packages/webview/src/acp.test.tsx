@@ -8,7 +8,7 @@ const model = (messages: AcpMessage[], canLoad: boolean): AcpModel => ({
   record: {
     schemaVersion: 1,
     id: 'conversation',
-    binding: { repository: '/projects/orders', taskId: 'task', title: 'Task', identity: 'identity' },
+    binding: { folder: '/projects/orders', taskId: 'task', title: 'Task', identity: 'identity' },
     profileId: 'agent',
     sessionId: 'agent-session',
     canLoad,

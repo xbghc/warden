@@ -50,7 +50,7 @@ exports.run = async () => {
 
   console.log('Checking that a failed connection is announced once');
   const configure = (agents) => vscode.workspace.getConfiguration('warden').update('acpAgents', agents, vscode.ConfigurationTarget.Global);
-  await configure([{ id: 'broken', label: 'Broken agent', command: fixture.node, args: [path.join(fixture.root, 'missing-agent.mjs')] }]);
+  await configure({ broken: { label: 'Broken agent', command: fixture.node, args: [path.join(fixture.root, 'missing-agent.mjs')] } });
   await eventually(() => alerts.length, 'the connection failure notification');
   assert.equal(workbench.state().agentReadiness.status, 'error');
   assert.match(alerts[0][0], /^Warden: /);
@@ -62,7 +62,7 @@ exports.run = async () => {
   assert.deepEqual(alerts.map((row) => row[0]).slice(1), []);
 
   console.log('Checking the ACP connection');
-  await configure([{ id: 'fixture', label: 'Test agent', command: fixture.node, args: [fixture.agent, fixture.journal] }]);
+  await configure({ fixture: { label: 'Test agent', command: fixture.node, args: [fixture.agent, fixture.journal] } });
   await eventually(() => workbench.state().ready, 'the workbench ACP connection');
   assert.deepEqual(agentRows().slice(0, 2), [
     ['connect', 'Test agent · Connected'],

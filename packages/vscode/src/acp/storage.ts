@@ -54,16 +54,16 @@ function timestamp(value: unknown): string {
 }
 
 function binding(value: unknown): AcpBinding {
-  const raw = object(value, ['repository', 'taskId', 'title', 'identity']);
-  const repository = string(raw.repository, 32_768);
-  if (!path.isAbsolute(repository)) throw new Error('Working directories must use absolute paths.');
-  return { repository, taskId: string(raw.taskId), title: string(raw.title, 10_000, true), identity: string(raw.identity, 4096) };
+  const raw = object(value, ['folder', 'taskId', 'title', 'identity']);
+  const folder = string(raw.folder, 32_768);
+  if (!path.isAbsolute(folder)) throw new Error('Working directories must use absolute paths.');
+  return { folder, taskId: string(raw.taskId), title: string(raw.title, 10_000, true), identity: string(raw.identity, 4096) };
 }
 
 /** The connection-claim files of one task. */
-function taskConnectionPaths(directory: string, repository: string, taskId: string) {
+function taskConnectionPaths(directory: string, folder: string, taskId: string) {
   const key = createHash('sha256')
-    .update(JSON.stringify([repository, taskId]))
+    .update(JSON.stringify([folder, taskId]))
     .digest('hex');
   return { key, owner: path.join(directory, `${key}.owner.json`), metadata: path.join(directory, `${key}.metadata`) };
 }
@@ -174,9 +174,9 @@ export class AcpSessionStorage implements AcpStorage {
     if (!path.isAbsolute(directory)) throw new Error('The session storage folder must use an absolute path.');
     this.directory = path.resolve(directory);
     this.assertOutside(this.directory);
-    const paths = taskConnectionPaths(this.directory, this.binding.repository, this.binding.taskId);
+    const paths = taskConnectionPaths(this.directory, this.binding.folder, this.binding.taskId);
     this.taskKey = paths.key;
-    const key = digest([this.binding.repository, this.binding.taskId, this.binding.identity]);
+    const key = digest([this.binding.folder, this.binding.taskId, this.binding.identity]);
     this.file = path.join(this.directory, `${key}.json`);
     this.ownerFile = paths.owner;
     this.archiveDirectory = path.join(this.directory, 'archives', key);
@@ -281,7 +281,7 @@ export class AcpSessionStorage implements AcpStorage {
   }
 
   private assertOutside(directory: string) {
-    if (within(path.resolve(this.binding.repository), directory)) throw new Error("Session records must be stored outside the user's folder.");
+    if (within(path.resolve(this.binding.folder), directory)) throw new Error("Session records must be stored outside the user's folder.");
   }
 
   private async prepareDirectory() {

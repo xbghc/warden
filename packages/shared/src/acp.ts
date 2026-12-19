@@ -2,11 +2,11 @@ import type { AgentAuthMethod, AgentConfiguration, AgentIdentity, AgentReadiness
 import { parseFileReference } from './file-reference.js';
 
 /**
- * A conversation's task. `repository` is the user's folder: the agent's working directory and
- * the root its edits apply to. UI data contains no executable configuration or credentials.
+ * A conversation's task. `folder` is the user's folder, which is the agent's working directory
+ * and the root its edits apply to. UI data contains no executable configuration or credentials.
  */
 export interface AcpBinding {
-  repository: string;
+  folder: string;
   taskId: string;
   title: string;
   identity: string;

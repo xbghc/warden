@@ -8,11 +8,11 @@ export async function resolveAcpBinding(store: TaskStore, taskId: string): Promi
   const identity = createHash('sha256')
     .update(JSON.stringify([store.folder, task.id, task.createdAt]))
     .digest('hex');
-  return { repository: store.folder, taskId, title: task.title, identity };
+  return { folder: store.folder, taskId, title: task.title, identity };
 }
 
 export function sameAcpBinding(a: AcpBinding, b: AcpBinding): boolean {
-  return a.repository === b.repository && a.taskId === b.taskId && a.identity === b.identity;
+  return a.folder === b.folder && a.taskId === b.taskId && a.identity === b.identity;
 }
 
 export async function validateAcpBinding(store: TaskStore, binding: AcpBinding) {

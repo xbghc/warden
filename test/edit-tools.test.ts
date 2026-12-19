@@ -48,7 +48,7 @@ function edits(options: { maxFailures?: number } = {}) {
 async function connected(session: EditSession) {
   const tools = await EditToolServer.start(session);
   const wire = path.join(directory, 'agent.wire');
-  const binding: AcpBinding = { repository: primary, taskId: 'task', title: 'task', identity: 'edits' };
+  const binding: AcpBinding = { folder: primary, taskId: 'task', title: 'task', identity: 'edits' };
   const profile: AcpProfile = { id: 'fixture', label: 'Fixture', command: process.execPath, args: [fixtureAgent, wire] };
   let record: AcpRecord | undefined;
   const acp = new AcpSession({
