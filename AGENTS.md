@@ -55,11 +55,12 @@ Read the relevant contract before editing. Workflow takes precedence over the cu
 ## Git workflow
 
 - Commit directly to `main`. Titles use sentence-case imperative without a prefix; feature commits explain motivation and consequences in the body.
+- Push finished work that passed its checks to `main` and release it, without waiting for approval. A UI or UX change the user did not ask for is the exception: describe it and wait. Never force-push or move a pushed tag.
 - After every push, follow CI for the exact pushed commit until all required quality checks and Windows/Linux/macOS matrix jobs pass. Fix failures and repeat; report the validated commit and successful run link.
-- Release only on explicit request, following [Release](docs/development.md#release) through CI-tested VSIX publication to Marketplace.
+- Release by following [Release](docs/development.md#release) through CI-tested VSIX publication to Marketplace.
 
-## Human acceptance loop
+## Verification and report
 
 - Verify native UI in the packaged extension host. For Task Chat changes, prefer Storybook (`*.stories.tsx`) for component states per [UI verification](docs/development.md#ui-verification). Report coverage.
-- Run the relevant local checks and provide a concise change and verification summary for quick human acceptance. Push only when explicitly instructed.
+- Run the relevant local checks before pushing, and report a concise summary of the change and its verification, so the user can check the released work quickly.
 - Verification after development must cover relevant edge cases, including interrupted operations, invalid or replaced state, and files the user changed while a submission was waiting. Add regression tests for uncovered behavior and fixes, and report which boundaries were tested and any gaps.

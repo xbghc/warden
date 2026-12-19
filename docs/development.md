@@ -297,7 +297,8 @@ arbitrary VS Code command bridge.
 
 ## Release
 
-Release only when explicitly requested. The extension manifest holds the version; the repository
+Finished work that passed its checks is released without waiting for a request; see the
+[Git workflow](../AGENTS.md#git-workflow). The extension manifest holds the version; the repository
 root is a private workspace that publishes nothing to npm.
 
 1. Change the version in `packages/vscode/package.json` and in the installation example of
