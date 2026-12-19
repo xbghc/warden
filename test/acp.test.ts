@@ -150,6 +150,7 @@ describe('ACP subprocess conversations', () => {
       binding: { ...original.binding, title: 'Renamed task' },
     });
     await expect.poll(() => f.storage.record?.binding.title).toBe('Renamed task');
+    await f.session.send('remember me');
     await f.session.disconnect();
     await f.session.connect(f.profile, { resume: true });
     expect(f.session.snapshot().record).toMatchObject({
@@ -274,6 +275,8 @@ describe('ACP subprocess conversations', () => {
     const f = await fixture();
     if (method === 'session/load') {
       await f.session.connect(f.profile, { resume: false });
+      // Only a conversation with history is loaded.
+      await f.session.send('remember me');
       await f.session.disconnect();
     }
     f.validate.mockImplementation(async () => {
@@ -281,7 +284,7 @@ describe('ACP subprocess conversations', () => {
     });
     await expect(f.session.connect(f.profile, { resume: method === 'session/load' })).rejects.toThrow('The workspace was replaced');
     expect(f.session.snapshot().status).toBe('error');
-    expect((await journal(f.file)).filter((row) => row.method === 'session/prompt')).toHaveLength(0);
+    expect((await journal(f.file)).filter((row) => row.method === 'session/prompt')).toHaveLength(method === 'session/load' ? 1 : 0);
     expect(f.storage.claimed).toBe(false);
   });
 
@@ -580,11 +583,25 @@ describe('ACP subprocess conversations', () => {
   it('does not apply another task default to a resumed record without a saved model', async () => {
     const f = await fixture('older-record', 'controls');
     await f.session.connect(f.profile, { resume: false });
+    await f.session.send('remember me');
     await f.session.disconnect();
     f.modelPreferences.load.mockReturnValue({ configId: 'model', value: 'deep' });
     await f.session.connect(f.profile, { resume: true });
     expect(f.session.snapshot().controls?.configOptions?.[0]?.currentValue).toBe('fast');
     expect((await journal(f.file)).filter((row) => row.method === 'session/set_config_option')).toHaveLength(0);
+  });
+
+  it('restores the model chosen in a conversation in which nothing was sent into its new session', async () => {
+    const f = await fixture('empty-choice', 'controls');
+    await f.session.connect(f.profile, { resume: false });
+    await f.session.setConfigOption('model', 'deep');
+    const before = f.session.snapshot().record.sessionId;
+    await f.session.disconnect();
+    f.modelPreferences.load.mockReturnValue({ configId: 'model', value: 'fast' });
+    await f.session.connect(f.profile, { resume: true });
+    expect(f.session.snapshot().record.sessionId).not.toBe(before);
+    expect(f.session.snapshot().controls?.configOptions?.[0]?.currentValue).toBe('deep');
+    expect(f.session.snapshot().record.modelSelection).toEqual({ configId: 'model', value: 'deep' });
   });
 
   it.each([
@@ -651,15 +668,27 @@ describe('ACP subprocess conversations', () => {
     expect(f.modelPreferences.save).not.toHaveBeenCalled();
   });
 
-  it.each(['controls-uncategorized', 'controls-model-alias'])('remembers model selectors using their advertised IDs in %s', async (mode) => {
-    const f = await fixture('selectors', mode);
-    const configId = mode === 'controls-model-alias' ? 'provider/model' : 'model';
+  it('remembers a model selector by its category under whatever ID the agent advertises', async () => {
+    const f = await fixture('selectors', 'controls-model-alias');
     await f.session.connect(f.profile, { resume: false });
-    await f.session.setConfigOption(configId, 'deep');
+    await f.session.setConfigOption('provider/model', 'deep');
     await f.session.disconnect();
     await f.session.connect(f.profile, { resume: true });
     expect(f.session.snapshot().controls?.configOptions?.[0]?.currentValue).toBe('deep');
-    expect(f.session.snapshot().record.modelSelection).toEqual({ configId, value: 'deep' });
+    expect(f.session.snapshot().record.modelSelection).toEqual({ configId: 'provider/model', value: 'deep' });
+  });
+
+  it('changes an uncategorized selector named model without treating it as the model selector', async () => {
+    const f = await fixture('selectors', 'controls-uncategorized');
+    f.modelPreferences.load.mockReturnValue({ configId: 'model', value: 'deep' });
+    await f.session.connect(f.profile, { resume: false });
+    // A saved preference is not restored into a selector whose meaning the agent did not declare.
+    expect(f.session.snapshot().controls?.configOptions?.[0]?.currentValue).toBe('fast');
+    expect((await journal(f.file)).some((row) => row.method === 'session/set_config_option')).toBe(false);
+    await f.session.setConfigOption('model', 'deep');
+    expect(f.session.snapshot().controls?.configOptions?.[0]?.currentValue).toBe('deep');
+    expect(f.session.snapshot().record.modelSelection).toBeUndefined();
+    expect(f.modelPreferences.save).not.toHaveBeenCalled();
   });
 
   it.each(['controls-effort', 'controls-effort-uncategorized'])(
@@ -1208,8 +1237,8 @@ describe('ACP subprocess conversations', () => {
     expect((await journal(f.file)).filter((message) => message.method === 'session/prompt')).toHaveLength(1);
   });
 
-  it('replaces an unpersisted empty remote session while retaining the local conversation', async () => {
-    const f = await fixture('task', 'missing-rollout');
+  it.each(['normal', 'no-load', 'load-fails'])('starts a new session for a conversation in which nothing was sent when the agent is %s', async (mode) => {
+    const f = await fixture('task', mode);
     await f.session.connect(f.profile, { resume: false });
     const before = f.session.snapshot().record;
     await f.session.disconnect();
@@ -1222,49 +1251,80 @@ describe('ACP subprocess conversations', () => {
     expect(after.record.sessionId).not.toBe(before.sessionId);
     expect(after.record.messages).toEqual([]);
     expect(f.storage.archived).toEqual([]);
-    expect((await journal(f.file)).filter((row) => row.method === 'session/new')).toHaveLength(2);
-    expect((await journal(f.file)).filter((row) => row.method === 'session/load')).toHaveLength(1);
-    expect((await journal(f.file)).some((row) => row.method === 'session/prompt')).toBe(false);
+    const requests = await journal(f.file);
+    expect(requests.filter((row) => row.method === 'session/new')).toHaveLength(2);
+    expect(requests.some((row) => row.method === 'session/load' || row.method === 'session/prompt')).toBe(false);
+    await reopened.send('first message');
+    expect(transcript(reopened).at(-1)).toEqual({ role: 'agent', text: 'Echo: first message' });
   });
 
-  it.each(['history', 'interruption', 'replay'])('does not replace a missing session with %s', async (state) => {
-    const f = await fixture('task', state === 'replay' ? 'missing-rollout-replay' : 'missing-rollout');
+  it.each(['history', 'interruption'])('loads rather than replaces a saved session with %s, and keeps it when loading fails', async (state) => {
+    const f = await fixture('task', 'load-fails');
     await f.session.connect(f.profile, { resume: false });
     if (state === 'history') await f.session.send('Keep this conversation');
     await f.session.disconnect();
     if (state === 'interruption') f.storage.record!.interrupted = true;
     const before = structuredClone(f.storage.record!);
-    await expect(f.session.connect(f.profile, { resume: true })).rejects.toThrow('Internal error');
+    await expect(f.session.connect(f.profile, { resume: true })).rejects.toThrow('Saved session is unavailable');
     expect(f.session.snapshot().record.id).toBe(before.id);
     expect(f.session.snapshot().record.sessionId).toBe(before.sessionId);
     expect(f.session.snapshot().record.messages).toEqual(before.messages);
-    expect((await journal(f.file)).filter((row) => row.method === 'session/new')).toHaveLength(1);
+    const requests = await journal(f.file);
+    expect(requests.filter((row) => row.method === 'session/load')).toHaveLength(1);
+    expect(requests.filter((row) => row.method === 'session/new')).toHaveLength(1);
   });
 
-  it('revalidates the workspace before replacing an unpersisted empty session', async () => {
-    const f = await fixture('task', 'missing-rollout');
+  it('keeps the saved session ID of an empty conversation until its replacement exists', async () => {
+    const f = await fixture('task', 'second-session-fails');
+    await f.session.connect(f.profile, { resume: false });
+    const before = f.session.snapshot().record;
+    await f.session.disconnect();
+    await expect(f.session.connect(f.profile, { resume: true })).rejects.toThrow('Provider is unavailable');
+    expect(f.session.snapshot().record.id).toBe(before.id);
+    expect(f.session.snapshot().record.sessionId).toBe(before.sessionId);
+    expect(f.storage.record!.sessionId).toBe(before.sessionId);
+    expect(f.storage.archived).toEqual([]);
+  });
+
+  it('keeps the saved session ID when the folder is replaced while an empty conversation gets its new session', async () => {
+    const f = await fixture('task', 'normal');
     await f.session.connect(f.profile, { resume: false });
     const before = f.session.snapshot().record;
     await f.session.disconnect();
     f.validate.mockImplementation(async () => {
-      if ((await journal(f.file)).some((row) => row.method === 'session/load')) throw new Error('Workspace allocation changed');
+      if ((await journal(f.file)).filter((row) => row.method === 'session/new').length > 1) throw new Error('Workspace allocation changed');
     });
     await expect(f.session.connect(f.profile, { resume: true })).rejects.toThrow('Workspace allocation changed');
     expect(f.session.snapshot().record.sessionId).toBe(before.sessionId);
-    expect((await journal(f.file)).filter((row) => row.method === 'session/new')).toHaveLength(1);
+    expect(f.storage.record!.sessionId).toBe(before.sessionId);
+    expect((await journal(f.file)).filter((row) => row.method === 'session/new')).toHaveLength(2);
   });
 
-  it.each(['load-fails', 'missing-rollout-new-fails'])('retains an empty saved session when %s prevents recovery', async (mode) => {
-    const f = await fixture('task', mode);
+  it('starts a new session and keeps the transcript when the only message never reached the agent', async () => {
+    const f = await fixture('task', 'load-fails');
     await f.session.connect(f.profile, { resume: false });
-    const before = f.session.snapshot().record;
+    const before = f.session.snapshot().record.sessionId;
+    const save = f.storage.save.bind(f.storage);
+    let replaced = false;
+    const saving = vi.spyOn(f.storage, 'save').mockImplementation(async (record) => {
+      await save(record);
+      if (record.interrupted && !replaced) {
+        replaced = true;
+        f.validate.mockRejectedValueOnce(new Error('The workspace was replaced'));
+      }
+    });
+    await expect(f.session.send('Never delivered')).rejects.toThrow('The workspace was replaced');
+    saving.mockRestore();
     await f.session.disconnect();
-    await expect(f.session.connect(f.profile, { resume: true })).rejects.toThrow();
-    expect(f.session.snapshot().record.id).toBe(before.id);
-    expect(f.session.snapshot().record.sessionId).toBe(before.sessionId);
-    expect(f.session.snapshot().record.messages).toEqual([]);
-    expect((await journal(f.file)).filter((row) => row.method === 'session/new')).toHaveLength(mode === 'load-fails' ? 1 : 2);
-    expect((await journal(f.file)).some((row) => row.method === 'session/prompt')).toBe(false);
+    expect(f.session.snapshot().record.messages).toMatchObject([{ role: 'user', text: 'Never delivered', status: 'Not sent', uncertain: false }]);
+    await f.session.connect(f.profile, { resume: true });
+    const after = f.session.snapshot();
+    expect(after.status).toBe('connected');
+    expect(after.record.sessionId).not.toBe(before);
+    expect(after.record.messages).toMatchObject([{ role: 'user', text: 'Never delivered', status: 'Not sent' }]);
+    const requests = await journal(f.file);
+    expect(requests.filter((row) => row.method === 'session/new')).toHaveLength(2);
+    expect(requests.some((row) => row.method === 'session/load' || row.method === 'session/prompt')).toBe(false);
   });
 
   it('reports the details and stderr behind an internal session error without credentials', async () => {

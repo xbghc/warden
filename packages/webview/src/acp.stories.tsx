@@ -119,6 +119,20 @@ export const Interrupted: Story = {
   },
 };
 export const UnsupportedRestore: Story = {
+  args: {
+    model: {
+      ...model,
+      record: {
+        ...model.record,
+        profileId: 'configured-agent',
+        sessionId: 'agent-session',
+        messages: [{ id: 'user-1', role: 'user', text: '为订单列表增加筛选参数。', status: 'Responded · end_turn' }],
+      },
+    },
+  },
+};
+/** Nothing reached the agent, so there is nothing to restore and reconnecting starts a session. */
+export const DisconnectedBeforeFirstMessage: Story = {
   args: { model: { ...model, record: { ...model.record, profileId: 'configured-agent', sessionId: 'agent-session' } } },
 };
 export const AuthenticationRequired: Story = {

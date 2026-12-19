@@ -13,6 +13,7 @@ import {
   Square,
 } from 'lucide-react';
 import type { AcpAction, AcpConfigOption, AcpMessage, AcpModel, AcpPermission, AcpStatus } from '@warden/shared';
+import { acpSessionHasContext } from '@warden/shared';
 import { Button } from './components/ui/button';
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from './components/ui/select';
 import { Textarea } from './components/ui/textarea';
@@ -121,7 +122,9 @@ export function AcpApp({ model, send: dispatch }: Props) {
     else send({ type: 'set-mode', modeId: next });
   };
   const needsRestore = !!record.sessionId && status === 'disconnected';
-  const canSend = !!draft.trim() && availableProfile && !busy && !sending && !pending && !(needsRestore && !record.canLoad) && status !== 'error';
+  // A session that no prompt reached is not loaded: reconnecting starts one, whatever the agent can load.
+  const cannotRestore = needsRestore && !record.canLoad && acpSessionHasContext(record);
+  const canSend = !!draft.trim() && availableProfile && !busy && !sending && !pending && !cannotRestore && status !== 'error';
   const canStop = status === 'running' || status === 'waiting_permission' || status === 'cancelling';
   const lastUser = record.messages.filter((message) => message.role === 'user').at(-1);
   const submitted =
@@ -354,9 +357,9 @@ export function AcpApp({ model, send: dispatch }: Props) {
         {!availableProfile && <p className="notice">Check the agent connection in the Warden workbench to continue.</p>}
         {needsRestore && (
           <p className="notice">
-            {record.canLoad
-              ? 'The session is disconnected. Sending a message or reopening this chat reconnects it.'
-              : 'This agent does not advertise session restoration. View the saved history or start a new session.'}
+            {cannotRestore
+              ? 'This agent does not advertise session restoration. View the saved history or start a new session.'
+              : 'The session is disconnected. Sending a message or reopening this chat reconnects it.'}
           </p>
         )}
         {record.interrupted && !busy && (
@@ -580,7 +583,7 @@ export function AcpApp({ model, send: dispatch }: Props) {
                   variant="ghost"
                   size="sm"
                   className="acp-connect"
-                  disabled={!availableProfile || busy || sending || (needsRestore && !record.canLoad)}
+                  disabled={!availableProfile || busy || sending || cannotRestore}
                   onClick={() => send({ type: 'connect', profileId, resume: !!record.sessionId })}
                 >
                   Reconnect

@@ -11,8 +11,8 @@ WSL and Dev Containers. There is no server or CLI to start, and Warden runs no G
 
 1. Install **Warden Big Edit** (`xbghc.warden`) and open a trusted folder.
 2. Choose how tasks reach a model in the `warden.agent` setting:
-   - `acp` (default): use **Configure ACP** in the Warden sidebar to pick a preset or add a custom
-     agent. Warden connects at startup, offers the agent its edit tools over MCP and declines the
+   - `acp` (default): use **Configure ACP** in the Warden sidebar to add your ACP agent's
+     command to `warden.acpAgents`. Warden connects at startup, offers the agent its edit tools over MCP and declines the
      agent's own write and command requests. Use the agent's read-only or ask-first mode.
    - `anthropic`: Warden calls the Anthropic Messages API with your own credentials and gives the
      model only read tools and the edit tools. `warden.anthropicModel` chooses the model.
@@ -44,8 +44,8 @@ Testing and committing accepted edits stay with you.
   Task Chat, settings and agent configuration.
 - [Edit lists](https://github.com/xbghc/warden/blob/main/docs/edits.md): edits, the four agent
   tools, matching and applying.
-- [Working with agents](https://github.com/xbghc/warden/blob/main/docs/agent.md): channels, what an
-  ACP agent must support and permissions.
+- [Working with agents](https://github.com/xbghc/warden/blob/main/docs/agent.md): channels,
+  configuring an ACP agent and permissions.
 - [Workflow](https://github.com/xbghc/warden/blob/main/docs/workflow.md): responsibilities, the
   task loop and its boundaries.
 - [Development](https://github.com/xbghc/warden/blob/main/docs/development.md): build a local

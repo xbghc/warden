@@ -53,7 +53,7 @@ focused, **Alt+Up** and **Alt+Down** reorder tasks.
 | [Workflow](docs/workflow.md) | Responsibilities, the task loop and its boundaries |
 | [Edit lists](docs/edits.md) | Edits, the four agent tools, matching and applying |
 | [VS Code](docs/vscode.md) | Workbench, review, Task Chat, settings and agent configuration |
-| [Working with agents](docs/agent.md) | Channels, what an ACP agent must support, permissions |
+| [Working with agents](docs/agent.md) | Channels, configuring an ACP agent, permissions |
 | [ACP design](docs/acp-design.md) | Protocol ownership, sessions and recovery |
 | [Terminology](docs/terminology.md) | Canonical names |
 | [State and security](docs/internals.md) | Saved state, locks and what can reach your files |

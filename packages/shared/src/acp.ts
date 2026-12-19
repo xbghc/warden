@@ -81,6 +81,22 @@ export interface AcpRecord {
   updatedAt: string;
   interrupted?: boolean;
 }
+/** Statuses of a user message that certainly never reached the agent. */
+export const ACP_UNSENT = { cancelled: 'Cancelled before sending', failed: 'Not sent' } as const;
+
+/**
+ * Whether the agent's session can hold anything of this conversation: a prompt that reached the
+ * agent or may have, or anything the agent reported. Without it there is nothing to load.
+ */
+export function acpSessionHasContext(record: Pick<AcpRecord, 'messages' | 'interrupted'>): boolean {
+  return (
+    record.interrupted === true ||
+    record.messages.some(
+      (message) => message.role !== 'user' || message.uncertain === true || (message.status !== ACP_UNSENT.cancelled && message.status !== ACP_UNSENT.failed),
+    )
+  );
+}
+
 export interface AcpSnapshot {
   record: AcpRecord;
   status: AcpStatus;

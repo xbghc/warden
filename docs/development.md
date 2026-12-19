@@ -184,7 +184,7 @@ callbacks or Warden-run agent commands would test an unsupported architecture.
 
 `test/acp.test.ts` covers protocol initialization with no client filesystem/terminal capabilities,
 streamed updates, permission answers, cancellation, explicit authentication, session loading and its
-failures, stale task bindings and cross-window connection ownership. Instruction coverage includes
+failures, a new session for a conversation that no prompt reached, stale task bindings and cross-window connection ownership. Instruction coverage includes
 the appended system prompt on creation and restoration, the visible ordinary-message fallback,
 renegotiation on reconnect, a task replaced during session setup or persistence, and interrupted
 prompts that are not resent. Automatic read approvals cover explicit files in the user's folder,
@@ -201,7 +201,7 @@ timed-out restoration, a task replaced during selection and disconnection during
 The other files each cover one module: `acp-readiness` (the workbench connection: kept alive without
 a prompt, missing executable, authentication, cancelled and replaced attempts, unexpected exit),
 `acp-storage` (records, archives, atomic replacement and owner claims), `acp-profiles` (profile
-parsing, presets and the bundled example), `acp-draft` (draft synchronization), `acp-diagnostics`
+parsing and the bundled example), `agent-menu` (the Configure ACP rows of each state), `acp-draft` (draft synchronization), `acp-diagnostics`
 (redaction and bounds), `acp-model-preferences`, `acp-tool-output` (terminal output and exit codes)
 and `chat-file-reference` (file links).
 
@@ -222,7 +222,9 @@ compatibility claim. See [ACP design](acp-design.md).
 
 Use a disposable folder and isolated state, never a user's checkout. Native UI is verified in a real
 extension host against the packaged VSIX; Task Chat component states are checked in
-[Storybook](#storybook).
+[Storybook](#storybook). A Task Chat rule that decides what the user can do is also pinned by a
+rendered test beside the component (`packages/webview/src/acp.test.tsx`: which disconnected
+conversations may reconnect); these render to static markup under the `unit` project.
 
 ```sh
 pnpm package:vscode

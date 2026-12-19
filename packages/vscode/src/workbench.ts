@@ -26,7 +26,7 @@ import { TodoLens } from './todo-lens.js';
 type Node = SidebarNode;
 
 /** Commands that stay usable while no agent is available, so the user can fix that. */
-const agentCommands = new Set(['configureAgents', 'chooseAgentPreset', 'checkAgent', 'cancelAgentCheck', 'showOutput']);
+const agentCommands = new Set(['configureAgents', 'checkAgent', 'cancelAgentCheck', 'showOutput']);
 
 /**
  * The passive workbench: an ordered task list for the open folder, one agent conversation per
@@ -144,7 +144,6 @@ export class Workbench {
       sendSelectionToAgent: () => this.sendSelectionToAgent(),
       showOutput: () => this.output.show(true),
       configureAgents: () => this.configureAgents(),
-      chooseAgentPreset: () => this.agentSetup.configure(),
       checkAgent: () => (this.conversations.configuration().status === 'configured' ? this.agentSetup.check() : this.configureAgents()),
       cancelAgentCheck: () => this.agentSetup.disconnect(),
     };
@@ -363,10 +362,8 @@ export class Workbench {
     return vscode.window.showErrorMessage(message, ...actions);
   }
 
-  /** Without a configured agent the only useful step is choosing one; otherwise offer what the state allows. */
+  /** Offers what the current state allows; without a profile that is the profile settings and the example. */
   private async configureAgents() {
-    const state = this.state();
-    if (state.channel === 'acp' && state.agentConfiguration.status === 'missing') return this.agentSetup.configure();
     const picked = await vscode.window.showQuickPick(this.agentRows(), { title: 'Warden Agent' });
     if (picked) await this.agentAction(picked.action);
   }
@@ -383,8 +380,6 @@ export class Workbench {
       case 'cancel':
       case 'disconnect':
         return this.agentSetup.disconnect();
-      case 'preset':
-        return this.agentSetup.configure();
       case 'profiles':
         return setting('warden.acpAgents');
       case 'channel':

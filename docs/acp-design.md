@@ -3,7 +3,7 @@
 This is the adopted scope for Warden's ACP integration, one of the two channels through which a task
 reaches a model. The other channel calls the Anthropic Messages API directly and is described under
 [Messages API channel](#messages-api-channel). What Warden needs from an ACP agent is listed in
-[Working with agents](agent.md#what-an-acp-agent-must-support). VS Code remains the only product
+[Working with agents](agent.md#configuring-an-acp-agent). VS Code remains the only product
 entry point.
 What the agent proposes, how the user reviews it and how accepted edits are written are described in
 [Edit lists](edits.md).
@@ -80,7 +80,7 @@ matching the custom stdio entries inside Zed and JetBrains `agent_servers`. Name
 conversations; `label` optionally overrides the display name, and Zed's `type: "custom"` is accepted.
 Other client-specific fields are rejected rather than silently ignored. Arrays of
 `{ id, label, command, args, env? }` are also accepted, with each `id` identifying saved
-conversations. Preset saves preserve the format already in use.
+conversations.
 Profiles are configured in VS Code User settings, or Remote User settings when the extension runs in
 SSH, WSL or a container. Workspace and folder settings cannot supply executable profiles. The command
 must be available on the workspace extension host. An executable and argument array are launched
@@ -90,8 +90,7 @@ executable fails without writing to a pipe with no reader; conversation ownershi
 
 On the `acp` channel the workbench automatically connects at startup in a trusted workspace and after
 User or Remote User profile changes. It uses the last successfully connected profile ID when still
-configured, otherwise the first profile. Saving a new preset selects that profile for the automatic
-connection. Settings changes are coalesced, the old connection is retired first, and startup never
+configured, otherwise the first profile. Settings changes are coalesced, the old connection is retired first, and startup never
 opens a profile picker.
 
 Initialization launches the profile on the workspace host with the user's folder as cwd, negotiates
@@ -136,9 +135,9 @@ include project context. Output failures cannot change connection behavior or pr
 Loading and pending connections, including the automatic connection scheduling delay, never show
 **Configure ACP**. Once loading finishes, missing or invalid configuration, authentication, failed
 connections and explicit disconnection expose the **Configure ACP** welcome button, with no task rows
-or setup text. With no profile configured it opens the preset picker; otherwise it opens a native
-picker of the actions the current state can use, with the connection state beside the first one.
-Task Chat offers the same link; recovery, preset controls and agent processes live in that picker,
+or setup text. It opens a native picker of the actions the current state can use, with the
+connection state beside the first one.
+Task Chat offers the same link; recovery, profile settings and agent processes live in that picker,
 and the sidebar shows no connection state. Opening the picker does not change profiles or start an
 additional connection.
 
@@ -146,22 +145,11 @@ additional connection.
 It covers named profiles, arguments, environment overrides and Windows/JavaScript launchers.
 Opening the example does not copy it into user settings or launch a process.
 
-**Choose Agent Preset** opens a native picker with Codex, OpenCode and
-**Custom Agent / Edit Settings**. Each preset has one stable profile ID.
-Codex uses the `codex-acp` adapter; OpenCode uses `opencode` with `args: ["acp"]`. Choosing a preset
-opens a native executable input; Enter appends it to User or Remote User settings, while Escape
-leaves settings unchanged. The command can be a name on PATH or an absolute path on the workspace
-host. Windows inputs use native executables; batch wrappers require an explicitly configured launcher.
-Profiles are read again when saving, which preserves edits made while the input was open. Existing
-preset IDs open settings instead of being replaced or duplicated. Invalid settings go directly to
-repair and are never replaced with defaults. Task Chat does not duplicate the picker or ACP setup
-guide.
-
-These are configuration templates, not bundled agents or verified vendor integrations. They do not
-install software, choose models, change agent permissions or supply credentials. Saving a preset
-starts the normal automatic connection.
-See the upstream [Codex adapter](https://github.com/agentclientprotocol/codex-acp) and
-[OpenCode ACP guide](https://docs.opencode.ai/docs/acp/) for installation and authentication.
+Warden ships no preset and names no agent. With no profile configured the picker's first row is
+**Add Agent Profile**, and with an invalid one **Fix Agent Configuration**; both open
+`warden.acpAgents` in User or Remote User settings. Warden never writes that setting, so invalid
+settings are repaired by the user and never replaced with defaults. Task Chat does not duplicate the
+picker or an ACP setup guide.
 
 Profiles may describe a native ACP agent or an adapter. There is no vendor-specific SDK, bundled
 agent, automatic installation or claim that an arbitrary coding CLI supports ACP. The agent's own
@@ -193,8 +181,9 @@ a failed capture leaves the current view available. Each mount receives a fresh 
 queued messages from an old mount are ignored. Drafts and reading position belong to the task;
 changing presentation never transfers them to another task.
 
-Opening a chat shows saved history and automatically prepares its agent connection. If a saved
-session exists, resume it with `session/load`; otherwise create the first session with `session/new`.
+Opening a chat shows saved history and automatically prepares its agent connection. A saved session
+that a prompt reached is resumed with `session/load`; otherwise a session is created with
+`session/new`; see [Ownership, cancellation and recovery](#ownership-cancellation-and-recovery).
 Opening a chat sends no prompt. New conversations use the profile of the live workbench connection,
 independent of settings order or an older saved view selection. Existing records retain their
 original profile, including after the workbench agent changes. A conversation whose first connection
@@ -290,7 +279,8 @@ values does not discard it. Only bounded configuration and value IDs are saved, 
 configuration, credentials or cached model lists.
 
 Restoration waits for fresh session controls and only applies a saved value still offered by the
-same model selector. Model selectors use category `model`, with uncategorized ID `model` also accepted.
+same model selector. A model selector is a select option of category `model`, under whatever ID the
+agent advertises; an option without that category is never taken for one, whatever its ID.
 Missing selectors and removed values retain the agent's current model. A rejected restoration shows
 a notice; a timeout retires the connection because the model is uncertain. Restoration sends no prompt,
 and sending remains unavailable until it finishes. Failed, interrupted or stale selections do not
@@ -409,11 +399,18 @@ execution or new prompts. Preserve the prior local record when loading fails. If
 unsupported, offer **New Session** while retaining the previous record; local transcript storage is not
 a promise of restored model state. Changing agents likewise starts an explicit new conversation.
 **New Session** archives the previous record and keeps the task's edit list.
-An empty, uninterrupted conversation is an exception when Codex reports that its saved thread has
-no rollout: Codex does not persist the thread before its first prompt. If loading replays no history,
-create a replacement remote session automatically while retaining the local conversation and draft.
-Keep the old session ID until replacement succeeds. Other load errors and conversations containing
-history or uncertain work never trigger this fallback, and it never sends a prompt.
+A conversation that no prompt reached is never loaded: its session holds no context, and an agent
+need not have kept a session that received no prompt or be able to load at all. That is a
+conversation with no messages, or only user messages that were cancelled before sending or failed
+before sending (`acpSessionHasContext` in `packages/shared/src/acp.ts`, used by the host and by
+Task Chat). Opening it starts a session with `session/new` in the same record, keeping the
+transcript and draft and restoring a model chosen there; other selections made before the first
+message belong to the old session and are not carried over, and the old session is not closed.
+The saved session ID is replaced only when the new session exists. A conversation with a delivered
+or possibly delivered message, anything the agent reported or an interrupted turn is always loaded,
+and a failed load is never answered with a new session, whatever the error says: the record and its
+session ID are kept, and replacing the session is the user's **New Session**. Task Chat blocks
+sending and reconnecting only for such a conversation on an agent that cannot load.
 While the new record is saved and its temporary ownership claim is released, the panel shows
 **Starting New Session** and disables connection and sending. It becomes disconnected
 only after reset cleanup finishes, then connects automatically, so a newly visible record cannot race

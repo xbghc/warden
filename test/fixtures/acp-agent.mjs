@@ -164,6 +164,7 @@ async function handle(message) {
       return error(id, -32602, 'System instructions could not be applied');
     if (requiresAuth && !authenticated) return error(id, -32000, 'Authentication required');
     if (mode === 'session-new-fails') return error(id, -32603, 'Provider is unavailable');
+    if (method === 'session/new' && mode === 'second-session-fails' && existsSync(historyFile)) return error(id, -32603, 'Provider is unavailable');
     if (mode === 'diagnostics-fails') {
       const secret = process.env.WARDEN_FIXTURE_LOG_VALUE;
       process.stderr.write(`Provider diagnostics: ${secret.slice(0, 7)}`);
@@ -185,13 +186,6 @@ async function handle(message) {
       });
     if (method === 'session/load' && mode === 'no-load') return error(id, -32601, 'Loading is unsupported');
     if (method === 'session/load' && mode === 'load-fails') return error(id, -32001, 'Saved session is unavailable');
-    if (method === 'session/load' && mode.startsWith('missing-rollout')) {
-      if (mode === 'missing-rollout-replay') update('agent', 'A previous reply', params.sessionId);
-      writeFileSync(`${journal}.missing-rollout`, 'missing');
-      return error(id, -32603, 'Internal error', { details: `no rollout found for thread id ${params.sessionId}` });
-    }
-    if (method === 'session/new' && mode === 'missing-rollout-new-fails' && existsSync(`${journal}.missing-rollout`))
-      return error(id, -32603, 'Provider is unavailable');
     sessionId = method === 'session/load' ? params.sessionId : `fixture-${process.pid}-${++sequence}`;
     if (method === 'session/new') writeFileSync(historyFile, '');
     if (method === 'session/load' && mode === 'auth-delayed-load' && !existsSync(`${journal}.delayed-load`)) {

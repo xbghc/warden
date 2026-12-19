@@ -181,11 +181,6 @@
         "category": "Warden"
       },
       {
-        "command": "warden.chooseAgentPreset",
-        "title": "Choose Agent Preset",
-        "category": "Warden"
-      },
-      {
         "command": "warden.checkAgent",
         "title": "Connect ACP",
         "category": "Warden",

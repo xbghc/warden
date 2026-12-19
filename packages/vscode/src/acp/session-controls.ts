@@ -10,7 +10,7 @@ export function emptyControls(): AcpControls {
 }
 
 export function isModelOption(option: AcpConfigOption): option is Extract<AcpConfigOption, { type: 'select' }> {
-  return option.type === 'select' && (option.category === 'model' || (!option.category && option.id === 'model'));
+  return option.type === 'select' && option.category === 'model';
 }
 
 /** Keep agent-provided choices bounded and display-only before exposing them to a webview. */

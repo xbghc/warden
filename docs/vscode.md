@@ -24,9 +24,8 @@ with the list focused, to reorder; order has no other meaning. **Rename Task** a
 **Delete Task…** are in the task's context menu. Deleting stops the task's agent, discards its
 conversation view and edit list, and changes no file in the user's folder.
 
-Until an agent is available the view shows only **Configure ACP**. With no agent configured it opens
-the preset picker; otherwise it opens the [agent menu](#agent-menu). While the first connection is in
-progress the view stays empty. On the `anthropic` channel the view is
+Until an agent is available the view shows only **Configure ACP**, which opens the
+[agent menu](#agent-menu). While the first connection is in progress the view stays empty. On the `anthropic` channel the view is
 available immediately.
 
 A task row shows what needs attention: **Review** when a submission is waiting, the agent's
@@ -40,7 +39,7 @@ the Command Palette reads it again on request.
 **Warden: Configure ACP**, in the Command Palette and the view's `…` menu, opens a native picker with
 the actions the current state can use: **Connect ACP**, **Reconnect ACP**, **Cancel Connection** or
 **Authenticate Agent** with the agent and its connection state beside it, **Disconnect ACP**,
-**Choose Agent Preset**, **Agent Profiles**, **Custom Agent Example**, **Agent Processes** while any
+**Agent Profiles**, **Custom Agent Example**, **Agent Processes** while any
 run, **Agent Channel**, **Model** on the `anthropic` channel, and **Show Output**.
 
 A connection that fails, needs authentication or has invalid configuration is announced once by a
@@ -116,8 +115,11 @@ affects new tasks only.
 This section applies to the `acp` channel. On the `anthropic` channel there is no profile and no
 agent process; see [Agent channel](#agent-channel).
 
-**Choose Agent Preset** in the [agent menu](#agent-menu) opens the native Codex/OpenCode picker. Each preset has one stable profile ID; selecting an existing preset
-opens its settings without adding a duplicate. Saving connects automatically, using the new preset.
+Warden names no agent and ships no preset. A profile is written by the user, or by an agent the
+user asks to follow [Configuring an ACP agent](agent.md#configuring-an-acp-agent). With none
+configured, the first row of the [agent menu](#agent-menu) is **Add Agent Profile**; with an invalid
+one it is **Fix Agent Configuration**. Both open `warden.acpAgents` in User or Remote User settings,
+as **Agent Profiles** does for a valid configuration. Saving connects automatically.
 At startup Warden uses the last successfully selected profile when available, otherwise the first
 configured profile. No profile picker opens automatically.
 
@@ -130,24 +132,12 @@ A failure is announced with its reason and the action that retries it; Warden do
 An empty session cannot guarantee provider behavior deferred until an actual prompt. Existing task
 records and drafts survive connection failures and shutdown.
 
-Choose a preset, confirm the executable name or absolute path on the workspace host, then press Enter
-to save it. Escape cancels without writing. Existing profiles are preserved; choosing an already
-configured preset opens settings rather than replacing it. **Custom Agent / Edit Settings** opens
-`warden.acpAgents` for other agents, custom arguments and environment variables. Invalid configuration
-goes directly to settings for repair.
-
-| Preset | Executable | Arguments | Preparation |
-| --- | --- | --- | --- |
-| Codex | `codex-acp` | `[]` | Install the [Codex ACP adapter](https://github.com/agentclientprotocol/codex-acp), for example with `npm install -g @agentclientprotocol/codex-acp`, and follow its authentication instructions. The normal `codex` command is not an ACP server. |
-| OpenCode | `opencode` | `["acp"]` | Install [OpenCode](https://docs.opencode.ai/docs/acp/) and configure its provider credentials on the workspace host. |
-
-On Windows, choose the actual native `.exe` path. npm `.cmd` wrappers cannot be launched directly;
-use **Custom Agent / Edit Settings** to configure `node` with the installed JavaScript entry point
-and any required arguments instead. Saving a preset starts the automatic connection. Warden does not
-download, install or authenticate the agent automatically, or set a model or permission policy.
+On Windows, give the actual native `.exe` path. npm `.cmd` wrappers cannot be launched directly;
+configure `node` with the installed JavaScript entry point and any required arguments instead.
+Warden does not download, install or authenticate an agent, and sets no model or permission policy.
 
 **Agent Profiles** opens native User or Remote User settings for detailed configuration. Task Chat
-contains no preset picker or setup guide.
+contains no setup guide.
 
 ### Custom agent examples
 
@@ -183,7 +173,7 @@ or [JetBrains](https://www.jetbrains.com/help/ai-assistant/acp.html#add-custom-a
 This supports their custom stdio entry shape, not their entire configuration file. Zed's optional
 `"type": "custom"` is accepted. Client-specific options such as MCP forwarding, registry installation
 and JetBrains execution environments are not implemented and must be removed. The agent must still
-meet Warden's tool-capability requirements above.
+meet [what Warden expects of an agent](agent.md#what-the-agent-must-do).
 
 | Field | Meaning |
 | --- | --- |
@@ -223,7 +213,6 @@ Remote windows launch on the remote host, so use that host's paths, installation
 Legacy arrays such as `[{"id": "local-agent", "label": "My ACP agent", "command": "/path/to/agent"}]`
 still work. To convert one, make each `id` the object key, keep its `label`, `command`, `args` and `env`,
 and remove the inner `id`. This preserves the profile identity used by existing conversations.
-Preset saves preserve whichever format is already configured; new configurations use objects.
 Saving User or Remote User settings triggers the normal automatic connection. Errors and
 authentication actions arrive as a notification; detailed diagnostics are in **Output → Warden**.
 
@@ -231,7 +220,8 @@ authentication actions arrive as a notification; detailed diagnostics are in **O
 ### Task Chat
 
 Open a task's **Chat with Agent** to show **Task Chat** in the Secondary Side Bar. Opening automatically
-resumes the saved session or creates the first session, without a manual connect or create step.
+resumes the saved session, or creates a session when no prompt has reached the agent yet, without a
+manual connect or create step.
 New ACP conversations use the connected agent; existing conversations retain their agent.
 A task created on the `anthropic` channel shows the same chat without profile, session selectors or
 permission requests.

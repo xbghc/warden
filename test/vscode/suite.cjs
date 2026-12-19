@@ -37,8 +37,7 @@ exports.run = async () => {
   assert.deepEqual(await workbench.sidebar.getChildren(), []);
   const agentRows = () => workbench.agentRows().map((row) => [row.action, row.description]);
   assert.deepEqual(agentRows(), [
-    ['preset', 'Not Configured'],
-    ['profiles', undefined],
+    ['profiles', 'Not Configured'],
     ['example', undefined],
     ['channel', 'ACP'],
     ['output', undefined],

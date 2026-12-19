@@ -20,7 +20,7 @@ import {
 // System prompts are an opt-in draft capability; keep the rest of the client on stable types.
 import type { SessionCapabilities as DraftSessionCapabilities, SystemPrompt } from '@agentclientprotocol/sdk/unstable';
 import type { AcpControls, AcpMessage, AcpPermission, AcpRecord, AcpSnapshot, AcpStatus } from '@warden/shared';
-import { DiagnosticLog, diagnosticError, diagnosticOutcome } from '@warden/shared';
+import { ACP_UNSENT, DiagnosticLog, acpSessionHasContext, diagnosticError, diagnosticOutcome } from '@warden/shared';
 import type { DiagnosticOutcome } from '@warden/shared';
 import type { AcpProfile, AcpSessionOptions, AgentProcessInfo } from './contracts.js';
 import { MAX_ACP_MESSAGE_BYTES } from './contracts.js';
@@ -43,11 +43,6 @@ const text = (value: string, limit = MAX_TEXT) =>
   value.length > limit ? value.slice(0, Math.max(0, limit - TRUNCATION.length)) + TRUNCATION.slice(0, limit) : value;
 const message = acpErrorMessage;
 const authRequired = (error: unknown) => !!error && typeof error === 'object' && 'code' in error && error.code === -32000;
-const missingRollout = (error: unknown, sessionId: string) => {
-  if (!object(error) || error.code !== -32603) return false;
-  const details = typeof error.data === 'string' ? error.data : object(error.data) ? error.data.details : undefined;
-  return typeof details === 'string' && details.includes(`no rollout found for thread id ${sessionId}`);
-};
 
 type Permission = {
   view: AcpPermission;
@@ -407,7 +402,11 @@ export class AcpSession {
       this.record.profileSignature = signature;
       this.ownsClaim = true;
       stage = 'spawn';
-      runtime = this.spawn(profile, generation, release, options.resume, log);
+      // A session that no prompt reached holds no context to load, and an agent need not have
+      // kept it. Its conversation starts a session instead; the saved ID stays until that succeeds.
+      const resume = options.resume && acpSessionHasContext(this.record);
+      if (options.resume && !resume) log.write('info', 'acp.session.empty_not_loaded');
+      runtime = this.spawn(profile, generation, release, resume, log);
       release = undefined;
       this.runtime = runtime;
       // Missing executables must fail before the protocol writes to their closed pipes.
@@ -463,7 +462,7 @@ export class AcpSession {
         agentVersion: initialized.agentInfo?.version,
         workspaceContext: runtime.systemPrompt ? 'system' : 'user',
       });
-      stage = options.resume ? 'session/load' : 'session/new';
+      stage = runtime.resume ? 'session/load' : 'session/new';
       await this.openSession(runtime);
       outcome = 'ok';
     } catch (error) {
@@ -616,28 +615,10 @@ export class AcpSession {
         this.record.messages = [...runtime.replay.messages, ...uncertain];
         markUnsettledTools(this.record.messages);
         this.history = { messages: this.record.messages };
-      } catch (error) {
-        if (
-          !this.current(runtime) ||
-          !missingRollout(error, sessionId) ||
-          this.record.messages.length ||
-          this.record.interrupted ||
-          runtime.replay.messages.length
-        )
-          throw error;
-        // Codex persists a rollout only after the first prompt. A never-used session can
-        // disappear with its process; retain the local conversation and draft when replacing it.
-        await this.options.validate();
-        if (!this.current(runtime)) throw new Error('Connection closed.');
-        runtime.log.write('info', 'acp.session.recreate_empty', { reason: 'missing_rollout' });
-        runtime.resume = false;
-        runtime.sessionId = undefined;
-        this.controls = emptyControls();
       } finally {
         runtime.replay = undefined;
       }
-    }
-    if (!runtime.resume) {
+    } else {
       // Agents can advertise session controls in the same stream batch as the new-session
       // response. Buffer that bounded setup window until its session ID is known.
       runtime.pendingUpdates = [];
@@ -719,7 +700,7 @@ export class AcpSession {
       await this.options.validate();
       if (!this.current(runtime) || turn.cancelling) {
         turn.user.uncertain = false;
-        turn.user.status = 'Cancelled before sending';
+        turn.user.status = ACP_UNSENT.cancelled;
         this.record.interrupted = false;
         completed = true;
         return;
@@ -744,7 +725,7 @@ export class AcpSession {
         if (turn.sent) this.record.interrupted = true;
         else if (turn.user) {
           turn.user.uncertain = false;
-          turn.user.status = 'Not sent';
+          turn.user.status = ACP_UNSENT.failed;
           this.record.interrupted = wasInterrupted;
         }
       }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseAcpAction, type AcpAction } from './acp.js';
+import { ACP_UNSENT, acpSessionHasContext, parseAcpAction, type AcpAction, type AcpMessage } from './acp.js';
 
 const actions: AcpAction[] = [
   { type: 'send', text: 'Keep `$(git status)` as message text.\n第二行', profileId: 'local-agent', version: 0, revision: 1 },
@@ -90,5 +90,33 @@ describe('ACP panel action validation', () => {
     for (const key of ['version', 'revision'])
       for (const invalid of [undefined, null, -1, 0.5, '1', Infinity, Number.MAX_SAFE_INTEGER + 1])
         expect(() => parseAcpAction({ type, profileId: 'agent', text: 'Text', version: 0, revision: 0, [key]: invalid })).toThrow();
+  });
+});
+
+describe('whether an agent session holds anything of a conversation', () => {
+  const user = (fields: Partial<AcpMessage>): AcpMessage => ({ id: 'message', role: 'user', text: 'Rename the greeting', ...fields });
+
+  it.each([
+    ['no message', []],
+    ['a message cancelled before sending', [user({ status: ACP_UNSENT.cancelled, uncertain: false })]],
+    ['a message that failed before sending', [user({ status: ACP_UNSENT.failed, uncertain: false })]],
+    ['several messages that never left', [user({ status: ACP_UNSENT.failed, uncertain: false }), user({ status: ACP_UNSENT.cancelled, uncertain: false })]],
+  ])('holds nothing with %s', (_name, messages) => {
+    expect(acpSessionHasContext({ messages })).toBe(false);
+  });
+
+  it.each([
+    ['an answered message', [user({ status: 'Responded · end_turn', uncertain: false })]],
+    ['a message still being sent', [user({ status: 'Sending', uncertain: true })]],
+    ['a message of unknown delivery', [user({ status: ACP_UNSENT.failed, uncertain: true })]],
+    ['a message without a status', [user({})]],
+    ['anything the agent reported', [{ id: 'reply', role: 'agent', text: 'Ready' } satisfies AcpMessage]],
+    ['an unsent message after an answered one', [user({ status: 'Responded · end_turn' }), user({ status: ACP_UNSENT.failed, uncertain: false })]],
+  ])('holds something with %s', (_name, messages) => {
+    expect(acpSessionHasContext({ messages })).toBe(true);
+  });
+
+  it('holds something after an interrupted turn even without a message', () => {
+    expect(acpSessionHasContext({ messages: [], interrupted: true })).toBe(true);
   });
 });

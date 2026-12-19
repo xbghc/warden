@@ -1,18 +1,7 @@
 import type { AcpStatus, AgentReadiness } from '@warden/shared';
 import type { AgentProcess, WorkbenchState } from './model.js';
 
-export type AgentMenuAction =
-  | 'connect'
-  | 'cancel'
-  | 'authenticate'
-  | 'disconnect'
-  | 'preset'
-  | 'profiles'
-  | 'channel'
-  | 'model'
-  | 'example'
-  | 'processes'
-  | 'output';
+export type AgentMenuAction = 'connect' | 'cancel' | 'authenticate' | 'disconnect' | 'profiles' | 'channel' | 'model' | 'example' | 'processes' | 'output';
 
 export interface AgentMenuItem {
   action: AgentMenuAction;
@@ -57,7 +46,7 @@ export function agentProblem(state: WorkbenchState): string | undefined {
 export function agentRemedy(state: WorkbenchState): AgentMenuItem {
   const { agentConfiguration: configuration, agentReadiness: readiness } = state;
   if (configuration.status === 'invalid') return { action: 'profiles', label: 'Fix Agent Configuration' };
-  if (configuration.status === 'missing') return { action: 'preset', label: 'Choose Agent Preset' };
+  if (configuration.status === 'missing') return { action: 'profiles', label: 'Add Agent Profile' };
   if (readiness.status === 'checking') return { action: 'cancel', label: 'Cancel Connection' };
   if (readiness.status === 'authentication_required' && readiness.authMethods?.length) return { action: 'authenticate', label: 'Authenticate Agent' };
   return { action: 'connect', label: readiness.status === 'ready' ? 'Reconnect ACP' : 'Connect ACP' };
@@ -77,8 +66,8 @@ export function agentMenu(state: WorkbenchState, processes: AgentProcess[]): Age
     items.push({ ...agentRemedy(state), description: [readiness.profile?.label, status].filter(Boolean).join(' · ') });
     if (configuration.status === 'configured' && (readiness.status === 'ready' || readiness.status === 'authentication_required'))
       items.push({ action: 'disconnect', label: 'Disconnect ACP' });
-    if (configuration.status !== 'missing') items.push({ action: 'preset', label: 'Choose Agent Preset' });
-    if (configuration.status !== 'invalid') items.push({ action: 'profiles', label: 'Agent Profiles' });
+    // Without a valid profile the remedy above already opens the profile settings.
+    if (configuration.status === 'configured') items.push({ action: 'profiles', label: 'Agent Profiles' });
     items.push({ action: 'example', label: 'Custom Agent Example' });
   }
   if (processes.length) items.push({ action: 'processes', label: 'Agent Processes', description: `${processes.length} running` });
