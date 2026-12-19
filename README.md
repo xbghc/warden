@@ -7,8 +7,8 @@ worktrees or copies. The agent does not write files, run tests or run commands.
 
 ## Install
 
-Install **Warden Big Edit** (`xbghc.warden`) in VS Code 1.106 or newer and open a trusted folder. It runs in
-desktop VS Code, Remote SSH, WSL and Dev Containers. There is no server or CLI to start.
+Install **Warden Big Edit** (`xbghc.warden`) in VS Code 1.106 or newer and open a trusted folder.
+It runs in desktop VS Code, Remote SSH, WSL and Dev Containers.
 
 Choose how tasks reach a model in the `warden.agent` setting:
 
@@ -41,8 +41,6 @@ code --install-extension packages/vscode/warden-1.1.2.vsix
    **Accept Edits** matches every edit again in your files as they are now and writes all of them,
    or none if one no longer matches. An accepted task is finished.
 
-Warden runs no Git command. Testing and committing what you accepted stay with you.
-
 ## Keyboard
 
 Use the Command Palette for `Warden` actions. In a proposed-content snapshot, **Ctrl+Alt+C**
@@ -60,7 +58,6 @@ focused, **Alt+Up** and **Alt+Down** reorder tasks.
 | [ACP design](docs/acp-design.md) | Protocol ownership, sessions and recovery |
 | [Terminology](docs/terminology.md) | Canonical names |
 | [State and security](docs/internals.md) | Saved state, locks and what can reach your files |
-| [Platform](docs/environment.md) | Local and remote hosts |
 | [Development](docs/development.md) | Build, test and release |
 
 ## License

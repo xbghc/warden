@@ -27,7 +27,7 @@ Read the relevant contract before editing. Workflow takes precedence over the cu
 | Native views, review commands and settings | [VS Code](docs/vscode.md) |
 | Saved state, locks and what can reach the user's files | [State and security](docs/internals.md); document new reads and writes in its [security model](docs/internals.md#security-model) |
 | Channels, ACP ownership, permissions and conversations | [Agent usage](docs/agent.md), [ACP design](docs/acp-design.md) |
-| Build, verification, release and platform setup | [Development](docs/development.md), [environment](docs/environment.md) |
+| Build, verification and release | [Development](docs/development.md) |
 
 ## Commands
 

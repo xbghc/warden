@@ -6,7 +6,7 @@ task keeps its proposal in its own edit list, so several tasks can be in progres
 once, without worktrees or copies. The agent does not write files, run tests or run commands.
 
 Warden requires VS Code 1.106 or newer and Workspace Trust. It runs in desktop VS Code, Remote SSH,
-WSL and Dev Containers. There is no server or CLI to start, and Warden runs no Git command.
+WSL and Dev Containers.
 
 ## Get started
 
@@ -38,8 +38,6 @@ is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/
    or none if one no longer matches. An accepted task is finished.
 
 A `TODO` or `FIXME` comment carries **Implement with Warden**, which starts a task from it.
-
-Testing and committing what you accepted stay with you.
 
 ## Guides
 
