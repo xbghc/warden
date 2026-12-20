@@ -189,8 +189,8 @@ checks:
   applied` on the review card, and lets the running agent repair and resubmit;
 - an unsaved editor on a target file blocks acceptance, shows a notice on the review card, and
   leaves the submission waiting;
-- acceptance writes every file, collapses the task into the **Applied** footer and closes the task's
-  agent process;
+- acceptance writes every file, moves the task to the **Applied** tab and closes the task's agent
+  process;
 - **Stop** during startup and during a running turn ends the task's process and renders a
   **Stopped** card;
 - a turn that finishes without calling `submit` closes its process and renders a **No Submission**
@@ -200,8 +200,8 @@ checks:
 - **Implement with Warden** on a `TODO` comment immediately runs and submits edits, while an
   identifier named `TODO` gets no lens and a stale lens creates nothing;
 - branch isolation: tasks record the checked-out branch, checkouts are noticed automatically,
-  other-branch tasks collapse into branch groups without offering review decisions, and **Move here**
-  (`move-task-to-branch`) moves a task to the checked-out branch.
+  other-branch tasks move into the **Branches** tab without offering review decisions, and
+  **Move here** (`move-task-to-branch`) moves a task to the checked-out branch.
 
 ## Release
 

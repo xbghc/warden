@@ -31,6 +31,15 @@ exports.run = async () => {
       .then((text) => text.trim().split('\n').filter(Boolean).map(JSON.parse))
       .catch(() => []);
   const model = () => workbench.sidebar.latestModel();
+  const tabCounts = async () => {
+    const state = await model();
+    return {
+      active: state.cards.length,
+      review: state.cards.filter((card) => card.status === 'review').length,
+      applied: state.applied.length,
+      branches: state.branches.reduce((sum, group) => sum + group.tasks.length, 0),
+    };
+  };
   const sendViewAction = (action) => workbench.sidebar.receive(action);
 
   console.log('Checking that the workbench resolves its Structured Review Cards webview and waits for an agent');
@@ -104,6 +113,7 @@ exports.run = async () => {
     { path: 'README.md', create: false },
     { path: 'notes/new.txt', create: true },
   ]);
+  assert.deepEqual(await tabCounts(), { active: 1, review: 1, applied: 0, branches: 0 });
   assert.equal(workbench.sidebar.resolvedView.badge?.value, 1);
   assert.equal(workbench.status.text, '$(git-pull-request) Warden: 1 to review');
 
@@ -158,6 +168,7 @@ exports.run = async () => {
   const afterAccept = await model();
   assert.deepEqual(afterAccept.cards, [], 'applied tasks leave the active card list');
   assert.deepEqual(afterAccept.applied, [{ id: task.id, title: 'Rename the greeting' }]);
+  assert.deepEqual(await tabCounts(), { active: 0, review: 0, applied: 1, branches: 0 });
   assert.equal(workbench.sidebar.resolvedView.badge, undefined);
 
   console.log('Checking Stop on a Running Card during setup and mid-turn, plus No Submission cards');
@@ -265,6 +276,7 @@ exports.run = async () => {
       tasks: [{ id: branchTask.id, title: 'Branch task', statusLabel: 'Review waiting', canStop: false }],
     },
   ]);
+  assert.deepEqual(await tabCounts(), { active: 0, review: 0, applied: 2, branches: 1 });
 
   await sendViewAction({ type: 'accept-edits', taskId: branchTask.id });
   assert.match(workbench.state().errors.find((row) => row.scope === `task:${branchTask.id}`)?.message ?? '', /^Check out main to continue/);

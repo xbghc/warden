@@ -39,7 +39,7 @@ is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/
 3. **Decide.** **Reject…** opens an inline feedback box on the card and sends your comment back to
    the running agent, which updates the edits and submits again. **Accept** matches every edit
    again in your files as they are now and writes all of them, or none if one no longer matches. An
-   accepted task collapses into the **Applied** list.
+   accepted task moves to the **Applied** tab.
 
 ## Guides
 

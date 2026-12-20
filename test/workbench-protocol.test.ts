@@ -3,6 +3,8 @@ import type { Task } from '@warden/shared';
 import type { WorkbenchState } from '../packages/vscode/src/model.js';
 import {
   buildWorkbenchViewModel,
+  cardsForTab,
+  computeWorkbenchTabCounts,
   parseWorkbenchClientMessage,
   type TaskPreviewSummary,
   type WorkbenchClientMessage,
@@ -216,5 +218,37 @@ describe('workbench card view-model builder', () => {
         ],
       },
     ]);
+    expect(computeWorkbenchTabCounts(model)).toEqual({
+      active: 5,
+      review: 1,
+      applied: 1,
+      branches: 2,
+    });
+    expect(cardsForTab(model, 'active').map((card) => card.id)).toEqual(['t-review', 't-run', 't-nosub', 't-stop', 't-idle']);
+    expect(cardsForTab(model, 'review').map((card) => card.id)).toEqual(['t-review']);
+  });
+
+  it('computes zero tab counts for an empty ready workbench and sums tasks across multiple other branches', () => {
+    const emptyModel = buildWorkbenchViewModel(baseState(), { setupRequired: false, previews: new Map() });
+    expect(computeWorkbenchTabCounts(emptyModel)).toEqual({
+      active: 0,
+      review: 0,
+      applied: 0,
+      branches: 0,
+    });
+    expect(cardsForTab(emptyModel, 'review')).toEqual([]);
+
+    const multiBranchModel = buildWorkbenchViewModel(
+      baseState({
+        tasks: [task('b1', 'One', { branch: 'feat/a' }), task('b2', 'Two', { branch: 'feat/a' }), task('b3', 'Three', { branch: 'fix/b' })],
+      }),
+      { setupRequired: false, previews: new Map() },
+    );
+    expect(computeWorkbenchTabCounts(multiBranchModel)).toEqual({
+      active: 0,
+      review: 0,
+      applied: 0,
+      branches: 3,
+    });
   });
 });

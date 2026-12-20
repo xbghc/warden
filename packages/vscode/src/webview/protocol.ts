@@ -37,6 +37,15 @@ export interface WorkbenchBranchGroup {
   tasks: WorkbenchBranchTaskRow[];
 }
 
+export type WorkbenchTab = 'active' | 'review' | 'applied' | 'branches';
+
+export interface WorkbenchTabCounts {
+  active: number;
+  review: number;
+  applied: number;
+  branches: number;
+}
+
 export interface WorkbenchViewModel {
   mode: 'loading' | 'setup' | 'ready';
   branch: string | null;
@@ -44,6 +53,19 @@ export interface WorkbenchViewModel {
   cards: WorkbenchTaskCard[];
   applied: WorkbenchAppliedRow[];
   branches: WorkbenchBranchGroup[];
+}
+
+export function computeWorkbenchTabCounts(model: WorkbenchViewModel): WorkbenchTabCounts {
+  return {
+    active: model.cards.length,
+    review: model.cards.filter((card) => card.status === 'review').length,
+    applied: model.applied.length,
+    branches: model.branches.reduce((sum, group) => sum + group.tasks.length, 0),
+  };
+}
+
+export function cardsForTab(model: WorkbenchViewModel, tab: 'active' | 'review'): WorkbenchTaskCard[] {
+  return tab === 'review' ? model.cards.filter((card) => card.status === 'review') : model.cards;
 }
 
 export interface TaskPreviewSummary {

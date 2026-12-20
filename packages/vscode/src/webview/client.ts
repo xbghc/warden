@@ -1,4 +1,13 @@
-import type { WorkbenchBranchGroup, WorkbenchClientMessage, WorkbenchHostMessage, WorkbenchTaskCard, WorkbenchViewModel } from './protocol.js';
+import {
+  cardsForTab,
+  computeWorkbenchTabCounts,
+  type WorkbenchBranchGroup,
+  type WorkbenchClientMessage,
+  type WorkbenchHostMessage,
+  type WorkbenchTab,
+  type WorkbenchTaskCard,
+  type WorkbenchViewModel,
+} from './protocol.js';
 
 declare function acquireVsCodeApi(): {
   postMessage(message: WorkbenchClientMessage): void;
@@ -22,6 +31,29 @@ const SVG = {
   trash: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3 4.5h10M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5"/></svg>`,
   edit: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M11.5 2.5a1.4 1.4 0 0 1 2 2L5.5 12.5 2.5 13.5l1-3z"/></svg>`,
 } as const;
+
+const TABS: readonly { id: WorkbenchTab; label: string; emptyText: string }[] = [
+  {
+    id: 'active',
+    label: 'Active',
+    emptyText: 'Enter a change above to start immediately, or click Implement with Warden above any TODO or FIXME comment.',
+  },
+  {
+    id: 'review',
+    label: 'Review',
+    emptyText: 'No submissions waiting for review.',
+  },
+  {
+    id: 'applied',
+    label: 'Applied',
+    emptyText: 'No applied tasks on this branch.',
+  },
+  {
+    id: 'branches',
+    label: 'Branches',
+    emptyText: 'No tasks on other branches.',
+  },
+];
 
 function iconSpan(name: keyof typeof SVG, extraClass = ''): HTMLSpanElement {
   const span = document.createElement('span');
@@ -48,10 +80,11 @@ function extensionBadge(filePath: string): string {
 }
 
 let currentState: WorkbenchViewModel = { mode: 'loading', branch: null, cards: [], applied: [], branches: [] };
+let activeTab: WorkbenchTab = 'active';
 let pendingCreateId: string | undefined;
 let openRejectTaskId: string | undefined;
 const rejectDrafts = new Map<string, string>();
-const expandedBranches = new Set<string>();
+const collapsedBranches = new Set<string>();
 let nextRequest = 0;
 
 // Persistent root elements so typing in the composer is never interrupted by background card updates.
@@ -67,7 +100,7 @@ setupButton.type = 'button';
 setupButton.addEventListener('click', () => post({ type: 'configure-acp' }));
 setupCard.append(setupText, setupButton);
 
-// Ready view: persistent composer + dynamic cards + dynamic footer
+// Ready view: compact top composer + segmented status tabs + filtered panel
 const composerCard = el('div', 'composer-card hidden');
 const composerInput = el('textarea', 'composer-input');
 composerInput.rows = 1;
@@ -79,11 +112,54 @@ composerSend.setAttribute('aria-label', 'Start Task');
 composerSend.append(iconSpan('send'));
 composerCard.append(composerInput, composerSend);
 
-const emptyHint = el('div', 'empty-hint hidden', 'Enter a change above to start immediately, or click Implement with Warden above any TODO or FIXME comment.');
-const cardsList = el('div', 'cards-list hidden');
-const footerSection = el('div', 'footer-section hidden');
+const tabStrip = el('div', 'tab-strip hidden');
+tabStrip.setAttribute('role', 'tablist');
+tabStrip.setAttribute('aria-label', 'Task views');
 
-container.append(bannerError, setupCard, composerCard, emptyHint, cardsList, footerSection);
+const tabButtons = new Map<WorkbenchTab, { button: HTMLButtonElement; badge: HTMLSpanElement }>();
+for (let i = 0; i < TABS.length; i++) {
+  const spec = TABS[i]!;
+  const button = el('button', 'tab');
+  button.type = 'button';
+  button.id = `tab-${spec.id}`;
+  button.setAttribute('role', 'tab');
+  button.setAttribute('aria-controls', 'workbench-tabpanel');
+  const badge = el('span', 'tab-num', '0');
+  button.append(document.createTextNode(spec.label), badge);
+  button.addEventListener('click', () => {
+    if (activeTab !== spec.id) {
+      activeTab = spec.id;
+      render();
+    }
+  });
+  button.addEventListener('keydown', (event) => {
+    let nextIndex = -1;
+    if (event.key === 'ArrowRight') nextIndex = (i + 1) % TABS.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (i - 1 + TABS.length) % TABS.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = TABS.length - 1;
+    if (nextIndex >= 0) {
+      event.preventDefault();
+      const targetTab = TABS[nextIndex]!.id;
+      activeTab = targetTab;
+      render();
+      tabButtons.get(targetTab)?.button.focus();
+    }
+  });
+  tabButtons.set(spec.id, { button, badge });
+  tabStrip.append(button);
+}
+
+const tabPanel = el('div', 'tab-panel hidden');
+tabPanel.id = 'workbench-tabpanel';
+tabPanel.setAttribute('role', 'tabpanel');
+
+const emptyHint = el('div', 'empty-hint hidden');
+const cardsList = el('div', 'cards-list hidden');
+const tabList = el('div', 'tab-list hidden');
+tabPanel.append(emptyHint, cardsList, tabList);
+
+container.append(bannerError, setupCard, composerCard, tabStrip, tabPanel);
 root.replaceChildren(container);
 
 function syncComposerControls() {
@@ -157,7 +233,6 @@ function buildReviewCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLTex
 
   const title = el('div', 'card__title', card.title);
   article.append(top, title);
-
   if (card.summary) article.append(el('div', 'card__summary', card.summary));
   for (const notice of card.notices) article.append(el('div', 'card__notice', notice));
 
@@ -322,8 +397,8 @@ function buildCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLTextAreaE
 }
 
 function buildBranchGroup(group: WorkbenchBranchGroup): HTMLElement {
-  const wrap = el('div', 'branch-group');
-  const expanded = expandedBranches.has(group.branch);
+  const wrap = el('section', 'card branch-card');
+  const expanded = !collapsedBranches.has(group.branch);
   const toggle = el('button', 'branch-toggle');
   toggle.type = 'button';
   toggle.setAttribute('aria-expanded', String(expanded));
@@ -334,8 +409,8 @@ function buildBranchGroup(group: WorkbenchBranchGroup): HTMLElement {
     el('span', 'branch-count', String(group.tasks.length)),
   );
   toggle.addEventListener('click', () => {
-    if (expanded) expandedBranches.delete(group.branch);
-    else expandedBranches.add(group.branch);
+    if (expanded) collapsedBranches.add(group.branch);
+    else collapsedBranches.delete(group.branch);
     render();
   });
   wrap.append(toggle);
@@ -392,15 +467,28 @@ function render() {
 
   const ready = state.mode === 'ready';
   composerCard.classList.toggle('hidden', !ready);
+  tabStrip.classList.toggle('hidden', !ready);
+  tabPanel.classList.toggle('hidden', !ready);
   if (!ready) {
-    emptyHint.classList.add('hidden');
-    cardsList.classList.add('hidden');
-    footerSection.classList.add('hidden');
     return;
   }
 
   composerInput.placeholder = state.branch ? `New task on ${state.branch}…` : 'New task…';
   syncComposerControls();
+
+  const counts = computeWorkbenchTabCounts(state);
+  for (const spec of TABS) {
+    const entry = tabButtons.get(spec.id);
+    if (!entry) continue;
+    const selected = activeTab === spec.id;
+    entry.button.classList.toggle('tab--active', selected);
+    entry.button.setAttribute('aria-selected', String(selected));
+    entry.button.tabIndex = selected ? 0 : -1;
+    const count = counts[spec.id];
+    entry.badge.textContent = String(count);
+    entry.badge.classList.toggle('tab-num--accent', spec.id === 'review' && count > 0);
+  }
+  tabPanel.setAttribute('aria-labelledby', `tab-${activeTab}`);
 
   // If the task whose inline reject box was open is no longer waiting for review, close it.
   if (openRejectTaskId && !state.cards.some((card) => card.id === openRejectTaskId && card.status === 'review')) {
@@ -418,33 +506,48 @@ function render() {
         }
       : undefined;
 
-  const hasAnyItems = state.cards.length > 0 || state.applied.length > 0 || state.branches.length > 0;
-  emptyHint.classList.toggle('hidden', hasAnyItems);
+  const spec = TABS.find((item) => item.id === activeTab)!;
 
-  cardsList.classList.toggle('hidden', state.cards.length === 0);
-  cardsList.replaceChildren(...state.cards.map((card) => buildCard(card, activeReject?.taskId === card.id ? activeReject.element : undefined)));
-
-  if (activeReject) {
-    activeReject.element.focus();
-    activeReject.element.setSelectionRange(activeReject.start, activeReject.end);
+  if (activeTab === 'active' || activeTab === 'review') {
+    const visibleCards = cardsForTab(state, activeTab);
+    tabList.classList.add('hidden');
+    tabList.replaceChildren();
+    emptyHint.textContent = spec.emptyText;
+    emptyHint.classList.toggle('hidden', visibleCards.length > 0);
+    cardsList.classList.toggle('hidden', visibleCards.length === 0);
+    cardsList.replaceChildren(...visibleCards.map((card) => buildCard(card, activeReject?.taskId === card.id ? activeReject.element : undefined)));
+    if (activeReject && visibleCards.some((card) => card.id === activeReject.taskId)) {
+      activeReject.element.focus();
+      activeReject.element.setSelectionRange(activeReject.start, activeReject.end);
+    }
+    return;
   }
 
-  const hasFooter = state.applied.length > 0 || state.branches.length > 0;
-  footerSection.classList.toggle('hidden', !hasFooter);
-  if (hasFooter) {
-    const footerNodes: HTMLElement[] = [];
-    for (const item of state.applied) {
-      const row = el('div', 'applied-row');
-      const title = el('span', 'applied-row__title', item.title);
-      title.title = item.title;
-      row.append(iconSpan('passFilled', 'icon--passed'), title, el('span', 'applied-row__tag', 'Applied'), hoverButtons(item.id));
-      footerNodes.push(row);
-    }
-    for (const group of state.branches) {
-      footerNodes.push(buildBranchGroup(group));
-    }
-    footerSection.replaceChildren(...footerNodes);
+  cardsList.classList.add('hidden');
+  cardsList.replaceChildren();
+
+  if (activeTab === 'applied') {
+    emptyHint.textContent = spec.emptyText;
+    emptyHint.classList.toggle('hidden', state.applied.length > 0);
+    tabList.classList.toggle('hidden', state.applied.length === 0);
+    tabList.replaceChildren(
+      ...state.applied.map((item) => {
+        const row = el('div', 'card applied-card');
+        const line = el('div', 'applied-row');
+        const title = el('span', 'applied-row__title', item.title);
+        title.title = item.title;
+        line.append(iconSpan('passFilled', 'icon--passed'), title, el('span', 'applied-row__tag', 'Applied'), hoverButtons(item.id));
+        row.append(line);
+        return row;
+      }),
+    );
+    return;
   }
+
+  emptyHint.textContent = spec.emptyText;
+  emptyHint.classList.toggle('hidden', state.branches.length > 0);
+  tabList.classList.toggle('hidden', state.branches.length === 0);
+  tabList.replaceChildren(...state.branches.map((group) => buildBranchGroup(group)));
 }
 
 window.addEventListener('message', (event: MessageEvent<WorkbenchHostMessage>) => {
@@ -457,6 +560,10 @@ window.addEventListener('message', (event: MessageEvent<WorkbenchHostMessage>) =
     pendingCreateId = undefined;
     composerInput.value = '';
     resizeComposer();
+    if (activeTab !== 'active') {
+      activeTab = 'active';
+      render();
+    }
   } else if (message.type === 'task-create-failed' && message.requestId === pendingCreateId) {
     pendingCreateId = undefined;
     syncComposerControls();

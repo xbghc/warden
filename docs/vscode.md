@@ -29,10 +29,12 @@ Until an agent is available the view shows only a **Configure ACP** card, which 
 [agent menu](#agent-menu). While the first connection is in progress the view stays empty. On the
 `anthropic` channel the workbench is available immediately.
 
-Each open task on the checked-out branch renders as its own card:
+Each open task on the checked-out branch renders as its own card under segmented status tabs
+(**Active**, **Review**, **Applied** and **Branches**):
 
-- **Ready for Review** (accented left border) when a submission is waiting, showing the agent's
-  summary, changed files (`Edited` / `New`), and full-width **Accept** and **Reject…** actions;
+- **Ready for Review** (accented left border, shown in **Active** and **Review**) when a submission
+  is waiting, showing the agent's summary, changed files (`Edited` / `New`), and full-width
+  **Accept** and **Reject…** actions;
 - **Running** with a spinner, channel label and **Stop** button while the agent connects or
   proposes edits;
 - **No Submission** or **Failed** (warning border) showing the agent's message or failure reason
@@ -40,9 +42,10 @@ Each open task on the checked-out branch renders as its own card:
 - **Stopped** when stopped by the user.
 
 Stopped, failed and unsubmitted tasks take no further work and must be deleted and recreated with a
-clearer prompt. Accepted tasks collapse into compact single-line **Applied** rows at the bottom of
-the view. The view badge and a status bar item count the submissions waiting for review. The list
-refreshes itself; **Warden: Refresh** in the Command Palette reads it again on request.
+clearer prompt. Accepted tasks move into the **Applied** tab, and tasks created on other Git
+branches appear under the **Branches** tab. The view badge, the **Review** tab counter and a status
+bar item count the submissions waiting for review. The list refreshes itself; **Warden: Refresh** in
+the Command Palette reads it again on request.
 
 ### Agent menu
 
@@ -58,10 +61,10 @@ not announced again until a new attempt has started. Nothing else in the window 
 
 ### Branches
 
-A task belongs to the branch that was checked out when it was created. The top level lists the tasks
-of the checked-out branch, together with tasks of no branch: those created in a folder without a
-repository or on a detached HEAD. Tasks of every other branch sit in one collapsed row per branch at
-the bottom, showing the branch name and the number of tasks.
+A task belongs to the branch that was checked out when it was created. **Active**, **Review** and
+**Applied** list the tasks of the checked-out branch, together with tasks of no branch: those
+created in a folder without a repository or on a detached HEAD. Tasks of every other branch sit in
+the **Branches** tab, grouped by branch with the task count.
 
 A task of another branch can be renamed, stopped and deleted. Its submission is not offered for a
 decision, because accepting writes the files that are checked out; accepting or rejecting from
@@ -99,8 +102,8 @@ Edits…** in the Command Palette). A decision covers the whole submission.
   **Escape** or **Cancel** closes). Its text is returned to the running agent as the result of
   `submit` and the edit list is kept so the agent can revise and submit again.
 - **Accept** matches every edit again in the files as they are then and writes all of them, or
-  none. After a successful write the task collapses into the **Applied** rows and its agent session
-  is closed. If an edit does not match, nothing is written, the card lists `Edit #N cannot be
+  none. After a successful write the task moves to the **Applied** tab and its agent session is
+  closed. If an edit does not match, nothing is written, the card lists `Edit #N cannot be
   applied`, and the running agent receives the same message so it can redo those edits and submit
   again.
 - Accepting is refused while a file the submission changes has unsaved changes in an editor. Save or

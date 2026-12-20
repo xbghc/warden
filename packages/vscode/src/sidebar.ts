@@ -15,8 +15,8 @@ import {
 export { onBranch };
 
 /**
- * The Structured Review Cards workbench view (`warden.task`): an inline composer card, active task
- * cards for the checked-out branch, compact applied rows and collapsible branch groups.
+ * The Structured Review Cards workbench view (`warden.task`): a compact inline composer card,
+ * segmented status tabs (`Active`, `Review`, `Applied`, `Branches`) and structured task cards.
  */
 export class Sidebar implements vscode.WebviewViewProvider, vscode.Disposable {
   private readonly registration: vscode.Disposable;

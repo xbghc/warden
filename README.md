@@ -44,7 +44,7 @@ code --install-extension packages/vscode/warden-1.4.0.vsix
 3. **Decide.** **Reject…** opens an inline feedback box on the card and sends your comment back to
    the running agent, which updates the list and submits again. **Accept** matches every edit again
    in your files as they are now and writes all of them, or none if one no longer matches. An
-   accepted task collapses into the **Applied** list.
+   accepted task moves to the **Applied** tab.
 
 ## Keyboard
 
