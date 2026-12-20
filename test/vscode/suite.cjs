@@ -129,6 +129,50 @@ exports.run = async () => {
   assert.equal((await vscode.workspace.openTextDocument(creation.original)).getText(), '');
   assert.equal((await vscode.workspace.openTextDocument(creation.modified)).getText(), 'New\n');
 
+  console.log('Checking inline diff comments: immediate send, queueing while agent works, cancelling queued comments and automatic flush');
+  await sendViewAction({ type: 'open-diff', taskId: task.id, path: 'README.md' });
+  const activeDiff = vscode.window.tabGroups.activeTabGroup.activeTab.input;
+  const readmeOriginalDoc = await vscode.workspace.openTextDocument(activeDiff.original);
+  const readmeProposedDoc = await vscode.workspace.openTextDocument(activeDiff.modified);
+  assert.equal((await workbench.reviewComments.provideCommentingRanges(readmeProposedDoc)).length, 1, 'proposed snapshot accepts inline comments');
+  assert.equal((await workbench.reviewComments.provideCommentingRanges(readmeOriginalDoc)).length, 1, 'original side in review diff accepts inline comments');
+
+  const thread1 = workbench.reviewComments.createThread(activeDiff.modified, new vscode.Range(0, 0, 0, 8));
+  await vscode.commands.executeCommand('warden.submitDiffComment', { thread: thread1, text: 'WAIT_FOR_GATE: inspect greeting' });
+  assert.equal(thread1.label, 'Sent to agent');
+  assert.equal(thread1.canReply, false);
+  await eventually(() => exists(`${fixture.journal}.working`), 'the agent to begin working on the first inline comment');
+  assert(workbench.state().running.includes(task.id), 'an immediate inline comment resumes the agent turn');
+
+  const thread2 = workbench.reviewComments.createThread(creation.modified, new vscode.Range(0, 0, 0, 3));
+  await vscode.commands.executeCommand('warden.submitDiffComment', { thread: thread2, text: 'Revise note in queued comment' });
+  const thread3 = workbench.reviewComments.createThread(activeDiff.original, new vscode.Range(0, 0, 0, 8));
+  await vscode.commands.executeCommand('warden.submitDiffComment', { thread: thread3, text: 'Cancelled queued comment' });
+  assert.equal(thread2.label, 'Queued · sends when agent returns');
+  assert.equal(workbench.state().queuedComments[task.id], 2);
+  assert.match((await model()).cards[0].statusLabel, /2 queued comments/);
+
+  await vscode.commands.executeCommand('warden.deleteQueuedDiffComment', thread3);
+  assert.equal(workbench.state().queuedComments[task.id], 1);
+  assert.match((await model()).cards[0].statusLabel, /1 queued comment/);
+
+  await fs.writeFile(`${fixture.journal}.release`, 'go');
+  await eventually(() => workbench.state().reviewing.includes(task.id), 'the queued comment to flush automatically and reach the next review');
+  const submittedFeedback = await submits();
+  assert(
+    submittedFeedback.some((row) => row.includes('README.md:1 (proposed file)') && row.includes('> 1 | Proposed') && row.includes('WAIT_FOR_GATE')),
+    'first inline comment carried file, line, side and quoted snippet',
+  );
+  assert(
+    submittedFeedback.some((row) => row.includes('notes/new.txt:1 (proposed file)') && row.includes('Revise note in queued comment')),
+    'queued comment flushed automatically as soon as the agent returned',
+  );
+  assert(!submittedFeedback.some((row) => row.includes('Cancelled queued comment')), 'cancelled queued comment was never sent to the agent');
+  await eventually(
+    () => vscode.workspace.openTextDocument(creation.modified).then((doc) => doc.getText() === 'Revised note\n'),
+    'the open diff snapshot to refresh live in place',
+  );
+
   // Dismissing the Command Palette reject prompt still decides nothing.
   workbench.ask = async () => undefined;
   await vscode.commands.executeCommand('warden.rejectEdits', task.id);

@@ -32,8 +32,11 @@ an autonomous coding agent: it runs no command and writes nothing on its own.
    shows **Ready for Review** with the agent's summary and the files it would change.
 4. **Review.** The user opens native diffs of the current file against the proposed content.
 5. **Decide.** A decision covers the whole submission.
-   - **Reject** with a comment: the comment goes back to the agent as the `submit` result in the
-     running turn, the edit list is kept, and the loop returns to step 2.
+   - **Comment in the diff or Reject** on the card: an inline comment in the diff editor (or a
+     rejection comment on the card) goes back to the agent as the `submit` result in the running
+     turn, the edit list is kept, and the loop returns to step 2. Comments added in the diff while
+     the agent is already revising queue on the task and are sent automatically when the agent
+     submits again.
    - **Accept**: Warden matches every edit again in the current files. If all match, it writes them,
      the task is finished and its agent session is closed. If any does not, it writes nothing and
      tells the running agent which edit cannot be applied; the loop returns to step 2.

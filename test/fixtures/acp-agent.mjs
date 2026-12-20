@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -151,11 +151,37 @@ async function handleWorkbenchPrompt(id, text) {
     if (text === 'Rename the greeting') {
       await mcp.call('add_edit', { path: 'README.md', old_text: 'Baseline', new_text: 'Proposed' });
       await mcp.call('add_file', { path: 'notes/new.txt', content: 'New\n' });
+      let noteId = 2;
       let reply = await mcp.call('submit', { summary: 'Change the greeting' });
       while (reply.result.isError || reply.result.content[0].text.includes('Their feedback:')) {
         const feedback = reply.result.content[0].text;
         appendFileSync(`${journal}.submits`, `${JSON.stringify(feedback)}\n`);
-        if (feedback.includes('Edit #1 cannot be applied')) {
+        if (feedback.includes('WAIT_FOR_GATE')) {
+          writeFileSync(`${journal}.working`, '1');
+          const deadline = Date.now() + 15_000;
+          while (!existsSync(`${journal}.release`) && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+          }
+          try {
+            unlinkSync(`${journal}.release`);
+          } catch {}
+          try {
+            unlinkSync(`${journal}.working`);
+          } catch {}
+          reply = await mcp.call('submit', { summary: 'Addressed gated comment' });
+        } else if (feedback.includes('Revise note')) {
+          await mcp.call('remove_edit', { id: noteId });
+          await mcp.call('add_file', { path: 'notes/new.txt', content: 'Revised note\n' });
+          noteId = 3;
+          reply = await mcp.call('submit', { summary: 'Revised note from queued comment' });
+        } else if (feedback.includes('Say Hello instead')) {
+          if (noteId !== 2) {
+            await mcp.call('remove_edit', { id: noteId });
+            await mcp.call('add_file', { path: 'notes/new.txt', content: 'New\n' });
+            noteId = 4;
+          }
+          reply = await mcp.call('submit', { summary: 'Resubmitted after rejection' });
+        } else if (feedback.includes('Edit #1 cannot be applied')) {
           const current = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trim();
           await mcp.call('remove_edit', { id: 1 });
           await mcp.call('add_edit', { path: 'README.md', old_text: current, new_text: 'Proposed' });

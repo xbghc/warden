@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 import { watch } from 'node:fs';
 import type { FSWatcher } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import { TaskStore, WardenError, checkedOut } from '@warden/engine';
@@ -18,6 +18,7 @@ import { PerformanceLog } from './performance.js';
 import type { PerformanceSpan } from './performance.js';
 import { agentMenu, agentProblem, agentRemedy, processRow } from './agent-menu.js';
 import type { AgentMenuAction } from './agent-menu.js';
+import { ReviewComments } from './review-comments.js';
 import { Sidebar, onBranch } from './sidebar.js';
 import type { TaskPreviewSummary, WorkbenchClientMessage } from './webview/protocol.js';
 import { TodoLens } from './todo-lens.js';
@@ -46,6 +47,7 @@ export class Workbench {
   private activation?: PerformanceSpan;
   private readonly status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 20);
   private readonly documents: Documents;
+  private readonly reviewComments: ReviewComments;
   private readonly conversations: AcpConversations;
   private readonly agentSetup: AcpAgentSetup;
   private readonly sidebar: Sidebar;
@@ -96,6 +98,23 @@ export class Workbench {
       () => void this.refresh(),
       (_folder, taskId) => this.elsewhere(this.tasks.find((task) => task.id === taskId)),
     );
+    this.conversations.onReviewLifecycle({
+      commentsDispatched: (folder, taskId, ids) => this.reviewComments.markSent(folder, taskId, ids),
+      submissionReady: (folder, taskId) => {
+        this.reviewComments.clearSent(folder, taskId);
+        void this.refreshOpenDiffs(folder, taskId);
+      },
+      sessionEnded: (folder, taskId) => {
+        this.reviewComments.clearTask(folder, taskId);
+        this.documents.releaseTask(folder, taskId);
+      },
+    });
+    this.reviewComments = new ReviewComments(
+      this.documents,
+      (folder, taskId) => this.canCommentOnTask(folder, taskId),
+      (folder, taskId, comment) => this.conversations.submitReviewComment(folder, taskId, comment),
+      (folder, taskId, commentId) => this.conversations.removeQueuedComment(folder, taskId, commentId),
+    );
     this.sidebar = new Sidebar(
       this.extensionUri,
       () => this.state(),
@@ -108,6 +127,8 @@ export class Workbench {
     this.status.command = 'warden.task.focus';
     context.subscriptions.push(
       this.agentSetup,
+      this.documents,
+      this.reviewComments,
       this.sidebar,
       this.todos,
       // Only the user's own saved files: a review snapshot is not theirs to implement against.
@@ -147,6 +168,20 @@ export class Workbench {
     };
     context.subscriptions.push(
       vscode.commands.registerCommand('warden.implementTodo', (uri?: vscode.Uri, line?: number) => this.run('tasks', () => this.implementTodo(uri, line))),
+      vscode.commands.registerCommand('warden.submitDiffComment', (reply?: vscode.CommentReply) =>
+        this.run('tasks', async () => {
+          if (!this.ready) {
+            await this.configureAgents();
+            return;
+          }
+          await this.reviewComments.submitReply(reply);
+        }),
+      ),
+      vscode.commands.registerCommand('warden.deleteQueuedDiffComment', (target?: vscode.CommentThread | vscode.Comment | string) =>
+        this.run('tasks', () => {
+          this.reviewComments.deleteQueued(target);
+        }),
+      ),
     );
     for (const [name, action] of Object.entries(commands))
       context.subscriptions.push(
@@ -215,6 +250,7 @@ export class Workbench {
     const running: string[] = [];
     const activity: Record<string, string> = {};
     const details: Record<string, string> = {};
+    const queuedComments: Record<string, number> = {};
     for (const task of this.tasks) {
       if (!folder) continue;
       if (this.conversations.isRunning(folder, task.id)) running.push(task.id);
@@ -222,6 +258,8 @@ export class Workbench {
       if (label) activity[task.id] = label;
       const detail = this.conversations.detail(folder, task.id);
       if (detail) details[task.id] = detail;
+      const queued = this.conversations.queuedCommentCount(folder, task.id);
+      if (queued > 0) queuedComments[task.id] = queued;
     }
     return {
       folder,
@@ -237,6 +275,7 @@ export class Workbench {
       running,
       activity,
       details,
+      queuedComments,
       errors: [...this.errors.values()],
     };
   }
@@ -305,6 +344,9 @@ export class Workbench {
         if (this.store) {
           this.observe(await checkedOut(this.store.folder));
           this.tasks = (await this.store.load()).tasks;
+          for (const task of this.tasks) {
+            if (onBranch(task, this.branch)) this.conversations.flushQueuedComments(this.store.folder, task.id);
+          }
         }
         this.errors.delete('load');
       } catch (error) {
@@ -608,8 +650,66 @@ export class Workbench {
     }
   }
 
+  private canCommentOnTask(folder: string, taskId: string): boolean {
+    if (this.store?.folder !== folder) return false;
+    const task = this.tasks.find((row) => row.id === taskId);
+    return !!task && onBranch(task, this.branch) && this.conversations.hasActiveSession(folder, taskId);
+  }
+
+  private async refreshOpenDiffs(folder: string, taskId: string) {
+    if (this.store?.folder !== folder) return;
+    const task = this.tasks.find((row) => row.id === taskId) ?? {
+      id: taskId,
+      title: '',
+      createdAt: '',
+      agent: { kind: 'acp' as const },
+      status: 'open' as const,
+      branch: this.branch,
+    };
+    const preview = await this.preview(task).catch(() => undefined);
+    if (!preview) return;
+    const proposedByPath = new Map<string, string>();
+    for (const file of preview.files) {
+      if (file.proposed !== undefined) proposedByPath.set(file.path, file.proposed);
+    }
+    const fallbackByPath = new Map<string, string>();
+    for (const file of preview.files) {
+      if (!proposedByPath.has(file.path) && file.original !== undefined) fallbackByPath.set(file.path, file.original);
+    }
+    // Also read disk for any open snapshot whose edits were removed altogether in the revised submission.
+    await this.documents.refreshTask(folder, taskId, (relativePath, side) => {
+      if (side === 'base') return '';
+      return proposedByPath.get(relativePath) ?? fallbackByPath.get(relativePath);
+    });
+    // If an open snapshot belonged to a file that now has zero records in the edit list, sync it to the current file on disk.
+    const untouchedPaths = new Set<string>();
+    for (const group of vscode.window.tabGroups.all) {
+      for (const tab of group.tabs) {
+        const input = tab.input;
+        const uris = input instanceof vscode.TabInputTextDiff ? [input.modified] : input instanceof vscode.TabInputText ? [input.uri] : [];
+        for (const uri of uris) {
+          const snap = uri.scheme === 'warden-review' ? this.documents.peek(uri) : undefined;
+          if (snap?.folder === folder && snap.taskId === taskId && snap.side === 'proposed' && !proposedByPath.has(snap.path)) {
+            untouchedPaths.add(snap.path);
+          }
+        }
+      }
+    }
+    if (untouchedPaths.size > 0) {
+      const diskContents = new Map<string, string>();
+      await Promise.all(
+        [...untouchedPaths].map(async (rel) => {
+          const text = await readFile(path.join(folder, rel), 'utf8').catch(() => '');
+          diskContents.set(rel, text);
+        }),
+      );
+      await this.documents.refreshTask(folder, taskId, (relativePath, side) => (side === 'proposed' ? diskContents.get(relativePath) : undefined));
+    }
+  }
+
   /** Left is the user's file as it is now; right is a read-only snapshot of what accepting would write. */
   private async openDiff(target?: TaskTarget, explicitPath?: string) {
+    const folder = this.requireStore().folder;
     const id = targetTaskId(target);
     const filePath = explicitPath ?? (target && typeof target === 'object' && 'path' in target ? target.path : undefined);
     const task = id ? this.tasks.find((row) => row.id === id) : undefined;
@@ -619,8 +719,9 @@ export class Workbench {
     if (file.proposed === undefined)
       throw new Error('These edits no longer match your files. Reject them so the agent can redo them against the current content.');
     const name = path.posix.basename(file.path);
-    const left = file.original === undefined ? await this.documents.add(name, '', file.path) : vscode.Uri.file(file.absolute);
-    const right = await this.documents.add(name, file.proposed, file.path);
+    const left =
+      file.original === undefined ? await this.documents.add(name, '', file.path, { folder, taskId: task.id, side: 'base' }) : vscode.Uri.file(file.absolute);
+    const right = await this.documents.add(name, file.proposed, file.path, { folder, taskId: task.id, side: 'proposed' });
     await vscode.commands.executeCommand('vscode.diff', left, right, `${file.path} (${task.title})`, { preview: true });
   }
 

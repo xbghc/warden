@@ -13,9 +13,16 @@ import { acpErrorMessage } from './diagnostics.js';
 import { ApiSession } from '../edits/api-session.js';
 import { EDIT_INSTRUCTIONS } from '../edits/instructions.js';
 import { EditToolServer } from '../edits/mcp.js';
+import { formatReviewComments, type ReviewCommentInput } from '../edits/review-comments-format.js';
 import { EditSession, fileEditStore, type EditSubmission, type EditVerdict } from '../edits/session.js';
 
 export type TaskRunOutcome = 'stopped' | 'unsubmitted' | 'failed';
+
+export interface ReviewLifecycleHandlers {
+  commentsDispatched?: (folder: string, taskId: string, commentIds: string[]) => void;
+  submissionReady?: (folder: string, taskId: string, submission: EditSubmission) => void;
+  sessionEnded?: (folder: string, taskId: string) => void;
+}
 
 interface TaskRun {
   binding: AcpBinding;
@@ -60,6 +67,8 @@ export class AcpConversations {
   private readonly stores = new Map<string, TaskStore>();
   private readonly stopping = new Set<string>();
   private readonly deleting = new Set<string>();
+  private readonly queuedComments = new Map<string, ReviewCommentInput[]>();
+  private lifecycle: ReviewLifecycleHandlers = {};
   private readonly subscriptions: vscode.Disposable[] = [];
   private closed = false;
 
@@ -82,6 +91,10 @@ export class AcpConversations {
         if (event.affectsConfiguration('warden.acpAgents') || event.affectsConfiguration('warden.acpAllowedTools')) this.changed();
       }),
     );
+  }
+
+  onReviewLifecycle(handlers: ReviewLifecycleHandlers) {
+    this.lifecycle = handlers;
   }
 
   private key(folder: string, taskId: string) {
@@ -127,20 +140,61 @@ export class AcpConversations {
       active: true,
       stopped: false,
     } as TaskRun;
+    const key = this.key(folder, taskId);
     entry.edits = new EditSession({
       root: folder,
       store: fileEditStore(entry.editsFile),
-      // The agent's submit call stays open until the user answers in the workbench.
+      // The agent's submit call stays open until the user answers in the workbench, unless inline
+      // diff comments were queued while the agent was working and can be flushed immediately.
       review: (submission, signal) =>
         new Promise<EditVerdict>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(new Error('The agent stopped waiting.'));
+            return;
+          }
+          const queued = this.queuedComments.get(key);
+          if (queued?.length && !this.blocked(folder, taskId)) {
+            const batch = queued.splice(0);
+            this.queuedComments.delete(key);
+            this.log.write('info', 'review.comments.flushed', { task: taskId, submission: submission.id, comments: batch.length });
+            this.lifecycle.submissionReady?.(folder, taskId, submission);
+            this.lifecycle.commentsDispatched?.(
+              folder,
+              taskId,
+              batch.map((item) => item.id),
+            );
+            this.changed();
+            resolve({ decision: 'reject', comment: formatReviewComments(batch) });
+            return;
+          }
           const settle = () => {
             if (entry.review?.submission !== submission) return false;
             entry.review = undefined;
             this.changed();
             return true;
           };
-          entry.review = { binding: entry.binding, submission, decide: (verdict) => settle() && resolve(verdict) };
+          entry.review = {
+            binding: entry.binding,
+            submission,
+            decide: (verdict) => {
+              if (!settle()) return;
+              const pendingQueued = this.queuedComments.get(key)?.splice(0) ?? [];
+              this.queuedComments.delete(key);
+              if (pendingQueued.length && verdict.decision === 'reject') {
+                this.lifecycle.commentsDispatched?.(
+                  folder,
+                  taskId,
+                  pendingQueued.map((item) => item.id),
+                );
+                const merged = [formatReviewComments(pendingQueued), verdict.comment.trim()].filter(Boolean).join('\n\n');
+                resolve({ decision: 'reject', comment: merged });
+                return;
+              }
+              resolve(verdict);
+            },
+          };
           signal.addEventListener('abort', () => settle() && reject(new Error('The agent stopped waiting.')), { once: true });
+          this.lifecycle.submissionReady?.(folder, taskId, submission);
           this.changed();
         }),
       applied: () => {
@@ -252,6 +306,8 @@ export class AcpConversations {
           created.error = undefined;
         }
       } finally {
+        this.queuedComments.delete(key);
+        this.lifecycle.sessionEnded?.(folder, taskId);
         if (created) {
           created.active = false;
           await created.session.close().catch(() => undefined);
@@ -327,6 +383,75 @@ export class AcpConversations {
     return this.entries.get(this.key(folder, taskId))?.review;
   }
 
+  queuedCommentCount(folder: string, taskId: string): number {
+    return this.queuedComments.get(this.key(folder, taskId))?.length ?? 0;
+  }
+
+  /**
+   * Sends an inline diff comment immediately when a submission is waiting, or queues it while the
+   * agent is working so it flushes automatically when the agent calls `submit` again.
+   */
+  submitReviewComment(folder: string, taskId: string, comment: ReviewCommentInput): 'sent' | 'queued' {
+    if (!comment.body.trim()) throw new Error('Enter a review comment first.');
+    if (!this.hasActiveSession(folder, taskId)) throw new Error('This task is no longer running.');
+    const blocked = this.blocked(folder, taskId);
+    if (blocked) throw new Error(blocked);
+    const key = this.key(folder, taskId);
+    const entry = this.entries.get(key);
+    if (entry?.review) {
+      const submissionId = entry.review.submission.id;
+      const prior = this.queuedComments.get(key)?.splice(0) ?? [];
+      this.queuedComments.delete(key);
+      const batch = [...prior, comment];
+      this.log.write('info', 'review.comment.sent', { task: taskId, submission: submissionId, comments: batch.length });
+      this.lifecycle.commentsDispatched?.(
+        folder,
+        taskId,
+        batch.map((item) => item.id),
+      );
+      entry.review.decide({ decision: 'reject', comment: formatReviewComments(batch) });
+      return 'sent';
+    }
+    const list = this.queuedComments.get(key) ?? [];
+    list.push(comment);
+    this.queuedComments.set(key, list);
+    this.log.write('info', 'review.comment.queued', { task: taskId, queued: list.length });
+    this.changed();
+    return 'queued';
+  }
+
+  removeQueuedComment(folder: string, taskId: string, commentId: string): boolean {
+    const key = this.key(folder, taskId);
+    const list = this.queuedComments.get(key);
+    if (!list) return false;
+    const index = list.findIndex((item) => item.id === commentId);
+    if (index < 0) return false;
+    list.splice(index, 1);
+    if (list.length === 0) this.queuedComments.delete(key);
+    this.log.write('info', 'review.comment.dequeued', { task: taskId, queued: list.length });
+    this.changed();
+    return true;
+  }
+
+  /** Flushes queued comments that waited while a different branch was checked out. */
+  flushQueuedComments(folder: string, taskId: string): boolean {
+    const key = this.key(folder, taskId);
+    const entry = this.entries.get(key);
+    const queued = this.queuedComments.get(key);
+    if (!entry?.review || !queued?.length || this.blocked(folder, taskId)) return false;
+    const submissionId = entry.review.submission.id;
+    const batch = queued.splice(0);
+    this.queuedComments.delete(key);
+    this.log.write('info', 'review.comments.flushed', { task: taskId, submission: submissionId, comments: batch.length });
+    this.lifecycle.commentsDispatched?.(
+      folder,
+      taskId,
+      batch.map((item) => item.id),
+    );
+    entry.review.decide({ decision: 'reject', comment: formatReviewComments(batch) });
+    return true;
+  }
+
   /** Titles are not part of a binding's identity, so a rename updates live runs in place. */
   retitle(folder: string, taskId: string, title: string) {
     const entry = this.entries.get(this.key(folder, taskId));
@@ -356,6 +481,8 @@ export class AcpConversations {
 
   async forgetTask(folder: string, taskId: string) {
     const key = this.key(folder, taskId);
+    this.queuedComments.delete(key);
+    this.lifecycle.sessionEnded?.(folder, taskId);
     const entry = this.entries.get(key);
     if (!entry) return;
     await entry.session.close();

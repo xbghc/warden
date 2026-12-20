@@ -207,12 +207,14 @@ export function buildWorkbenchViewModel(
       continue;
     }
     if (running || activity === 'Connecting' || activity === 'Running') {
+      const queued = state.queuedComments?.[task.id] ?? 0;
+      const baseLabel = activity === 'Connecting' ? 'Connecting…' : 'Reading files & proposing edits…';
       cards.push({
         id: task.id,
         title: task.title,
         channelLabel,
         status: 'running',
-        statusLabel: activity === 'Connecting' ? 'Connecting…' : 'Reading files & proposing edits…',
+        statusLabel: queued > 0 ? `${baseLabel} · ${queued} queued ${queued === 1 ? 'comment' : 'comments'}` : baseLabel,
         notices: taskErrors,
         files: [],
         canStop: true,

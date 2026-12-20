@@ -183,8 +183,11 @@ checks:
   in the user's folder with the MCP edit tools, and two running processes in the agent menu;
 - review card: **Ready for Review** pill, submission summary, changed-file list (`Edited` / `New`),
   view badge, native diff against a read-only snapshot, and unchanged files until acceptance;
-- rejection: dismissing the Command Palette comment box decides nothing, and inline card rejection
-  returns feedback to the running agent so it resubmits;
+- rejection and inline diff comments: commenting on either side of a review diff immediately sends
+  file, line range and quoted code to the waiting agent, comments added while the agent is working
+  queue on the running card (with cancellation before dispatch) and flush automatically on the next
+  `submit` while open diff snapshots refresh live, dismissing the Command Palette comment box
+  decides nothing, and inline card rejection also returns feedback to the running agent;
 - stale acceptance after the user changed a file applies nothing, surfaces `Edit #1 cannot be
   applied` on the review card, and lets the running agent repair and resubmit;
 - an unsaved editor on a target file blocks acceptance, shows a notice on the review card, and

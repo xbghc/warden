@@ -96,8 +96,17 @@ would write. A new file is compared with an empty document. In a snapshot, **Ctr
 (**Cmd+Alt+C**) copies the file location or the selected line range.
 
 **Accept** and **Reject…** sit on the review card (and **Warden: Accept Edits** / **Warden: Reject
-Edits…** in the Command Palette). A decision covers the whole submission.
+Edits…** in the Command Palette), and you can also leave inline comments directly on any line or
+line range inside the diff editor (`+` in the line-number gutter). A decision covers the whole
+submission.
 
+- **Inline diff comments** send the commented file path, 1-based line range, side (`proposed file`
+  or `current file`), quoted lines and comment text directly to the agent. If a submission is
+  currently waiting for review, **Send Comment** returns that feedback to `submit` immediately so
+  the agent starts revising at once. If the agent is already working on an earlier comment, new
+  inline comments queue on the task (shown on the thread and the running card, where a queued
+  comment can still be cancelled) and flush together automatically as soon as the agent calls
+  `submit` again. Open diff snapshots refresh in place when the revised submission arrives.
 - **Reject…** expands an inline feedback box inside the card (**Enter** or **Send Feedback** sends,
   **Escape** or **Cancel** closes). Its text is returned to the running agent as the result of
   `submit` and the edit list is kept so the agent can revise and submit again.

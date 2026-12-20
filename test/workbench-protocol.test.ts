@@ -250,5 +250,19 @@ describe('workbench card view-model builder', () => {
       applied: 0,
       branches: 3,
     });
+
+    const queuedModel = buildWorkbenchViewModel(
+      baseState({
+        tasks: [task('r1', 'One'), task('r2', 'Two')],
+        running: ['r1', 'r2'],
+        activity: { r1: 'Running', r2: 'Running' },
+        queuedComments: { r1: 1, r2: 3 },
+      }),
+      { setupRequired: false, previews: new Map() },
+    );
+    expect(queuedModel.cards.map((card) => card.statusLabel)).toEqual([
+      'Reading files & proposing edits… · 1 queued comment',
+      'Reading files & proposing edits… · 3 queued comments',
+    ]);
   });
 });

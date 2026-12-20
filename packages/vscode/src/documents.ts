@@ -1,23 +1,55 @@
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 
-interface Snapshot {
-  content: string;
-  path: string;
+export interface SnapshotMeta {
+  folder: string;
+  taskId: string;
+  side: 'base' | 'proposed';
 }
 
-/** Immutable snapshots survive editor reloads without reading a newer working copy. */
-export class Documents implements vscode.TextDocumentContentProvider {
+export interface Snapshot {
+  content: string;
+  path: string;
+  folder?: string;
+  taskId?: string;
+  side?: 'base' | 'proposed';
+}
+
+/** Immutable or task-bound snapshots survive editor reloads without reading a newer working copy after completion. */
+export class Documents implements vscode.TextDocumentContentProvider, vscode.Disposable {
   private readonly contents = new Map<string, Snapshot>();
+  private readonly slots = new Map<string, { key: string; uri: vscode.Uri; meta: SnapshotMeta; path: string }>();
+  private readonly didChange = new vscode.EventEmitter<vscode.Uri>();
+  readonly onDidChange = this.didChange.event;
+
   constructor(private readonly context: vscode.ExtensionContext) {}
+
   private directory() {
     return vscode.Uri.joinPath(this.context.storageUri ?? this.context.globalStorageUri, 'reviews');
   }
+
+  private slotKey(meta: SnapshotMeta, relativePath: string) {
+    return JSON.stringify([meta.folder, meta.taskId, meta.side, relativePath]);
+  }
+
   private key(uri: vscode.Uri) {
     const key = uri.path.split('/')[1];
     if (uri.scheme !== 'warden-review' || !key || !/^[a-f0-9-]{36}$/.test(key)) throw new Error('Invalid review snapshot.');
     return key;
   }
+
+  peek(uri: vscode.Uri): Snapshot | undefined {
+    try {
+      const key = this.key(uri);
+      const cached = this.contents.get(key);
+      if (cached) return cached;
+      const slot = [...this.slots.values()].find((entry) => entry.key === key);
+      return slot ? { content: '', path: slot.path, ...slot.meta } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async snapshot(uri: vscode.Uri): Promise<Snapshot> {
     const key = this.key(uri);
     const cached = this.contents.get(key);
@@ -33,17 +65,49 @@ export class Documents implements vscode.TextDocumentContentProvider {
       throw new Error('This review snapshot is no longer available. Reopen the diff from the task.');
     }
   }
+
   async provideTextDocumentContent(uri: vscode.Uri) {
     return (await this.snapshot(uri)).content;
   }
-  async add(name: string, content: string, relativePath: string) {
-    const key = randomUUID();
-    const snapshot = { content, path: relativePath };
+
+  async add(name: string, content: string, relativePath: string, meta?: SnapshotMeta) {
+    const existing = meta ? this.slots.get(this.slotKey(meta, relativePath)) : undefined;
+    const key = existing?.key ?? randomUUID();
+    const uri = existing?.uri ?? vscode.Uri.from({ scheme: 'warden-review', path: `/${key}/${name}` });
+    const previous = this.contents.get(key)?.content;
+    const snapshot: Snapshot = meta ? { content, path: relativePath, ...meta } : { content, path: relativePath };
     await vscode.workspace.fs.createDirectory(this.directory());
     await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(this.directory(), `${key}.json`), Buffer.from(JSON.stringify(snapshot)));
     this.contents.set(key, snapshot);
-    return vscode.Uri.from({ scheme: 'warden-review', path: `/${key}/${name}` });
+    if (meta) this.slots.set(this.slotKey(meta, relativePath), { key, uri, meta, path: relativePath });
+    if (existing && previous !== content) this.didChange.fire(uri);
+    return uri;
   }
+
+  /** Refreshes open proposed-file snapshots in place when an active task submits a revised edit list. */
+  async refreshTask(folder: string, taskId: string, resolveContent: (relativePath: string, side: 'base' | 'proposed') => string | undefined) {
+    await Promise.all(
+      [...this.slots.values()].map(async ({ key, uri, meta, path: relativePath }) => {
+        if (meta.folder !== folder || meta.taskId !== taskId) return;
+        const next = resolveContent(relativePath, meta.side);
+        if (next === undefined) return;
+        const current = this.contents.get(key);
+        if (current && current.content === next) return;
+        const updated: Snapshot = { content: next, path: relativePath, ...meta };
+        this.contents.set(key, updated);
+        await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(this.directory(), `${key}.json`), Buffer.from(JSON.stringify(updated)));
+        this.didChange.fire(uri);
+      }),
+    );
+  }
+
+  /** Freezes snapshots of a finished task so later runs or edits do not mutate closed review tabs. */
+  releaseTask(folder: string, taskId: string) {
+    for (const [slot, entry] of this.slots) {
+      if (entry.meta.folder === folder && entry.meta.taskId === taskId) this.slots.delete(slot);
+    }
+  }
+
   /**
    * Snapshots persist only so restored editors keep their exact review content. At startup, files
    * that no open tab references are removed, so copies of the user's files do not accumulate.
@@ -68,9 +132,11 @@ export class Documents implements vscode.TextDocumentContentProvider {
         .map(([name]) => Promise.resolve(vscode.workspace.fs.delete(vscode.Uri.joinPath(this.directory(), name))).catch(() => undefined)),
     );
   }
+
   remove(uri: vscode.Uri) {
     if (uri.scheme === 'warden-review') this.contents.delete(this.key(uri));
   }
+
   async copyLocation() {
     const editor = vscode.window.activeTextEditor;
     if (editor?.document.uri.scheme !== 'warden-review') return;
@@ -79,5 +145,9 @@ export class Documents implements vscode.TextDocumentContentProvider {
     const start = selection.start.line + 1;
     const end = selection.end.line + (selection.end.character === 0 && selection.end.line > selection.start.line ? 0 : 1);
     await vscode.env.clipboard.writeText(`${snapshot.path}:${start}${end > start ? `-${end}` : ''}`);
+  }
+
+  dispose() {
+    this.didChange.dispose();
   }
 }

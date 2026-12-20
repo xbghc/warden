@@ -161,6 +161,18 @@
         "title": "Move Task to Current Branch",
         "category": "Warden",
         "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.submitDiffComment",
+        "title": "Send Comment",
+        "category": "Warden",
+        "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.deleteQueuedDiffComment",
+        "title": "Cancel Queued Comment",
+        "category": "Warden",
+        "icon": "$(trash)"
       }
     ],
     "menus": {
@@ -193,6 +205,35 @@
         {
           "command": "warden.moveTaskDown",
           "when": "false"
+        },
+        {
+          "command": "warden.submitDiffComment",
+          "when": "false"
+        },
+        {
+          "command": "warden.deleteQueuedDiffComment",
+          "when": "false"
+        }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "warden.submitDiffComment",
+          "when": "commentController == warden-review",
+          "group": "inline"
+        }
+      ],
+      "comments/commentThread/title": [
+        {
+          "command": "warden.deleteQueuedDiffComment",
+          "when": "commentController == warden-review && commentThread == wardenQueuedComment",
+          "group": "inline"
+        }
+      ],
+      "comments/comment/title": [
+        {
+          "command": "warden.deleteQueuedDiffComment",
+          "when": "commentController == warden-review && comment == wardenQueuedComment",
+          "group": "inline"
         }
       ],
       "editor/context": [

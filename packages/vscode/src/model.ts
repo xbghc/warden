@@ -27,6 +27,8 @@ export interface WorkbenchState {
   running: string[];
   activity: Record<string, string>;
   details: Record<string, string>;
+  /** Number of inline diff comments queued per task while its agent is busy working. */
+  queuedComments?: Record<string, number>;
   errors: WorkbenchError[];
 }
 
