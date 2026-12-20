@@ -1,9 +1,9 @@
 # Development
 
-Warden is a pnpm workspace containing a native VS Code extension, a small engine package for the
-task list, and shared domain contracts. Warden ships no webviews. Use Node 22+ for development.
-`pnpm test` also runs on Node 20 and 24 in CI. The packaged extension is bundled JavaScript; VS
-Code supplies its Node runtime.
+Warden is a pnpm workspace containing a VS Code extension (with a framework-free `--vscode-*`
+themed workbench card webview), a small engine package for the task list, and shared domain
+contracts. Use Node 22+ for development. `pnpm test` also runs on Node 20 and 24 in CI. The
+packaged extension is bundled JavaScript; VS Code supplies its Node runtime.
 
 ## Building and testing
 
@@ -18,17 +18,18 @@ pnpm check:vscode
 pnpm test:vscode
 ```
 
-`build` and `build:vscode` check the release metadata and bundle the extension. `package:vscode`
-builds and writes `packages/vscode/warden-<version>.vsix`; `check:vscode` verifies that the VSIX
-holds the manifest, the bundled entry point, the license and the custom-agent example, and no
-webviews, sources or native addons. The extension manifest owns the release version. The repository
-root is private and ships no npm CLI.
+`build` and `build:vscode` check the release metadata and bundle the extension (`dist/extension.cjs`)
+and its workbench card view (`dist/webview.js` and `dist/webview.css`). `package:vscode` builds and
+writes `packages/vscode/warden-<version>.vsix`; `check:vscode` verifies that the VSIX holds the
+manifest, the bundled entry point, the workbench webview assets (without Node globals), the license
+and the custom-agent example, and no sources or native addons. The extension manifest owns the
+release version. The repository root is private and ships no npm CLI.
 
 | Directory | Responsibility |
 | --- | --- |
 | `packages/engine` | `TaskStore` and `dataDirectory` (`tasks.ts`), `withFileLock` (`lock.ts`), branch detection, error codes and process liveness |
 | `packages/shared` | Domain types, edit-list records and matching, `TODO` parsing, task ordering and diagnostic logging |
-| `packages/vscode` | Native workbench, sidebar, agent menu, review documents, ACP connections (`acp/`) and edit tools (`edits/`) |
+| `packages/vscode` | Workbench card view (`webview/`), sidebar provider, agent menu, review documents, ACP connections (`acp/`) and edit tools (`edits/`) |
 | `test` | Integration tests, the ACP fixture agent (`fixtures/acp-agent.mjs`) and the packaged-host suite (`vscode/suite.cjs`) |
 
 `pnpm typecheck` checks engine, shared and tests, then the extension. `pnpm test` runs vitest in
@@ -158,8 +159,8 @@ credentials. It speaks ACP over real stdio and calls the MCP server named in its
 
 ## UI verification
 
-Use a disposable folder and isolated state, never a user's checkout. Native UI is verified in a real
-extension host against the packaged VSIX:
+Use a disposable folder and isolated state, never a user's checkout. The workbench card view and
+native prompts/diffs are verified in a real extension host against the packaged VSIX:
 
 ```sh
 pnpm package:vscode
@@ -167,37 +168,40 @@ pnpm test:vscode            # Linux without a display: xvfb-run -a pnpm test:vsc
 ```
 
 `pnpm test:vscode` (`scripts/test-vscode.mjs`) requires an existing VSIX, unpacks it into a temporary
-directory and tests those packaged bytes. After the host exits, the launcher fails on Warden tree
-errors in the renderer log, even when the suite itself passed, and prints recent Warden diagnostics
-after a failed run.
+directory and tests those packaged bytes. After the host exits, the launcher fails on Warden errors
+in the renderer log, even when the suite itself passed, and prints recent Warden diagnostics after
+a failed run.
 
 The host runs `test/vscode/suite.cjs` with the fixture agent configured as the ACP profile. It
 checks:
 
-- the workbench is hidden and the agent menu shows **Not Configured** until an agent is ready;
+- the workbench resolves its strict-CSP webview with the **Configure ACP** setup card and the agent
+  menu shows **Not Configured** until an agent is ready;
 - a connection that fails is announced once by a notification offering **Connect ACP**;
 - the ACP connection after a profile is saved;
-- immediate execution on **New Task**: trimmed title, no chat command on the row, `session/new` in
-  the user's folder with the MCP edit tools, and two running processes in the agent menu;
-- review: submission summary in the row tooltip, native diff against a read-only snapshot, and
-  unchanged files until acceptance;
-- rejection: dismissing the comment box decides nothing, and feedback returns to the running agent
-  so it resubmits;
-- stale acceptance after the user changed a file applies nothing, reports `Edit #1 cannot be
-  applied`, and lets the running agent repair and resubmit;
-- an unsaved editor on a target file blocks acceptance and leaves the submission waiting;
-- acceptance writes every file, marks the task `applied` and closes the task's agent process;
-- **Stop Task** during startup and during a running turn ends the task's process and marks it
-  **Stopped**;
-- a turn that finishes without calling `submit` closes its process and marks the task
-  **No Submission** with the agent's reply in its tooltip;
-- ordering with **Move Task Up**, and deletion with a declined and a confirmed prompt, stopping a
-  running agent and leaving the user's files unchanged;
+- immediate execution from the inline composer card (and **New Task**): trimmed title, `session/new`
+  in the user's folder with the MCP edit tools, and two running processes in the agent menu;
+- review card: **Ready for Review** pill, submission summary, changed-file list (`Edited` / `New`),
+  view badge, native diff against a read-only snapshot, and unchanged files until acceptance;
+- rejection: dismissing the Command Palette comment box decides nothing, and inline card rejection
+  returns feedback to the running agent so it resubmits;
+- stale acceptance after the user changed a file applies nothing, surfaces `Edit #1 cannot be
+  applied` on the review card, and lets the running agent repair and resubmit;
+- an unsaved editor on a target file blocks acceptance, shows a notice on the review card, and
+  leaves the submission waiting;
+- acceptance writes every file, collapses the task into the **Applied** footer and closes the task's
+  agent process;
+- **Stop** during startup and during a running turn ends the task's process and renders a
+  **Stopped** card;
+- a turn that finishes without calling `submit` closes its process and renders a **No Submission**
+  card displaying the agent's reply;
+- ordering (`move-task` / **Alt+Up**), and deletion with a declined and a confirmed prompt, stopping
+  a running agent and leaving the user's files unchanged;
 - **Implement with Warden** on a `TODO` comment immediately runs and submits edits, while an
   identifier named `TODO` gets no lens and a stale lens creates nothing;
 - branch isolation: tasks record the checked-out branch, checkouts are noticed automatically,
-  submissions on other branches wait without offering decisions, and **Move Task to Current Branch**
-  moves a task to the checked-out branch.
+  other-branch tasks collapse into branch groups without offering review decisions, and **Move here**
+  (`move-task-to-branch`) moves a task to the checked-out branch.
 
 ## Release
 

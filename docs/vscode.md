@@ -3,7 +3,7 @@
 Warden is a workspace extension. It runs beside the folder in desktop VS Code, Remote SSH, WSL and
 Dev Containers, requires VS Code 1.106 or newer and Workspace Trust, and uses the first workspace
 folder as the user's folder. [Workflow](workflow.md) defines the product; this page describes its
-native surfaces. Warden ships no webviews.
+surfaces.
 
 ## Install from source
 
@@ -15,27 +15,34 @@ code --install-extension packages/vscode/warden-<version>.vsix
 
 ## Workbench
 
-The Warden sidebar is one native tree view, the task list. It shows no connection state and no
-settings.
+The Warden sidebar (`warden.task`) renders structured task cards styled with VS Code's theme
+tokens. It shows no connection state and no settings once an agent is available.
 
-It lists tasks in the order the user arranged. **New Task** asks what should change, saves the task
-and starts its agent run immediately. Drag a task, or press Alt+Up and Alt+Down with the list
-focused, to reorder; order has no other meaning. **Rename Task** and **Delete Task…** are in the
-task's context menu. Deleting stops any running agent, discards its edit list, and changes no file
-in the user's folder.
+An inline composer card sits at the top (`New task on <branch>…`): **Enter** (**Ctrl+Enter** /
+**Cmd+Enter**) saves the task and starts its agent run immediately, and **Shift+Enter** adds a
+new line. **New Task** in the view title or Command Palette starts a task from a native input box.
+With a task card focused, **Alt+Up** and **Alt+Down** reorder tasks; order has no other meaning.
+**Rename Task** and **Delete** are on each card and in the Command Palette. Deleting stops any
+running agent, discards its edit list, and changes no file in the user's folder.
 
-Until an agent is available the view shows only **Configure ACP**, which opens the
+Until an agent is available the view shows only a **Configure ACP** card, which opens the
 [agent menu](#agent-menu). While the first connection is in progress the view stays empty. On the
-`anthropic` channel the task list is available immediately.
+`anthropic` channel the workbench is available immediately.
 
-A task row shows what needs attention: **Connecting** or **Running** with a spinner and an inline
-**Stop Task** button while the agent works, **Review** when a submission is waiting, **Applied**
-once its edits were accepted, **Stopped** when stopped by the user, **No Submission** when the
-agent finished its turn without calling `submit`, and **Failed** with the reason in its tooltip
-when an action or turn failed. Stopped, failed and unsubmitted tasks take no further work and must
-be deleted and recreated with a clearer prompt. The view badge and a status bar item count the
-submissions waiting for review. The list refreshes itself; **Warden: Refresh** in the Command
-Palette reads it again on request.
+Each open task on the checked-out branch renders as its own card:
+
+- **Ready for Review** (accented left border) when a submission is waiting, showing the agent's
+  summary, changed files (`Edited` / `New`), and full-width **Accept** and **Reject…** actions;
+- **Running** with a spinner, channel label and **Stop** button while the agent connects or
+  proposes edits;
+- **No Submission** or **Failed** (warning border) showing the agent's message or failure reason
+  directly in the card with a **Delete** button;
+- **Stopped** when stopped by the user.
+
+Stopped, failed and unsubmitted tasks take no further work and must be deleted and recreated with a
+clearer prompt. Accepted tasks collapse into compact single-line **Applied** rows at the bottom of
+the view. The view badge and a status bar item count the submissions waiting for review. The list
+refreshes itself; **Warden: Refresh** in the Command Palette reads it again on request.
 
 ### Agent menu
 
@@ -62,9 +69,9 @@ another branch reports `Check out <branch> to continue this task, or move the ta
 branch`. A waiting submission is kept and returns to the review list when its branch is checked out
 again. A checkout is noticed without any command.
 
-**Move Task to Current Branch**, in the context menu of a task of another branch, continues it where
-the user is. Use it after a branch was renamed, merged or deleted. Its edit list is kept as written;
-accepting matches every edit again in the current files.
+**Move here** on a task of another branch (or **Warden: Move Task to Current Branch** in the
+Command Palette) continues it where the user is. Use it after a branch was renamed, merged or
+deleted. Its edit list is kept as written; accepting matches every edit again in the current files.
 
 Warden reads the branch from the repository's `HEAD` file and runs no Git command.
 
@@ -79,22 +86,23 @@ the same for the line under the cursor.
 
 ## Review
 
-A task with a waiting submission expands into the files its edit list would change, and its tooltip
-shows the agent's summary. Selecting a file opens VS Code's native diff editor: the left side is
+A **Ready for Review** card shows the agent's summary, any unmatched-edit notices, and the files
+its edit list would change. Selecting a file opens VS Code's native diff editor: the left side is
 the file in the user's folder as it is now, the right side is a read-only snapshot of what accepting
 would write. A new file is compared with an empty document. In a snapshot, **Ctrl+Alt+C**
 (**Cmd+Alt+C**) copies the file location or the selected line range.
 
-**Accept Edits** and **Reject Edits…** are inline on the task row, in its context menu and in the
-Command Palette. A decision covers the whole submission.
+**Accept** and **Reject…** sit on the review card (and **Warden: Accept Edits** / **Warden: Reject
+Edits…** in the Command Palette). A decision covers the whole submission.
 
-- **Reject Edits…** opens an input box. Its text is returned to the running agent as the result of
-  `submit` and the edit list is kept so the agent can revise and submit again. Dismissing the box
-  decides nothing.
-- **Accept Edits** matches every edit again in the files as they are then and writes all of them, or
-  none. After a successful write the task is **Applied** and its agent session is closed. If an
-  edit does not match, nothing is written, the row lists `Edit #N cannot be applied`, and the
-  running agent receives the same message so it can redo those edits and submit again.
+- **Reject…** expands an inline feedback box inside the card (**Enter** or **Send Feedback** sends,
+  **Escape** or **Cancel** closes). Its text is returned to the running agent as the result of
+  `submit` and the edit list is kept so the agent can revise and submit again.
+- **Accept** matches every edit again in the files as they are then and writes all of them, or
+  none. After a successful write the task collapses into the **Applied** rows and its agent session
+  is closed. If an edit does not match, nothing is written, the card lists `Edit #N cannot be
+  applied`, and the running agent receives the same message so it can redo those edits and submit
+  again.
 - Accepting is refused while a file the submission changes has unsaved changes in an editor. Save or
   revert it first.
 
@@ -104,8 +112,8 @@ the matching rules.
 
 ## Stopping
 
-**Stop Task** on a running task row (or in the Command Palette) cancels the active turn and ends
-that task's agent process; the task becomes **Stopped** and cannot run again. **Configure ACP →
+**Stop** on a running task card (or **Warden: Stop Task** in the Command Palette) cancels the active
+turn and ends that task's agent process; the task becomes **Stopped** and cannot run again. **Configure ACP →
 Agent Processes** lists the processes Warden started in this window: the workbench connection and
 each live task run, with its agent, status, PID, start time and executable. Selecting a row closes
 that connection and ends its process, after a confirmation when a turn is running. A row whose

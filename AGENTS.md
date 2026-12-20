@@ -47,7 +47,7 @@ Read the relevant contract before editing. Workflow takes precedence over the cu
 - `packages/shared` is raw TypeScript shared by engine and extension. Use `import type`; relative imports include `.js`.
 - Preserve lower_snake_case error codes through the host.
 - Comments explain why and sit above the relevant branch. Update the topic doc for behavior changes; keep README short and update it when the task loop changes. Repair links when renaming headings.
-- Use native VS Code trees, inputs, pickers, editors, settings and output. Warden ships no webviews.
+- Use native VS Code pickers, editors, diffs, settings and output. The Workbench sidebar (`warden.task`) is a lightweight, framework-free webview (`packages/vscode/src/webview/`) styled solely with VS Code's `--vscode-*` theme tokens for dark, light and high-contrast themes.
 - Agent tests use the fixture agent in `test/fixtures/acp-agent.mjs` and a scripted Messages API server; no test calls a real model.
 
 ## Git workflow

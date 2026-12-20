@@ -22,7 +22,7 @@
   "scripts": {
     "build": "pnpm build:vscode",
     "lint": "biome check .",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/vscode/tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/vscode/tsconfig.json && tsc --noEmit -p packages/vscode/tsconfig.webview.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "check:release": "node scripts/check-release.mjs",

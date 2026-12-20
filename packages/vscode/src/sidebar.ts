@@ -1,175 +1,148 @@
 import * as vscode from 'vscode';
-import { randomUUID } from 'node:crypto';
-import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import type { Task } from '@warden/shared';
 import type { WorkbenchState } from './model.js';
+import {
+  buildWorkbenchViewModel,
+  onBranch,
+  parseWorkbenchClientMessage,
+  type TaskPreviewSummary,
+  type WorkbenchClientMessage,
+  type WorkbenchHostMessage,
+  type WorkbenchViewModel,
+} from './webview/protocol.js';
 
-export type SidebarNode =
-  | { kind: 'task'; task: Task }
-  | { kind: 'branch'; branch: string }
-  | { kind: 'file'; task: Task; path: string; create: boolean }
-  | { kind: 'notice'; task: Task; message: string };
-
-const dragType = 'application/vnd.code.tree.warden.task';
-
-/** A task continues only on the branch it was created on; one without a branch continues anywhere. */
-export const onBranch = (task: Task, branch: string | null) => task.branch === null || task.branch === branch;
+export { onBranch };
 
 /**
- * The checked-out branch's tasks in the user's order, then one collapsed group per other branch.
- * A task waiting for review expands into the files it would change.
+ * The Structured Review Cards workbench view (`warden.task`): an inline composer card, active task
+ * cards for the checked-out branch, compact applied rows and collapsible branch groups.
  */
-export class Sidebar implements vscode.TreeDataProvider<SidebarNode>, vscode.TreeDragAndDropController<SidebarNode>, vscode.Disposable {
-  private readonly changed = new vscode.EventEmitter<SidebarNode | undefined>();
-  readonly onDidChangeTreeData = this.changed.event;
-  readonly dragMimeTypes = [dragType];
-  readonly dropMimeTypes = [dragType];
-  readonly view: vscode.TreeView<SidebarNode>;
-  private drag?: { taskId: string; nonce: string };
+export class Sidebar implements vscode.WebviewViewProvider, vscode.Disposable {
+  private readonly registration: vscode.Disposable;
+  private readonly listeners: vscode.Disposable[] = [];
+  private view?: vscode.WebviewView;
+  private ready = false;
   private signature?: string;
+  private generation = 0;
 
   constructor(
+    private readonly extensionUri: vscode.Uri,
     private readonly state: () => WorkbenchState,
-    private readonly files: (task: Task) => Promise<SidebarNode[]>,
-    private readonly move: (taskId: string, before: string | null) => Promise<unknown>,
+    private readonly setupRequired: () => boolean,
+    private readonly waitingElsewhere: () => ReadonlySet<string>,
+    private readonly preview: (task: Task) => Promise<TaskPreviewSummary>,
+    private readonly onAction: (action: WorkbenchClientMessage) => Promise<void>,
+    private readonly onInvalidMessage: (error: unknown) => void,
   ) {
-    this.view = vscode.window.createTreeView('warden.task', { treeDataProvider: this, dragAndDropController: this });
+    this.registration = vscode.window.registerWebviewViewProvider('warden.task', this, {
+      webviewOptions: { retainContextWhenHidden: true },
+    });
   }
 
-  refresh() {
-    const state = this.state();
-    const message =
-      state.errors
-        .filter((error) => error.scope === 'tasks' || error.scope === 'load')
-        .map((error) => error.message)
-        .join('\n') || undefined;
-    if (this.view.message !== message) this.view.message = message;
+  resolveWebviewView(webviewView: vscode.WebviewView) {
+    this.disposeViewListeners();
+    this.view = webviewView;
+    this.ready = false;
+    this.signature = undefined;
+    const dist = vscode.Uri.joinPath(this.extensionUri, 'dist');
+    webviewView.webview.options = { enableScripts: true, localResourceRoots: [dist] };
+    const nonce = randomBytes(24).toString('base64');
+    const styleUri = webviewView.webview.asWebviewUri(vscode.Uri.joinPath(dist, 'webview.css'));
+    const scriptUri = webviewView.webview.asWebviewUri(vscode.Uri.joinPath(dist, 'webview.js'));
+    webviewView.webview.html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webviewView.webview.cspSource}; script-src 'nonce-${nonce}';"><link rel="stylesheet" href="${styleUri}"><title>Warden</title></head><body><div id="root"></div><script nonce="${nonce}" src="${scriptUri}"></script></body></html>`;
+
+    this.listeners.push(
+      webviewView.webview.onDidReceiveMessage((raw: unknown) => void this.receive(raw)),
+      webviewView.onDidDispose(() => {
+        if (this.view === webviewView) {
+          this.view = undefined;
+          this.ready = false;
+          this.signature = undefined;
+        }
+        this.disposeViewListeners();
+      }),
+    );
+    this.syncBadge(this.state());
+  }
+
+  async receive(raw: unknown): Promise<void> {
+    let action: WorkbenchClientMessage;
+    try {
+      action = parseWorkbenchClientMessage(raw);
+    } catch (error) {
+      this.onInvalidMessage(error);
+      return;
+    }
+    if (action.type === 'ready') {
+      this.ready = true;
+      this.signature = undefined;
+      await this.refresh();
+      return;
+    }
+    await this.onAction(action);
+  }
+
+  post(message: WorkbenchHostMessage) {
+    if (this.view && this.ready) void this.view.webview.postMessage(message);
+  }
+
+  async focusComposer() {
+    await vscode.commands.executeCommand('warden.task.focus');
+    this.post({ type: 'focus-composer' });
+  }
+
+  private syncBadge(state: WorkbenchState) {
+    if (!this.view) return;
     const badge = state.reviewing.length ? { value: state.reviewing.length, tooltip: `${state.reviewing.length} waiting for review` } : undefined;
     if (this.view.badge?.value !== badge?.value) this.view.badge = badge;
-    // Invalidating an unchanged tree makes VS Code reload expanded rows and show progress.
-    const signature = JSON.stringify([
-      state.folder,
-      state.branch,
-      state.ready,
-      state.tasks,
-      state.reviewing,
-      state.running,
-      state.activity,
-      state.details,
-      state.errors,
-    ]);
-    if (signature === this.signature) return;
-    this.signature = signature;
-    this.changed.fire(undefined);
   }
 
-  async getChildren(node?: SidebarNode): Promise<SidebarNode[]> {
+  async latestModel(): Promise<WorkbenchViewModel> {
     const state = this.state();
-    if (!state.ready || !state.folder) return [];
-    if (!node) {
-      const elsewhere = [...new Set(state.tasks.flatMap((task) => (onBranch(task, state.branch) ? [] : [task.branch!])))].sort();
-      return [
-        ...state.tasks.filter((task) => onBranch(task, state.branch)).map((task): SidebarNode => ({ kind: 'task', task })),
-        ...elsewhere.map((branch): SidebarNode => ({ kind: 'branch', branch })),
-      ];
-    }
-    if (node.kind === 'branch') return state.tasks.filter((task) => task.branch === node.branch).map((task) => ({ kind: 'task', task }));
-    return node.kind === 'task' && state.reviewing.includes(node.task.id) ? this.files(node.task) : [];
-  }
-
-  getParent(node: SidebarNode): SidebarNode | undefined {
-    if (node.kind === 'branch') return undefined;
-    if (node.kind !== 'task') return { kind: 'task', task: node.task };
-    const task = this.state().tasks.find((row) => row.id === node.task.id) ?? node.task;
-    return onBranch(task, this.state().branch) ? undefined : { kind: 'branch', branch: task.branch! };
-  }
-
-  getTreeItem(node: SidebarNode): vscode.TreeItem {
-    const state = this.state();
-    if (node.kind === 'branch') {
-      const count = state.tasks.filter((task) => task.branch === node.branch).length;
-      const item = new vscode.TreeItem(node.branch, vscode.TreeItemCollapsibleState.Collapsed);
-      item.id = `branch:${node.branch}`;
-      item.description = String(count);
-      item.tooltip = `Tasks created on ${node.branch}. Check out that branch to continue them.`;
-      item.contextValue = 'wardenBranch';
-      item.iconPath = new vscode.ThemeIcon('git-branch');
-      return item;
-    }
-    if (node.kind === 'task') {
-      const task = state.tasks.find((row) => row.id === node.task.id) ?? node.task;
-      const here = onBranch(task, state.branch);
-      const reviewing = state.reviewing.includes(task.id);
-      const running = state.running.includes(task.id);
-      const activity = state.activity[task.id];
-      const detail = state.details[task.id];
-      const errors = state.errors.filter((error) => error.scope === `task:${task.id}`);
-      const failed = errors.length > 0 || activity === 'Failed' || activity === 'No Submission';
-      const item = new vscode.TreeItem(task.title, reviewing ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
-      item.id = `task:${task.id}`;
-      // Accepting writes against the checked-out files, so a task of another branch offers no decision.
-      item.contextValue = `wardenTask:${task.status}${here ? '' : ':elsewhere'}${reviewing && here ? ':review' : running ? ':running' : ''}`;
-      item.description = errors.length ? 'Failed' : reviewing ? 'Review' : task.status === 'applied' ? 'Applied' : activity;
-      item.tooltip = [
-        task.title,
-        task.agent.kind === 'anthropic' ? `Anthropic API · ${task.agent.model}` : 'ACP agent',
-        ...(task.branch ? [`Branch: ${task.branch}`] : []),
-        ...(detail ? [detail] : []),
-        ...errors.map((error) => error.message),
-      ].join('\n');
-      item.iconPath = new vscode.ThemeIcon(
-        failed
-          ? 'warning'
-          : reviewing
-            ? 'git-pull-request'
-            : task.status === 'applied'
-              ? 'pass'
-              : running || activity === 'Stopping'
-                ? 'loading~spin'
-                : activity === 'Stopped'
-                  ? 'circle-slash'
-                  : 'circle-outline',
+    const previews = new Map<string, TaskPreviewSummary>();
+    if (state.ready && state.folder) {
+      const reviewingTasks = state.tasks.filter((task) => state.reviewing.includes(task.id));
+      await Promise.all(
+        reviewingTasks.map(async (task) => {
+          previews.set(task.id, await this.preview(task));
+        }),
       );
-      return item;
     }
-    if (node.kind === 'file') {
-      const directory = path.posix.dirname(node.path);
-      const item = new vscode.TreeItem(path.posix.basename(node.path));
-      item.id = `file:${node.task.id}:${node.path}`;
-      item.description = [directory === '.' ? undefined : directory, node.create ? 'New' : undefined].filter(Boolean).join(' · ');
-      item.tooltip = node.path;
-      item.contextValue = 'wardenFile';
-      item.iconPath = new vscode.ThemeIcon(node.create ? 'diff-added' : 'diff');
-      item.command = { command: 'warden.openDiff', title: 'View Diff', arguments: [node] };
-      return item;
-    }
-    const item = new vscode.TreeItem(node.message);
-    item.id = `notice:${node.task.id}:${node.message}`;
-    item.tooltip = node.message;
-    item.iconPath = new vscode.ThemeIcon('warning');
-    return item;
+    return buildWorkbenchViewModel(state, {
+      setupRequired: this.setupRequired(),
+      previews,
+      waitingElsewhere: this.waitingElsewhere(),
+    });
   }
 
-  handleDrag(source: readonly SidebarNode[], transfer: vscode.DataTransfer, token: vscode.CancellationToken) {
-    this.drag = undefined;
-    const node = source[0];
-    if (token.isCancellationRequested || source.length !== 1 || node?.kind !== 'task') return;
-    this.drag = { taskId: node.task.id, nonce: randomUUID() };
-    transfer.set(dragType, new vscode.DataTransferItem(JSON.stringify(this.drag)));
+  refresh(): Promise<WorkbenchViewModel> {
+    const current = this.state();
+    this.syncBadge(current);
+    const generation = ++this.generation;
+    const pending = this.latestModel().then((model) => {
+      if (generation === this.generation && this.view && this.ready) {
+        const signature = JSON.stringify(model);
+        if (signature !== this.signature) {
+          this.signature = signature;
+          void this.view.webview.postMessage({ type: 'state', state: model } satisfies WorkbenchHostMessage);
+        }
+      }
+      return model;
+    });
+    return pending;
   }
 
-  async handleDrop(target: SidebarNode | undefined, transfer: vscode.DataTransfer, token: vscode.CancellationToken) {
-    const drag = this.drag;
-    const value = await transfer.get(dragType)?.asString();
-    // A payload from another window names a task this list may not hold.
-    if (!drag || token.isCancellationRequested || value !== JSON.stringify(drag)) return;
-    this.drag = undefined;
-    // Order is one list across branches; a drop on a branch group or outside any row moves to the end.
-    await this.move(drag.taskId, target && target.kind !== 'branch' ? target.task.id : null);
+  get resolvedView(): vscode.WebviewView | undefined {
+    return this.view;
+  }
+
+  private disposeViewListeners() {
+    for (const disposable of this.listeners.splice(0)) disposable.dispose();
   }
 
   dispose() {
-    this.view.dispose();
-    this.changed.dispose();
+    this.disposeViewListeners();
+    this.registration.dispose();
   }
 }

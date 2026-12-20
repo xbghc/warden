@@ -34,21 +34,24 @@ code --install-extension packages/vscode/warden-1.3.0.vsix
 
 ## The loop
 
-1. **Start a task.** Run **New Task** and describe what should change, or click **Implement with
-   Warden** on a `TODO` or `FIXME` comment. Nothing is copied or branched, and the agent starts
-   immediately. Use **Stop Task** on the row to stop a running task; if a run finishes without
-   calling `submit`, delete the task and create a clearer one.
-2. **Review.** When the agent submits, the task shows **Review** and expands into the files it
-   would change. Each opens as a native diff of your current file against the proposed content.
-3. **Decide.** **Reject Edits…** sends your comment back to the running agent, which updates the
-   list and submits again. **Accept Edits** matches every edit again in your files as they are now
-   and writes all of them, or none if one no longer matches. An accepted task is finished.
+1. **Start a task.** Enter what should change in the sidebar composer (or run **New Task**), or
+   click **Implement with Warden** on a `TODO` or `FIXME` comment. Nothing is copied or branched,
+   and the agent starts immediately in its own card. Use **Stop** on the card to stop a running
+   task; if a run finishes without calling `submit`, delete the card and create a clearer task.
+2. **Review.** When the agent submits, the task card shows **Ready for Review** with the agent's
+   summary and the files it would change. Selecting a file opens a native diff of your current file
+   against the proposed content.
+3. **Decide.** **Reject…** opens an inline feedback box on the card and sends your comment back to
+   the running agent, which updates the list and submits again. **Accept** matches every edit again
+   in your files as they are now and writes all of them, or none if one no longer matches. An
+   accepted task collapses into the **Applied** list.
 
 ## Keyboard
 
-Use the Command Palette for `Warden` actions. In a proposed-content snapshot, **Ctrl+Alt+C**
-(**Cmd+Alt+C** on macOS) copies the file location or selected line range. With the task list
-focused, **Alt+Up** and **Alt+Down** reorder tasks.
+Use the Command Palette for `Warden` actions. In the sidebar composer, **Enter** starts a task and
+**Shift+Enter** adds a line. In a proposed-content snapshot, **Ctrl+Alt+C** (**Cmd+Alt+C** on
+macOS) copies the file location or selected line range. With a task card focused, **Alt+Up** and
+**Alt+Down** reorder tasks.
 
 ## Documentation
 

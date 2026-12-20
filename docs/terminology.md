@@ -8,7 +8,7 @@ paths, agent-provided text and file content keep their original language and spe
 | --- | --- |
 | Folder / the user's folder | The first VS Code workspace folder. The agent reads it and accepted edits are written to it. Warden makes no copy of it. |
 | Task | A title, the channel it was created on, the branch checked out then and a status: open or applied. Order is the user's arrangement only. |
-| Workbench | The native sidebar view that lists tasks. Not a directory or a lifecycle object. |
+| Workbench | The sidebar view that lists tasks as structured cards. Not a directory or a lifecycle object. |
 | Agent | The model-driven tool that runs a task. It proposes edits and never applies them. |
 | Channel | How a task reaches its model: `acp` (an ACP agent process) or `anthropic` (the Messages API). Fixed when the task is created. |
 | Edit | One exact replacement in one file: path, original text, new text. Always written against the user's file. |

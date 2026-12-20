@@ -19,16 +19,17 @@ an autonomous coding agent: it runs no command and writes nothing on its own.
 
 ## The loop
 
-1. **Create and start a task.** Creating a task (**New Task** or **Implement with Warden** on a
-   `TODO` or `FIXME` comment) records the checked-out branch and starts the agent immediately. There
-   is no chat panel. The task gets no directory, clone or branch of its own. Its agent reads, and
-   accepting writes, the checked-out files; see [Branches](vscode.md#branches).
+1. **Create and start a task.** Creating a task (from the sidebar composer, **New Task**, or
+   **Implement with Warden** on a `TODO` or `FIXME` comment) records the checked-out branch and
+   starts the agent immediately. There is no chat panel. The task gets no directory, clone or branch
+   of its own. Its agent reads, and accepting writes, the checked-out files; see
+   [Branches](vscode.md#branches).
 2. **Propose.** The agent reads the user's folder as it is, including saved edits the user makes
    meanwhile. It adds edits to the task's edit list; each edit is written against the user's file,
-   never against another edit. While the agent runs, **Stop Task** on the row stops it. See
+   never against another edit. While the agent runs, **Stop** on the card stops it. See
    [Edit lists](edits.md).
-3. **Submit.** The agent calls `submit`, which does not return until the user decides. The task shows
-   **Review** and expands into the files it would change.
+3. **Submit.** The agent calls `submit`, which does not return until the user decides. The task card
+   shows **Ready for Review** with the agent's summary and the files it would change.
 4. **Review.** The user opens native diffs of the current file against the proposed content.
 5. **Decide.** A decision covers the whole submission.
    - **Reject** with a comment: the comment goes back to the agent as the `submit` result in the

@@ -19,18 +19,25 @@ import type { PerformanceSpan } from './performance.js';
 import { agentMenu, agentProblem, agentRemedy, processRow } from './agent-menu.js';
 import type { AgentMenuAction } from './agent-menu.js';
 import { Sidebar, onBranch } from './sidebar.js';
-import type { SidebarNode } from './sidebar.js';
+import type { TaskPreviewSummary, WorkbenchClientMessage } from './webview/protocol.js';
 import { TodoLens } from './todo-lens.js';
 
-type Node = SidebarNode;
+type TaskTarget = string | { id: string } | { task: { id: string }; path?: string } | undefined;
 
 /** Commands that stay usable while no agent is available, so the user can fix that. */
 const agentCommands = new Set(['configureAgents', 'checkAgent', 'cancelAgentCheck', 'showOutput']);
 
+function targetTaskId(target: TaskTarget): string | undefined {
+  if (typeof target === 'string') return target;
+  if (target && 'id' in target && typeof target.id === 'string') return target.id;
+  if (target && 'task' in target && typeof target.task?.id === 'string') return target.task.id;
+  return undefined;
+}
+
 /**
- * The native workbench: an ordered task list for the open folder, one immediate agent run per
- * created task, and the user's decision on each submitted edit list. It never edits files itself;
- * an accepted submission is applied by the task's edit session.
+ * The workbench: an ordered task list for the open folder, one immediate agent run per created
+ * task, and the user's decision on each submitted edit list. It never edits files itself; an
+ * accepted submission is applied by the task's edit session.
  */
 export class Workbench {
   private readonly output = vscode.window.createOutputChannel('Warden', { log: true });
@@ -90,9 +97,13 @@ export class Workbench {
       (_folder, taskId) => this.elsewhere(this.tasks.find((task) => task.id === taskId)),
     );
     this.sidebar = new Sidebar(
+      this.extensionUri,
       () => this.state(),
-      (task) => this.editFiles(task),
-      (taskId, before) => this.run('tasks', () => this.requireStore().move(taskId, before)),
+      () => this.isAgentSetupRequired(this.state()),
+      () => this.waitingElsewhere(),
+      (task) => this.previewSummary(task),
+      (action) => this.handleSidebarAction(action),
+      (error) => this.log.write('warn', 'workbench.webview.invalid_message', { diagnostic: acpErrorDiagnostic(error) }),
     );
     this.status.command = 'warden.task.focus';
     context.subscriptions.push(
@@ -116,18 +127,18 @@ export class Workbench {
         if (window.focused) void this.refresh();
       }),
     );
-    const commands: Record<string, (node?: Node) => unknown> = {
+    const commands: Record<string, (target?: TaskTarget, extra?: string) => unknown> = {
       refresh: () => this.refresh(),
       createTask: () => this.createTask(),
-      stopTask: (node) => this.stopTask(node),
-      renameTask: (node) => this.renameTask(node),
-      deleteTask: (node) => this.deleteTask(node),
-      moveTaskUp: (node) => this.moveTaskBy(node, -1),
-      moveTaskDown: (node) => this.moveTaskBy(node, 1),
-      moveTaskToBranch: (node) => this.moveTaskToBranch(node),
-      openDiff: (node) => this.openDiff(node),
-      acceptEdits: (node) => this.decide(node, true),
-      rejectEdits: (node) => this.decide(node, false),
+      stopTask: (target) => this.stopTask(target),
+      renameTask: (target) => this.renameTask(target),
+      deleteTask: (target) => this.deleteTask(target),
+      moveTaskUp: (target) => this.moveTaskBy(target, -1),
+      moveTaskDown: (target) => this.moveTaskBy(target, 1),
+      moveTaskToBranch: (target) => this.moveTaskToBranch(target),
+      openDiff: (target, filePath) => this.openDiff(target, filePath),
+      acceptEdits: (target) => this.decide(target, true),
+      rejectEdits: (target) => this.decide(target, false),
       copyLocation: () => this.documents.copyLocation(),
       showOutput: () => this.output.show(true),
       configureAgents: () => this.configureAgents(),
@@ -139,15 +150,16 @@ export class Workbench {
     );
     for (const [name, action] of Object.entries(commands))
       context.subscriptions.push(
-        vscode.commands.registerCommand(`warden.${name}`, (node?: Node) =>
-          this.run(agentCommands.has(name) ? 'agent' : node?.kind === 'task' || node?.kind === 'file' ? `task:${node.task.id}` : 'tasks', async () => {
+        vscode.commands.registerCommand(`warden.${name}`, (target?: TaskTarget, extra?: string) => {
+          const id = targetTaskId(target);
+          return this.run(agentCommands.has(name) ? 'agent' : id ? `task:${id}` : 'tasks', async () => {
             if (!agentCommands.has(name) && !this.ready) {
               await this.configureAgents();
               return;
             }
-            return action(node);
-          }),
-        ),
+            return action(target, extra);
+          });
+        }),
       );
   }
 
@@ -175,6 +187,22 @@ export class Workbench {
   private requireStore() {
     if (!this.store) throw new Error('Open a folder first.');
     return this.store;
+  }
+
+  private isAgentSetupRequired(state: WorkbenchState): boolean {
+    return state.channel === 'acp' && !state.loading && !state.ready && (state.agentConfiguration.status !== 'configured' || !this.agentSetup.connecting);
+  }
+
+  private waitingElsewhere(): ReadonlySet<string> {
+    const folder = this.store?.folder;
+    if (!folder) return new Set();
+    const here = new Set(this.tasks.filter((task) => onBranch(task, this.branch)).map((task) => task.id));
+    return new Set(
+      this.conversations
+        .reviews()
+        .filter((row) => row.binding.folder === folder && !here.has(row.binding.taskId))
+        .map((row) => row.binding.taskId),
+    );
   }
 
   private state(): WorkbenchState {
@@ -222,22 +250,18 @@ export class Workbench {
   private render() {
     if (this.closing) return;
     const state = this.state();
-    const acp = state.channel === 'acp';
     this.publish('warden.agentConfiguration', state.agentConfiguration.status);
     this.publish('warden.agentReadiness', state.agentReadiness.status);
     this.publish('warden.agentReady', state.ready);
     this.publish('warden.loading', state.loading);
     // A connection in progress needs nothing from the user; setup is offered only once it does.
-    this.publish(
-      'warden.agentSetupRequired',
-      acp && !state.loading && !state.ready && (state.agentConfiguration.status !== 'configured' || !this.agentSetup.connecting),
-    );
+    this.publish('warden.agentSetupRequired', this.isAgentSetupRequired(state));
     if (state.reviewing.length) {
       this.status.text = `$(git-pull-request) Warden: ${state.reviewing.length} to review`;
       this.status.tooltip = 'An agent submitted edits and is waiting for your decision.';
       this.status.show();
     } else this.status.hide();
-    this.sidebar.refresh();
+    void this.sidebar.refresh();
     this.todos.refresh();
     // Nothing in the sidebar shows connection state, so a failure has to announce itself once.
     const problem = state.loading ? undefined : agentProblem(state);
@@ -262,7 +286,7 @@ export class Workbench {
     void vscode.window.showErrorMessage(`Warden: ${message}`);
   }
 
-  /** One failure boundary for every command: the reason is logged, shown, and kept on its row. */
+  /** One failure boundary for every command: the reason is logged, shown, and kept on its card. */
   private async run<T>(scope: string, action: () => T | Promise<T>): Promise<T | undefined> {
     if (this.closing) return;
     this.errors.delete(scope);
@@ -352,6 +376,49 @@ export class Workbench {
     return vscode.window.showErrorMessage(message, ...actions);
   }
 
+  private async handleSidebarAction(action: WorkbenchClientMessage) {
+    if (action.type === 'configure-acp') {
+      await this.run('agent', () => this.configureAgents());
+      return;
+    }
+    if (!this.ready) {
+      if (action.type === 'create-task') this.sidebar.post({ type: 'task-create-failed', requestId: action.requestId });
+      await this.run('agent', () => this.configureAgents());
+      return;
+    }
+    switch (action.type) {
+      case 'create-task': {
+        const created = await this.run('tasks', () => this.startTaskFromPrompt(action.prompt));
+        this.sidebar.post({ type: created ? 'task-created' : 'task-create-failed', requestId: action.requestId });
+        return;
+      }
+      case 'stop-task':
+        await this.run(`task:${action.taskId}`, () => this.stopTask(action.taskId));
+        return;
+      case 'accept-edits':
+        await this.run(`task:${action.taskId}`, () => this.decide(action.taskId, true));
+        return;
+      case 'reject-edits':
+        await this.run(`task:${action.taskId}`, () => this.decide(action.taskId, false, action.comment));
+        return;
+      case 'open-diff':
+        await this.run(`task:${action.taskId}`, () => this.openDiff(action.taskId, action.path));
+        return;
+      case 'delete-task':
+        await this.run(`task:${action.taskId}`, () => this.deleteTask(action.taskId));
+        return;
+      case 'rename-task':
+        await this.run(`task:${action.taskId}`, () => this.renameTask(action.taskId));
+        return;
+      case 'move-task':
+        await this.run(`task:${action.taskId}`, () => this.moveTaskBy(action.taskId, action.offset));
+        return;
+      case 'move-task-to-branch':
+        await this.run(`task:${action.taskId}`, () => this.moveTaskToBranch(action.taskId));
+        return;
+    }
+  }
+
   /** Offers what the current state allows; without a profile that is the profile settings and the example. */
   private async configureAgents() {
     const picked = await vscode.window.showQuickPick(this.agentRows(), { title: 'Warden Agent' });
@@ -396,8 +463,9 @@ export class Workbench {
     if (picked) await this.endAgentProcess(picked.process);
   }
 
-  private async pickTask(node: Node | undefined, placeholder: string, candidates = this.tasks) {
-    if (node?.kind === 'task' || node?.kind === 'file') return this.tasks.find((task) => task.id === node.task.id);
+  private async pickTask(target: TaskTarget, placeholder: string, candidates = this.tasks) {
+    const id = targetTaskId(target);
+    if (id) return this.tasks.find((task) => task.id === id);
     if (candidates.length < 2) return candidates[0];
     const picked = await vscode.window.showQuickPick(
       candidates.map((task) => ({ label: task.title, description: task.status === 'applied' ? 'Applied' : undefined, task })),
@@ -406,11 +474,10 @@ export class Workbench {
     return picked?.task;
   }
 
-  private async createTask() {
+  private async startTaskFromPrompt(rawPrompt: string): Promise<Task | undefined> {
+    const prompt = rawPrompt.trim();
+    if (!prompt) return undefined;
     const store = this.requireStore();
-    const input = await this.ask({ title: 'New Task', prompt: 'What should change?', ignoreFocusOut: true });
-    const prompt = input?.trim();
-    if (!prompt) return;
     const title = prompt.replace(/\s+/g, ' ').slice(0, 200);
     const task = await store.create({
       title,
@@ -419,6 +486,13 @@ export class Workbench {
     });
     await this.refresh();
     void this.conversations.start(store.folder, task.id, prompt).catch(() => {});
+    return task;
+  }
+
+  private async createTask() {
+    const input = await this.ask({ title: 'New Task', prompt: 'What should change?', ignoreFocusOut: true });
+    if (!input?.trim()) return;
+    await this.startTaskFromPrompt(input);
   }
 
   /** A TODO becomes a task and starts running immediately against that comment. */
@@ -448,17 +522,17 @@ export class Workbench {
     void this.conversations.start(store.folder, task.id, prompt).catch(() => {});
   }
 
-  private async stopTask(node?: Node) {
+  private async stopTask(target?: TaskTarget) {
     const folder = this.requireStore().folder;
     const active = this.tasks.filter((task) => this.conversations.hasActiveSession(folder, task.id));
-    const task = await this.pickTask(node, 'Stop which running task?', active);
+    const task = await this.pickTask(target, 'Stop which running task?', active);
     if (!task || !this.conversations.hasActiveSession(folder, task.id)) return;
     await this.conversations.stop(folder, task.id);
   }
 
-  private async renameTask(node?: Node) {
+  private async renameTask(target?: TaskTarget) {
     const store = this.requireStore();
-    const task = await this.pickTask(node, 'Rename which task?');
+    const task = await this.pickTask(target, 'Rename which task?');
     if (!task) return;
     const title = await this.ask({ title: 'Rename Task', value: task.title, ignoreFocusOut: true });
     if (!title?.trim() || title.trim() === task.title) return;
@@ -466,9 +540,9 @@ export class Workbench {
     this.conversations.retitle(store.folder, task.id, renamed.title);
   }
 
-  private async deleteTask(node?: Node) {
+  private async deleteTask(target?: TaskTarget) {
     const store = this.requireStore();
-    const task = await this.pickTask(node, 'Delete which task?');
+    const task = await this.pickTask(target, 'Delete which task?');
     if (!task) return;
     const remove = 'Delete Task';
     const detail = 'Any running agent is stopped and any edits it has proposed are discarded. Your files are not changed.';
@@ -484,27 +558,25 @@ export class Workbench {
     }
   }
 
-  private async moveTaskBy(node: Node | undefined, offset: -1 | 1) {
-    const selected = node?.kind === 'task' ? node : this.sidebar.view.selection.find((row) => row.kind === 'task');
-    if (selected?.kind !== 'task') return;
-    const moving = this.tasks.find((task) => task.id === selected.task.id);
-    if (!moving) return;
+  private async moveTaskBy(target: TaskTarget, offset: -1 | 1) {
+    const task = await this.pickTask(target, 'Move which task?');
+    if (!task) return;
     // A task moves among the rows shown beside it: its own branch group, or the checked-out list.
-    const here = onBranch(moving, this.branch);
-    const rows = this.tasks.filter((task) => (here ? onBranch(task, this.branch) : task.branch === moving.branch));
-    const index = rows.indexOf(moving);
-    const target = index + offset;
-    if (target < 0 || target >= rows.length) return;
+    const here = onBranch(task, this.branch);
+    const rows = this.tasks.filter((row) => (here ? onBranch(row, this.branch) : row.branch === task.branch));
+    const index = rows.indexOf(task);
+    const nextIndex = index + offset;
+    if (index < 0 || nextIndex < 0 || nextIndex >= rows.length) return;
     // Moving down places the task before the row after its new neighbour.
-    await this.requireStore().move(moving.id, (offset < 0 ? rows[target] : rows[target + 1])?.id ?? null);
+    await this.requireStore().move(task.id, (offset < 0 ? rows[nextIndex] : rows[nextIndex + 1])?.id ?? null);
   }
 
   /** A branch can be renamed, merged or deleted; its unfinished tasks then continue where the user is. */
-  private async moveTaskToBranch(node?: Node) {
+  private async moveTaskToBranch(target?: TaskTarget) {
     const store = this.requireStore();
     const { branch } = await checkedOut(store.folder);
     const task = await this.pickTask(
-      node,
+      target,
       'Move which task to the current branch?',
       this.tasks.filter((row) => !onBranch(row, branch)),
     );
@@ -523,36 +595,39 @@ export class Workbench {
     return list ? previewEdits(this.requireStore().folder, list) : { files: [], failures: [] };
   }
 
-  private async editFiles(task: Task): Promise<SidebarNode[]> {
+  private async previewSummary(task: Task): Promise<TaskPreviewSummary> {
     try {
       const preview = await this.preview(task);
-      return [
-        ...preview.failures.map((row): SidebarNode => ({ kind: 'notice', task, message: `Edit #${row.id} cannot be applied: ${row.reason}` })),
-        ...preview.files.map((file): SidebarNode => ({ kind: 'file', task, path: file.path, create: file.original === undefined })),
-      ];
+      return {
+        notices: preview.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`),
+        files: preview.files.map((file) => ({ path: file.path, create: file.original === undefined })),
+      };
     } catch (error) {
       this.log.write('error', 'edits.preview.failed', { task: task.id, diagnostic: acpErrorDiagnostic(error) });
-      return [{ kind: 'notice', task, message: error instanceof Error ? error.message : String(error) }];
+      return { notices: [error instanceof Error ? error.message : String(error)], files: [] };
     }
   }
 
   /** Left is the user's file as it is now; right is a read-only snapshot of what accepting would write. */
-  private async openDiff(node?: Node) {
-    if (node?.kind !== 'file') return;
-    const file = (await this.preview(node.task)).files.find((row) => row.path === node.path);
+  private async openDiff(target?: TaskTarget, explicitPath?: string) {
+    const id = targetTaskId(target);
+    const filePath = explicitPath ?? (target && typeof target === 'object' && 'path' in target ? target.path : undefined);
+    const task = id ? this.tasks.find((row) => row.id === id) : undefined;
+    if (!task || !filePath) return;
+    const file = (await this.preview(task)).files.find((row) => row.path === filePath);
     if (!file) throw new Error('This file is no longer part of the submitted edits.');
     if (file.proposed === undefined)
       throw new Error('These edits no longer match your files. Reject them so the agent can redo them against the current content.');
     const name = path.posix.basename(file.path);
     const left = file.original === undefined ? await this.documents.add(name, '', file.path) : vscode.Uri.file(file.absolute);
     const right = await this.documents.add(name, file.proposed, file.path);
-    await vscode.commands.executeCommand('vscode.diff', left, right, `${file.path} (${node.task.title})`, { preview: true });
+    await vscode.commands.executeCommand('vscode.diff', left, right, `${file.path} (${task.title})`, { preview: true });
   }
 
-  private async decide(node: Node | undefined, accept: boolean) {
+  private async decide(target: TaskTarget, accept: boolean, inlineComment?: string) {
     const folder = this.requireStore().folder;
     const waiting = this.tasks.filter((task) => this.conversations.review(folder, task.id));
-    const task = await this.pickTask(node, accept ? 'Accept the edits of which task?' : 'Reject the edits of which task?', waiting);
+    const task = await this.pickTask(target, accept ? 'Accept the edits of which task?' : 'Reject the edits of which task?', waiting);
     const review = task && this.conversations.review(folder, task.id);
     if (!task || !review) throw new Error('No submitted edits are waiting for a decision.');
     // Read the branch now: a checkout may be newer than the last refresh.
@@ -560,11 +635,14 @@ export class Workbench {
     const blocked = this.elsewhere(task);
     if (blocked) throw new Error(blocked);
     if (!accept) {
-      const comment = await this.ask({
-        title: `Reject Edits: ${task.title}`,
-        prompt: 'Tell the agent what to change',
-        ignoreFocusOut: true,
-      });
+      const comment =
+        inlineComment !== undefined
+          ? inlineComment
+          : await this.ask({
+              title: `Reject Edits: ${task.title}`,
+              prompt: 'Tell the agent what to change',
+              ignoreFocusOut: true,
+            });
       if (comment === undefined) return;
       this.log.write('info', 'review.rejected', { task: task.id, submission: review.submission.id, commented: !!comment.trim() });
       review.decide({ decision: 'reject', comment: comment.trim() });

@@ -29,15 +29,17 @@ is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/
 
 ## The loop
 
-1. **Start a task.** Run **New Task** and enter what should change, or click **Implement with
-   Warden** on a `TODO` or `FIXME` comment. Nothing is copied or branched, and the agent begins
-   working immediately. Use **Stop Task** on a running row to stop it; if a run finishes without
-   calling `submit`, delete the task and create a clearer one.
-2. **Review.** When the agent submits, the task shows **Review** and expands into the files it
-   would change. Each opens as a native diff of your current file against the proposed content.
-3. **Decide.** **Reject Edits…** sends your comment back to the running agent, which updates the
-   edits and submits again. **Accept Edits** matches every edit again in your files as they are now
-   and writes all of them, or none if one no longer matches. An accepted task is finished.
+1. **Start a task.** Enter what should change in the sidebar composer (or run **New Task**), or
+   click **Implement with Warden** on a `TODO` or `FIXME` comment. Nothing is copied or branched,
+   and the agent begins working immediately in its own card. Use **Stop** on a running card to stop
+   it; if a run finishes without calling `submit`, delete the card and create a clearer task.
+2. **Review.** When the agent submits, the card shows **Ready for Review** with the agent's summary
+   and the files it would change. Selecting a file opens a native diff of your current file against
+   the proposed content.
+3. **Decide.** **Reject…** opens an inline feedback box on the card and sends your comment back to
+   the running agent, which updates the edits and submits again. **Accept** matches every edit
+   again in your files as they are now and writes all of them, or none if one no longer matches. An
+   accepted task collapses into the **Applied** list.
 
 ## Guides
 

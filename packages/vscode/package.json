@@ -48,6 +48,7 @@
         {
           "id": "warden.task",
           "name": "Workbench",
+          "type": "webview",
           "when": "workspaceFolderCount > 0"
         }
       ]
@@ -200,53 +201,6 @@
           "when": "resourceScheme == warden-review",
           "group": "navigation"
         }
-      ],
-      "view/item/context": [
-        {
-          "command": "warden.stopTask",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:running$/",
-          "group": "inline@1"
-        },
-        {
-          "command": "warden.stopTask",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:running$/",
-          "group": "1_review@1"
-        },
-        {
-          "command": "warden.acceptEdits",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:review$/",
-          "group": "inline@1"
-        },
-        {
-          "command": "warden.rejectEdits",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:review$/",
-          "group": "inline@2"
-        },
-        {
-          "command": "warden.acceptEdits",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:review$/",
-          "group": "1_review@1"
-        },
-        {
-          "command": "warden.rejectEdits",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:review$/",
-          "group": "1_review@2"
-        },
-        {
-          "command": "warden.renameTask",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:/",
-          "group": "2_task@1"
-        },
-        {
-          "command": "warden.deleteTask",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:/",
-          "group": "9_delete@1"
-        },
-        {
-          "command": "warden.moveTaskToBranch",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:elsewhere/",
-          "group": "3_order@1"
-        }
       ]
     },
     "configuration": {
@@ -382,28 +336,6 @@
         "key": "ctrl+alt+c",
         "mac": "cmd+alt+c",
         "when": "editorTextFocus && resourceScheme == warden-review"
-      },
-      {
-        "command": "warden.moveTaskUp",
-        "key": "alt+up",
-        "when": "focusedView == warden.task && listFocus && !inputFocus"
-      },
-      {
-        "command": "warden.moveTaskDown",
-        "key": "alt+down",
-        "when": "focusedView == warden.task && listFocus && !inputFocus"
-      }
-    ],
-    "viewsWelcome": [
-      {
-        "view": "warden.task",
-        "contents": "[Configure ACP](command:warden.configureAgents)",
-        "when": "warden.agentSetupRequired"
-      },
-      {
-        "view": "warden.task",
-        "contents": "[New Task](command:warden.createTask)",
-        "when": "warden.agentReady && !warden.loading"
       }
     ]
   }
