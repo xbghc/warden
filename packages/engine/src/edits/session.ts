@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { replaceFile } from '@warden/engine';
+import { replaceFile } from '../atomic.js';
 import { addEdit, addFile, DiagnosticLog, EditError, editSummary, emptyEditList, parseEditList, planEdits, removeEdit } from '@warden/shared';
 import type { EditList, EditRecord } from '@warden/shared';
 

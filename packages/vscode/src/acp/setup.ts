@@ -1,10 +1,7 @@
 import * as vscode from 'vscode';
-import { parseAcpProfiles, parseAllowedTools } from './profiles.js';
-import type { AcpProfile } from './contracts.js';
-import { AcpReadinessCheck } from './readiness.js';
-import type { PerformanceLog } from '../performance.js';
+import { AcpReadinessCheck, acpErrorDiagnostic, parseAcpProfiles, parseAllowedTools } from '@warden/engine';
+import type { AcpProfile, PerformanceLog } from '@warden/engine';
 import { DiagnosticLog, diagnosticError } from '@warden/shared';
-import { acpErrorDiagnostic } from './diagnostics.js';
 
 function profileValue() {
   const inspected = vscode.workspace.getConfiguration('warden').inspect<unknown>('acpAgents');

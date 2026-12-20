@@ -26,6 +26,11 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm build
+      - name: Check CLI npm tarball
+        run: pnpm check:cli
+      # Keep this version aligned with publish.yml so npm pack metadata changes fail CI first.
+      - name: Check CLI npm tarball with the publishing npm version
+        run: pnpm --package=npm@12.2.1 dlx npm run check:cli
 
   test:
     name: Test (${{ matrix.os }}, Node ${{ matrix.node }})

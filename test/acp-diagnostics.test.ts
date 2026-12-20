@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AcpStderr, acpErrorDiagnostic, acpErrorMessage, acpFailureLog, redactAcpDiagnostic } from '../packages/vscode/src/acp/diagnostics.js';
+import { AcpStderr, acpErrorDiagnostic, acpErrorMessage, acpFailureLog, redactAcpDiagnostic } from '@warden/engine';
 
 describe('ACP failure diagnostics', () => {
   it('buffers split credentials and drops oversized stderr lines without leaking their tails', () => {

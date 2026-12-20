@@ -8,8 +8,21 @@ files, run tests or run commands.
 
 ## Install
 
+### VS Code extension
+
 Install **Warden Big Edit** (`xbghc.warden`) in VS Code 1.106 or newer and open a trusted folder.
 It runs in desktop VS Code, Remote SSH, WSL and Dev Containers.
+
+### Command-line interface
+
+```sh
+npm install -g @xbghc/warden
+warden "Extract duplicate retry logic into a helper"
+```
+
+The CLI (`@xbghc/warden`) runs on Node.js 20+, reads `~/.config/warden/config.json` (or falls back
+to `warden.*` entries in your global VS Code User `settings.json`), renders submissions as unified
+diffs in the terminal, and shares the folder's saved task list with the VS Code extension.
 
 Choose how tasks reach a model in the `warden.agent` setting:
 

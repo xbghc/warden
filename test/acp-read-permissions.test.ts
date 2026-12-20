@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
-import { decidePermission, declineMutation, toolMatchesAllowlist } from '../packages/vscode/src/acp/read-permissions.js';
+import { decidePermission, declineMutation, toolMatchesAllowlist } from '@warden/engine';
 
 const defaultOptions: RequestPermissionRequest['options'] = [
   { optionId: 'always', name: 'Always allow', kind: 'allow_always' },

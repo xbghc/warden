@@ -292,7 +292,13 @@ export class AcpSession {
     const app = client({ name: 'Warden' })
       .onNotification('session/update', ({ params }) => this.update(runtime, params))
       .onRequest('session/request_permission', ({ params, signal }) => this.permission(runtime, params, signal));
-    runtime.connection = app.connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout), { maxMessageBytes: MAX_ACP_MESSAGE_BYTES }));
+    runtime.connection = app.connect(
+      ndJsonStream(
+        Writable.toWeb(child.stdin) as unknown as Parameters<typeof ndJsonStream>[0],
+        Readable.toWeb(child.stdout) as unknown as Parameters<typeof ndJsonStream>[1],
+        { maxMessageBytes: MAX_ACP_MESSAGE_BYTES },
+      ),
+    );
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk: string) => {
       runtime.stderr.append(chunk);

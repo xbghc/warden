@@ -12,7 +12,7 @@ hex digits of the SHA-1 of the folder path.
 | Path | Content | Written by |
 | --- | --- | --- |
 | `tasks.json` | `{ schemaVersion: 3, tasks: Task[] }` in the user's order | `TaskStore` in `packages/engine/src/tasks.ts` |
-| `edits/<taskId>.json` | The task's edit list, `{ schemaVersion: 1, nextId, records }` | `fileEditStore` in `packages/vscode/src/edits/session.ts` |
+| `edits/<taskId>.json` | The task's edit list, `{ schemaVersion: 1, nextId, records }` | `fileEditStore` in `packages/engine/src/edits/session.ts` |
 
 A task is `{ id, title, createdAt, agent, status, branch }`. `agent` is `{ kind: 'acp' }` or
 `{ kind: 'anthropic', model }`; `status` is `open` or `applied`; `branch` is the branch name checked
@@ -81,8 +81,10 @@ call the four tools for that task; it can propose and submit, and cannot apply. 
 closed and removed as soon as the task's run ends.
 
 **Executable configuration.** Agent commands, session options and tool allowlists come only from
-User or Remote User settings. A folder's own settings cannot supply a command, an agent channel, a
-model or tool approvals.
+User or Remote User settings (or, in the CLI, from `~/.config/warden/config.json`,
+`$XDG_CONFIG_HOME/warden/config.json` or an explicit `--config` path, falling back to global VS Code
+User settings). A folder's own settings cannot supply a command, an agent channel, a model or tool
+approvals.
 
 **Credentials.** The `anthropic` channel uses the Anthropic SDK's default credential lookup in the
 extension host environment. Warden stores no key. ACP profile environment values are kept out of

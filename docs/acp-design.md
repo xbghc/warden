@@ -20,7 +20,7 @@ needs them does not fit.
 The agent reads the user's folder with its own tools and changes nothing there. It proposes through
 four tools that Warden serves (`add_edit`, `add_file`, `remove_edit`, `submit`), and files are
 written only when the user accepts a submission. Each task run starts one local MCP server for
-those tools (`packages/vscode/src/edits/mcp.ts`) and names it as the only stdio entry in
+those tools (`packages/engine/src/edits/mcp.ts`) and names it as the only stdio entry in
 `mcpServers` of `session/new`.
 
 A task session runs with the user's folder, the first VS Code workspace folder, as the working
@@ -30,7 +30,7 @@ local process can read, write or run. An agent's own permissions remain the agen
 ### Deterministic permissions
 
 Every `session/request_permission` is answered immediately (`decidePermission` in
-`packages/vscode/src/acp/read-permissions.ts`):
+`packages/engine/src/acp/read-permissions.ts`):
 
 - Warden's own four MCP edit tools (`add_edit`, `add_file`, `remove_edit`, `submit`), without diff
   or terminal content and not of kind `execute`, receive the unique `allow_once` option.
@@ -55,7 +55,7 @@ saved task list first. A deleted task therefore cannot receive a prompt or an ap
 
 ## Instructions
 
-Every ACP task session receives the same instructions (`packages/vscode/src/edits/instructions.ts`).
+Every ACP task session receives the same instructions (`packages/engine/src/edits/instructions.ts`).
 They say that edits take effect only when the user accepts them, that there is no follow-up chat so
 the agent must not stop to ask questions before calling `submit`, that the agent always reads the
 original files, how to use the four tools, and what to do when `submit` returns a rejection comment
@@ -154,7 +154,7 @@ connections write bounded, redacted records to the [diagnostic log](development.
 ## Messages API channel
 
 With `warden.agent` set to `anthropic`, new tasks call the Anthropic Messages API directly
-(`packages/vscode/src/edits/agent.ts` and `packages/vscode/src/edits/api-session.ts`), with the
+(`packages/engine/src/edits/agent.ts` and `packages/engine/src/edits/api-session.ts`), with the
 model in `warden.anthropicModel` (default `claude-haiku-5-5`) and the user's own credentials from
 the environment.
 
@@ -167,10 +167,11 @@ model has only the seven read and edit tools Warden supplies, listed in [Edit li
 
 | Layer | Responsibility |
 | --- | --- |
-| `packages/vscode/src/acp` | Profile and allowlist validation, stdio and session lifecycle, session option application, deterministic permissions and task run management |
-| `packages/vscode/src/edits` | Edit tools, their MCP server, the instructions, the Messages API agent and its task session |
+| `packages/engine/src/acp` | Profile and allowlist validation, stdio and session lifecycle, session option application, readiness checks and deterministic permissions |
+| `packages/engine/src/edits` | Edit tools, their MCP server, the instructions, the Messages API agent and its task session |
 | `packages/shared/src/acp.ts` | Task bindings, readiness and session configuration types |
-| `packages/vscode/src/workbench.ts`, `sidebar.ts` | The task list, immediate task launch, **Stop Task**, native review of a submission and the decision |
+| `packages/cli/src` | User-level config discovery, unified diff rendering and terminal task execution |
+| `packages/vscode/src/acp`, `workbench.ts`, `sidebar.ts` | VS Code settings integration, task run orchestration, **Stop Task**, native review of a submission and the decision |
 
 Tests use `test/fixtures/acp-agent.mjs`, a child agent built on the SDK that speaks ACP over stdio
 and calls the MCP server it is given. The packaged extension-host suite covers the shipped path from

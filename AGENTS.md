@@ -34,10 +34,11 @@ Read the relevant contract before editing. Workflow takes precedence over the cu
 
 | Command | Purpose |
 | --- | --- |
-| `pnpm typecheck` | TypeScript: engine/shared/tests and extension |
+| `pnpm typecheck` | TypeScript: engine/shared/cli/tests and extension |
 | `pnpm test` | Unit tests and agent-process integration tests |
 | `pnpm lint` | Biome; safe fixes: `pnpm exec biome check . --write` |
-| `pnpm build` / `pnpm build:vscode` | Check release metadata and build the extension |
+| `pnpm build` / `pnpm build:cli` / `pnpm build:vscode` | Check release metadata and build the CLI and extension |
+| `pnpm check:cli` | Pack the npm CLI tarball and verify an isolated task loop outside `node_modules` |
 | `pnpm package:vscode` / `pnpm check:vscode` / `pnpm test:vscode` | Package VSIX / check assets / run the task loop in a real extension host against the packaged VSIX |
 
 ## Conventions
@@ -55,7 +56,7 @@ Read the relevant contract before editing. Workflow takes precedence over the cu
 - Commit directly to `main`. Titles use sentence-case imperative without a prefix; feature commits explain motivation and consequences in the body.
 - Push finished work that passed its checks to `main` and release it, without waiting for approval. A UI or UX change the user did not ask for is the exception: describe it and wait. Never force-push or move a pushed tag.
 - After every push, follow CI for the exact pushed commit until all required quality checks and Windows/Linux/macOS matrix jobs pass. Fix failures and repeat; report the validated commit and successful run link.
-- Release by following [Release](docs/development.md#release) through CI-tested VSIX publication to Marketplace.
+- Release by following [Release](docs/development.md#release) through CI-tested npm (`@xbghc/warden`) and VSIX (`xbghc.warden`) publication.
 
 ## Verification and report
 

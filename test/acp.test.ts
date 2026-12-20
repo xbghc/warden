@@ -5,8 +5,8 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AcpBinding } from '@warden/shared';
 import { DiagnosticLog } from '@warden/shared';
-import type { AcpProfile } from '../packages/vscode/src/acp/contracts.js';
-import { AcpSession } from '../packages/vscode/src/acp/session.js';
+import { AcpSession } from '@warden/engine';
+import type { AcpProfile } from '@warden/engine';
 
 const agent = fileURLToPath(new URL('./fixtures/acp-agent.mjs', import.meta.url));
 const sessions: AcpSession[] = [];

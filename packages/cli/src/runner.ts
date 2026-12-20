@@ -1,0 +1,520 @@
+import { readdir, readFile, rm, stat } from 'node:fs/promises';
+import path from 'node:path';
+import readline from 'node:readline';
+import type { Readable, Writable } from 'node:stream';
+import Anthropic from '@anthropic-ai/sdk';
+import {
+  AcpReadinessCheck,
+  AcpSession,
+  ApiSession,
+  EDIT_INSTRUCTIONS,
+  EditSession,
+  EditToolServer,
+  TaskStore,
+  acpErrorMessage,
+  checkedOut,
+  fileEditStore,
+  previewEdits,
+  resolveAcpBinding,
+  resolveInRoot,
+  validateAcpBinding,
+} from '@warden/engine';
+import type { EditVerdict } from '@warden/engine';
+import { DiagnosticLog, findTodos } from '@warden/shared';
+import type { Task, TodoComment } from '@warden/shared';
+import { formatUsage, parseCliArgs, type ParsedCliArgs } from './args.js';
+import { loadCliConfig, resolveAcpProfile, type LoadCliConfigOptions } from './config.js';
+import { formatSubmissionReview } from './diff.js';
+
+declare const __WARDEN_VERSION__: string | undefined;
+export const CLI_VERSION = typeof __WARDEN_VERSION__ === 'string' ? __WARDEN_VERSION__ : 'development';
+
+export interface CliIo {
+  stdin: Readable;
+  stdout: Writable;
+  stderr: Writable;
+  isTTY?: boolean;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+  client?: () => Anthropic;
+}
+
+/**
+ * Buffers incoming lines from `stdin` so multi-step review decisions piped into non-TTY inputs
+ * never drop lines emitted before a submission prompt starts waiting.
+ */
+class PromptReader {
+  private readonly rl: readline.Interface;
+  private readonly queue: string[] = [];
+  private readonly waiters: Array<(line: string | undefined) => void> = [];
+  private closed = false;
+
+  constructor(
+    input: Readable,
+    private readonly output: Writable,
+    private readonly interactive: boolean,
+  ) {
+    this.rl = readline.createInterface({ input, terminal: false });
+    this.rl.on('line', (line) => {
+      const waiter = this.waiters.shift();
+      if (waiter) waiter(line);
+      else this.queue.push(line);
+    });
+    this.rl.once('close', () => {
+      this.closed = true;
+      while (this.waiters.length > 0) this.waiters.shift()!(undefined);
+    });
+  }
+
+  async ask(prompt: string, signal?: AbortSignal): Promise<string | undefined> {
+    if (signal?.aborted) return undefined;
+    if (this.interactive || prompt) this.output.write(prompt);
+    if (this.queue.length > 0) return this.queue.shift();
+    if (this.closed) return undefined;
+    return new Promise<string | undefined>((resolve) => {
+      const onLine = (line: string | undefined) => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve(line);
+      };
+      const onAbort = () => {
+        const index = this.waiters.indexOf(onLine);
+        if (index >= 0) this.waiters.splice(index, 1);
+        resolve(undefined);
+      };
+      this.waiters.push(onLine);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  close() {
+    this.closed = true;
+    this.rl.close();
+    while (this.waiters.length > 0) this.waiters.shift()!(undefined);
+  }
+}
+
+const MAX_TODO_SCAN_BYTES = 1_000_000;
+const SKIPPED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'target', '.next', 'coverage']);
+
+async function ensureFolder(folder: string): Promise<void> {
+  const info = await stat(folder).catch(() => undefined);
+  if (!info?.isDirectory()) throw new Error(`Folder does not exist or is not a directory: ${folder}`);
+}
+
+function resolveTaskByIdOrPrefix(tasks: readonly Task[], query: string): Task {
+  const exact = tasks.find((task) => task.id === query);
+  if (exact) return exact;
+  const matches = tasks.filter((task) => task.id.startsWith(query));
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    throw new Error(`Task ID prefix "${query}" is ambiguous (${matches.map((task) => task.id.slice(0, 8)).join(', ')}).`);
+  }
+  throw new Error(`Task "${query}" was not found.`);
+}
+
+function parseRejectFeedback(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /^(?:r|reject)\s*:\s*(.+)$/is.exec(trimmed);
+  return match ? match[1]!.trim() : trimmed;
+}
+
+function deriveTitle(prompt: string, explicitTitle?: string): string {
+  if (explicitTitle !== undefined) return explicitTitle.trim();
+  const firstLine =
+    prompt
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? prompt.trim();
+  return firstLine.replace(/\s+/g, ' ').slice(0, 200);
+}
+
+async function scanTodosInFolder(root: string, subpath?: string): Promise<Array<{ path: string; item: TodoComment }>> {
+  const start = subpath ? await resolveInRoot(root, subpath, true) : { absolute: root, relative: '' };
+  const info = await stat(start.absolute);
+  const files: string[] = [];
+
+  if (info.isFile()) {
+    files.push(start.absolute);
+  } else if (info.isDirectory()) {
+    const stack = [start.absolute];
+    while (stack.length > 0 && files.length < 2_000) {
+      const current = stack.pop()!;
+      const entries = (await readdir(current, { withFileTypes: true })).sort((a, b) => b.name.localeCompare(a.name));
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const full = path.join(current, entry.name);
+        if (entry.isDirectory()) {
+          if (!SKIPPED_DIRS.has(entry.name)) stack.push(full);
+        } else if (entry.isFile()) {
+          files.push(full);
+        }
+      }
+    }
+  }
+
+  const results: Array<{ path: string; item: TodoComment }> = [];
+  for (const file of files) {
+    const fileInfo = await stat(file).catch(() => undefined);
+    if (!fileInfo?.isFile() || fileInfo.size > MAX_TODO_SCAN_BYTES) continue;
+    const content = await readFile(file, 'utf8').catch(() => undefined);
+    if (!content || content.includes('\0')) continue;
+    const relative = path.relative(root, file).split(path.sep).join('/');
+    for (const item of findTodos(content)) {
+      results.push({ path: relative, item });
+    }
+  }
+  return results;
+}
+
+function parseTodoLocation(target: string): { filePart: string; lineNumber: number } {
+  const colon = target.lastIndexOf(':');
+  if (colon <= 0) throw new Error('Expected <file:line> (1-based line number), for example src/app.ts:42.');
+  const filePart = target.slice(0, colon);
+  const lineRaw = target.slice(colon + 1);
+  if (!/^[1-9]\d*$/.test(lineRaw)) throw new Error(`Invalid 1-based line number in "${target}".`);
+  return { filePart, lineNumber: Number(lineRaw) };
+}
+
+async function runCheckCommand(args: ParsedCliArgs, configOpts: LoadCliConfigOptions, io: CliIo): Promise<number> {
+  await ensureFolder(args.cwd);
+  const config = await loadCliConfig(configOpts);
+  const channel = args.channel ?? config.channel;
+
+  if (channel === 'anthropic') {
+    const model = args.model ?? config.anthropicModel;
+    const hasApiKey = Boolean((io.env ?? process.env).ANTHROPIC_API_KEY?.trim());
+    if (args.json) {
+      io.stdout.write(`${JSON.stringify({ status: 'ready', channel: 'anthropic', model, source: config.source, hasApiKey }, null, 2)}\n`);
+    } else {
+      io.stdout.write(
+        `Channel: anthropic\nModel: ${model}\nConfig: ${config.source}\nANTHROPIC_API_KEY: ${hasApiKey ? 'set' : 'not set (using SDK login if configured)'}\n`,
+      );
+    }
+    return 0;
+  }
+
+  const profile = resolveAcpProfile(config, args.profileId);
+  const check = new AcpReadinessCheck(() => {});
+  try {
+    await check.check(profile, args.cwd);
+    const readiness = check.snapshot();
+    if (args.json) {
+      io.stdout.write(`${JSON.stringify({ ...readiness, channel: 'acp', profileId: profile.id, source: config.source }, null, 2)}\n`);
+    } else if (readiness.status === 'ready') {
+      io.stdout.write(`Ready: ACP profile "${profile.label}" (${profile.id}) connected.\nConfig: ${config.source}\n`);
+    } else if (readiness.status === 'authentication_required') {
+      const methods = readiness.authMethods?.map((method) => method.id).join(', ') || 'external sign-in';
+      io.stderr.write(`Authentication required for "${profile.label}" (${methods}). Sign in with the agent's CLI and retry.\n`);
+    } else {
+      io.stderr.write(`ACP check failed for "${profile.label}": ${readiness.message ?? 'Unknown error.'}\n`);
+    }
+    return readiness.status === 'ready' ? 0 : 1;
+  } finally {
+    await check.close().catch(() => undefined);
+  }
+}
+
+async function runListCommand(args: ParsedCliArgs, io: CliIo): Promise<number> {
+  await ensureFolder(args.cwd);
+  const store = new TaskStore(args.cwd);
+  const [{ tasks }, current] = await Promise.all([store.load(), checkedOut(args.cwd)]);
+  if (args.json) {
+    io.stdout.write(`${JSON.stringify({ folder: args.cwd, branch: current.branch, tasks }, null, 2)}\n`);
+    return 0;
+  }
+  if (tasks.length === 0) {
+    io.stdout.write(`No tasks saved for ${args.cwd}${current.branch ? ` (branch: ${current.branch})` : ''}.\n`);
+    return 0;
+  }
+  for (const task of tasks) {
+    const shortId = task.id.slice(0, 8);
+    const status = task.status === 'applied' ? 'applied' : 'open   ';
+    const branchLabel = task.branch ? `[${task.branch}]` : '[no-branch]';
+    const agentLabel = task.agent.kind === 'anthropic' ? `anthropic:${task.agent.model}` : 'acp';
+    io.stdout.write(`${shortId}  ${status}  ${branchLabel}  (${agentLabel})  ${task.title}\n`);
+  }
+  return 0;
+}
+
+async function runDeleteCommand(args: ParsedCliArgs, taskIdQuery: string, io: CliIo): Promise<number> {
+  await ensureFolder(args.cwd);
+  const store = new TaskStore(args.cwd);
+  const { tasks } = await store.load();
+  const target = resolveTaskByIdOrPrefix(tasks, taskIdQuery);
+  await rm(path.join(store.directory, 'edits', `${target.id}.json`), { force: true });
+  await store.remove(target.id);
+  io.stdout.write(`Deleted task ${target.id.slice(0, 8)} (${target.title}).\n`);
+  return 0;
+}
+
+async function runMoveBranchCommand(args: ParsedCliArgs, taskIdQuery: string, io: CliIo): Promise<number> {
+  await ensureFolder(args.cwd);
+  const store = new TaskStore(args.cwd);
+  const [{ tasks }, current] = await Promise.all([store.load(), checkedOut(args.cwd)]);
+  const target = resolveTaskByIdOrPrefix(tasks, taskIdQuery);
+  await store.setBranch(target.id, current.branch);
+  io.stdout.write(`Moved task ${target.id.slice(0, 8)} (${target.title}) to ${current.branch ? `branch "${current.branch}"` : 'no branch'}.\n`);
+  return 0;
+}
+
+async function runTodosCommand(args: ParsedCliArgs, subpath: string | undefined, io: CliIo): Promise<number> {
+  await ensureFolder(args.cwd);
+  const todos = await scanTodosInFolder(args.cwd, subpath);
+  if (args.json) {
+    io.stdout.write(
+      `${JSON.stringify(
+        todos.map(({ path: file, item }) => ({
+          path: file,
+          line: item.line + 1,
+          marker: item.marker,
+          text: item.text,
+        })),
+        null,
+        2,
+      )}\n`,
+    );
+    return 0;
+  }
+  if (todos.length === 0) {
+    io.stdout.write('No TODO or FIXME comments found.\n');
+    return 0;
+  }
+  for (const { path: file, item } of todos) {
+    io.stdout.write(`${file}:${item.line + 1}  [${item.marker}]${item.text ? ` ${item.text}` : ''}\n`);
+  }
+  return 0;
+}
+
+async function runTaskPrompt(
+  args: ParsedCliArgs,
+  configOpts: LoadCliConfigOptions,
+  prompt: string,
+  explicitTitle: string | undefined,
+  io: CliIo,
+): Promise<number> {
+  await ensureFolder(args.cwd);
+  const config = await loadCliConfig(configOpts);
+  const channel = args.channel ?? config.channel;
+  const model = args.model ?? config.anthropicModel;
+  const profile = channel === 'acp' ? resolveAcpProfile(config, args.profileId) : undefined;
+
+  const store = new TaskStore(args.cwd);
+  const current = await checkedOut(args.cwd);
+  const title = deriveTitle(prompt, explicitTitle);
+  const task = await store.create({
+    title,
+    agent: channel === 'anthropic' ? { kind: 'anthropic', model } : { kind: 'acp' },
+    branch: current.branch,
+  });
+
+  const binding = await resolveAcpBinding(store, task.id);
+  const editsFile = path.join(store.directory, 'edits', `${task.id}.json`);
+  const log = new DiagnosticLog();
+  const reader = new PromptReader(io.stdin, io.stdout, Boolean(io.isTTY));
+  let stopped = false;
+  let interruptedBySignal = false;
+  let appliedFiles = 0;
+
+  let stopActiveSession: (() => Promise<void>) | undefined;
+  const requestStop = () => {
+    if (stopped) return;
+    stopped = true;
+    void stopActiveSession?.();
+  };
+
+  const onSigint = () => {
+    interruptedBySignal = true;
+    requestStop();
+  };
+  process.once('SIGINT', onSigint);
+  process.once('SIGTERM', onSigint);
+
+  const edits = new EditSession({
+    root: args.cwd,
+    store: fileEditStore(editsFile),
+    log,
+    review: async (submission, signal): Promise<EditVerdict> => {
+      const preview = await previewEdits(args.cwd, edits.snapshot().list);
+      io.stdout.write(`\n${formatSubmissionReview(preview, submission, { color: args.color })}\n\n`);
+
+      while (!signal.aborted && !stopped) {
+        const answer = await reader.ask('Accept [y], stop [q], or type feedback to reject: ', signal);
+        if (answer === undefined || signal.aborted || stopped) {
+          requestStop();
+          throw new Error('Stopped before deciding.');
+        }
+        const trimmed = answer.trim();
+        if (!trimmed) continue;
+        const lower = trimmed.toLowerCase();
+        if (lower === 'q' || lower === 'quit' || lower === 'stop') {
+          requestStop();
+          throw new Error('Stopped by user.');
+        }
+        if (lower === 'y' || lower === 'yes' || lower === 'a' || lower === 'accept') {
+          return { decision: 'accept' };
+        }
+        const feedback = parseRejectFeedback(trimmed);
+        if (!feedback) continue;
+        io.stdout.write('Sending feedback to the agent…\n');
+        return { decision: 'reject', comment: feedback };
+      }
+      throw new Error('The submission was withdrawn.');
+    },
+    applied: (submission) => {
+      appliedFiles = new Set(submission.records.map((record) => record.path)).size;
+    },
+  });
+
+  const validate = async () => {
+    if (stopped) throw new Error('Task stopped.');
+    const now = await checkedOut(args.cwd);
+    if (task.branch !== null && now.branch !== task.branch) {
+      throw new Error(`Task belongs to branch "${task.branch}", but "${now.branch ?? 'detached HEAD'}" is checked out.`);
+    }
+    await validateAcpBinding(store, binding);
+  };
+
+  let tools: EditToolServer | undefined;
+  let session: AcpSession | ApiSession | undefined;
+
+  try {
+    io.stdout.write(`Task ${task.id.slice(0, 8)}: ${task.title} (${channel === 'anthropic' ? `anthropic:${model}` : `acp:${profile!.id}`})\n`);
+
+    if (channel === 'anthropic') {
+      const apiSession = new ApiSession({
+        binding,
+        model,
+        edits,
+        client: io.client ?? (() => new Anthropic()),
+        validate,
+        changed: () => {},
+        log,
+      });
+      session = apiSession;
+      stopActiveSession = () => apiSession.disconnect();
+      await apiSession.connect();
+      if (!stopped) await apiSession.send(prompt);
+    } else {
+      tools = await EditToolServer.start(edits, log);
+      let warnedUnconnected = false;
+      const acpSession = new AcpSession({
+        binding,
+        validate,
+        tools: {
+          instructions: EDIT_INSTRUCTIONS,
+          mcpServers: [tools.descriptor()],
+          turnStarted: () => {
+            edits.turnStarted();
+            if (!tools!.connected && !warnedUnconnected) {
+              warnedUnconnected = true;
+              io.stderr.write("Warning: the agent has not connected to Warden's MCP edit tools, so it may be unable to propose edits.\n");
+            }
+          },
+        },
+        allowedTools: () => config.allowedTools,
+        changed: () => {},
+        log,
+      });
+      session = acpSession;
+      stopActiveSession = () => acpSession.disconnect();
+      await acpSession.connect(profile!);
+      if (!stopped) await acpSession.send(prompt);
+    }
+
+    if (edits.snapshot().finished) {
+      await store.markApplied(task.id);
+      io.stdout.write(`Applied (${appliedFiles} ${appliedFiles === 1 ? 'file' : 'files'} written).\n`);
+      return 0;
+    }
+
+    if (stopped) {
+      io.stderr.write('Stopped. Nothing was written to your files.\n');
+      return interruptedBySignal ? 130 : 1;
+    }
+
+    const reply = session.lastReply().trim();
+    io.stderr.write(
+      reply
+        ? `No submission: the agent finished without calling submit.\n${reply.slice(0, 1_000)}\n`
+        : 'No submission: the agent finished without calling submit.\n',
+    );
+    return 1;
+  } catch (error) {
+    if (stopped) {
+      io.stderr.write('Stopped. Nothing was written to your files.\n');
+      return interruptedBySignal ? 130 : 1;
+    }
+    const detail = session?.lastError() ?? acpErrorMessage(error);
+    io.stderr.write(`Task failed: ${detail}\n`);
+    return 1;
+  } finally {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigint);
+    reader.close();
+    await session?.close().catch(() => undefined);
+    await tools?.close().catch(() => undefined);
+  }
+}
+
+export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
+  const env = io.env ?? process.env;
+  const defaultColor = Boolean(io.isTTY) && !('NO_COLOR' in env) && env.TERM !== 'dumb';
+
+  let args: ParsedCliArgs;
+  try {
+    args = parseCliArgs(argv, io.cwd ?? process.cwd(), defaultColor);
+  } catch (error) {
+    io.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n\n${formatUsage()}`);
+    return 2;
+  }
+
+  const configOpts: LoadCliConfigOptions = {
+    ...(args.configPath ? { configPath: args.configPath } : {}),
+    ...(io.homeDir ? { homeDir: io.homeDir } : {}),
+    ...(io.platform ? { platform: io.platform } : {}),
+    env,
+  };
+
+  try {
+    switch (args.command.kind) {
+      case 'help':
+        io.stdout.write(formatUsage());
+        return 0;
+      case 'version':
+        io.stdout.write(`${CLI_VERSION}\n`);
+        return 0;
+      case 'check':
+        return await runCheckCommand(args, configOpts, io);
+      case 'list':
+        return await runListCommand(args, io);
+      case 'delete':
+        return await runDeleteCommand(args, args.command.taskId, io);
+      case 'move-branch':
+        return await runMoveBranchCommand(args, args.command.taskId, io);
+      case 'todos':
+        return await runTodosCommand(args, args.command.subpath, io);
+      case 'todo': {
+        await ensureFolder(args.cwd);
+        const { filePart, lineNumber } = parseTodoLocation(args.command.target);
+        const resolved = await resolveInRoot(args.cwd, filePart);
+        const content = await readFile(resolved.absolute, 'utf8');
+        const lines = content.split(/\r?\n/);
+        const todo = findTodos(content).find((item) => item.line === lineNumber - 1);
+        if (!todo) {
+          throw new Error(`No TODO or FIXME comment found at ${resolved.relative}:${lineNumber}.`);
+        }
+        const title = args.command.title ?? (todo.text || `${todo.marker} in ${resolved.relative}`).slice(0, 120);
+        const rawLine = (lines[todo.line] ?? '').trim();
+        const prompt = `Propose edits that implement the ${todo.marker} comment at ${resolved.relative}:${todo.line + 1} and remove the comment:\n\n${rawLine}`;
+        return await runTaskPrompt(args, configOpts, prompt, title, io);
+      }
+      case 'run':
+        return await runTaskPrompt(args, configOpts, args.command.prompt, args.command.title, io);
+    }
+  } catch (error) {
+    io.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+}

@@ -6,8 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import Anthropic from '@anthropic-ai/sdk';
-import { EditAgent } from '../packages/vscode/src/edits/agent.js';
-import { EditSession, fileEditStore } from '../packages/vscode/src/edits/session.js';
+import { EditAgent, EditSession, fileEditStore } from '@warden/engine';
 
 const [folder, model = 'claude-haiku-5-5'] = process.argv.slice(2);
 if (!folder) {

@@ -1,5 +1,5 @@
 import type { AcpBinding, AcpStatus, AgentConfiguration, AgentReadiness, Task } from '@warden/shared';
-import type { AgentProcessInfo } from './acp/contracts.js';
+import type { AgentProcessInfo } from '@warden/engine';
 
 export type AgentChannel = 'acp' | 'anthropic';
 

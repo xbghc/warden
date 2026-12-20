@@ -1,10 +1,14 @@
-name: Publish VS Code
+name: Publish npm and VS Code
 
-# Only a requested version tag publishes the exact VSIX tested by CI.
+# Push a vX.Y.Z tag matching both package versions to publish @xbghc/warden on npm and xbghc.warden on VS Code Marketplace.
+#
+# npm uses OIDC trusted publishing — no NPM_TOKEN secret to store or rotate.
+# Configure Trusted Publisher on npmjs.com for `@xbghc/warden` (user `xbghc`, repo `warden`, workflow `publish.yml`).
+# Keep `registry-url` unset on setup-node so no empty `_authToken` blocks the OIDC exchange.
 on:
   push:
     tags: ['v*']
-  # Manual runs only verify Marketplace authentication; they never publish the extension.
+  # Manual runs only verify Marketplace authentication; they never publish either package.
   workflow_dispatch:
 
 permissions:
@@ -18,6 +22,30 @@ jobs:
   verify:
     if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml
+
+  publish-npm:
+    name: Publish npm
+    if: github.event_name == 'push'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      # Node 22 bundles npm 10.x, while npm OIDC trusted publishing requires npm >= 11.5.1.
+      - run: npm install -g npm@12.2.1 && npm --version
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check:release
+      # prepublishOnly runs check-release, build-cli and check-cli-package before uploading.
+      # Pass --provenance explicitly because automatic attestation does not fire through pnpm publish.
+      - run: pnpm --filter @xbghc/warden publish --access public --no-git-checks --provenance
 
   publish-vscode:
     name: Publish VS Code Marketplace

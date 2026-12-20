@@ -65,12 +65,13 @@ loaded. Accepted edits are written directly to the files on disk.
 | Layer | Responsibility |
 | --- | --- |
 | `packages/shared/src/edits.ts` | Records, matching, overlap checks, summary and the all-or-nothing plan |
-| `packages/vscode/src/edits/session.ts` | Tool definitions, file access, persistence, the retry limit, review hand-off and applying |
-| `packages/vscode/src/edits/agent.ts` | Messages API loop and the read tools |
-| `packages/vscode/src/edits/api-session.ts` | One-turn Messages API task session for the workbench |
-| `packages/vscode/src/edits/preview.ts` | What accepting would write, for the review diffs |
-| `packages/vscode/src/acp/conversations.ts` | Immediate task runs, one edit session per task, review hand-off and stopping |
-| `packages/vscode/src/workbench.ts` | Task launch, stop and review commands: diff, accept, reject |
-| `packages/vscode/src/edits/mcp.ts` | MCP server and its stdio relay for ACP agents |
-| `packages/vscode/src/acp/read-permissions.ts` | Deterministic tool approvals and declining an ACP agent's own writes and commands |
-| `packages/vscode/src/edits/instructions.ts` | Instructions given to the model |
+| `packages/engine/src/edits/session.ts` | Tool definitions, file access, persistence, the retry limit, review hand-off and applying |
+| `packages/engine/src/edits/agent.ts` | Messages API loop and the read tools |
+| `packages/engine/src/edits/api-session.ts` | One-turn Messages API task session for the workbench and CLI |
+| `packages/engine/src/edits/preview.ts` | What accepting would write, for the review diffs |
+| `packages/engine/src/edits/mcp.ts` | MCP server and its stdio relay for ACP agents |
+| `packages/engine/src/edits/instructions.ts` | Instructions given to the model |
+| `packages/engine/src/acp/read-permissions.ts` | Deterministic tool approvals and declining an ACP agent's own writes and commands |
+| `packages/cli/src/runner.ts`, `diff.ts` | Terminal task runs, unified diff rendering and interactive accept/reject decisions |
+| `packages/vscode/src/acp/conversations.ts` | VS Code task runs, one edit session per task, review hand-off and stopping |
+| `packages/vscode/src/workbench.ts` | VS Code task launch, stop and review commands: diff, accept, reject |

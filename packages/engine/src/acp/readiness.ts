@@ -173,7 +173,13 @@ export class AcpReadinessCheck {
         log.write('debug', 'acp.permission.cancelled', { reason: 'workbench_connection' });
         return { outcome: { outcome: 'cancelled' } };
       })
-      .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout), { maxMessageBytes: MAX_ACP_MESSAGE_BYTES }));
+      .connect(
+        ndJsonStream(
+          Writable.toWeb(child.stdin) as unknown as Parameters<typeof ndJsonStream>[0],
+          Readable.toWeb(child.stdout) as unknown as Parameters<typeof ndJsonStream>[1],
+          { maxMessageBytes: MAX_ACP_MESSAGE_BYTES },
+        ),
+      );
     // A process can exit while the user is choosing an authentication method.
     void runtime.dead.catch(() => {});
     const failed = (reason: string) => {

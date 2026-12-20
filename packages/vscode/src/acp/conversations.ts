@@ -2,19 +2,23 @@ import * as vscode from 'vscode';
 import path from 'node:path';
 import type Anthropic from '@anthropic-ai/sdk';
 import { rm } from 'node:fs/promises';
-import { TaskStore } from '@warden/engine';
+import {
+  AcpSession,
+  ApiSession,
+  EDIT_INSTRUCTIONS,
+  EditSession,
+  EditToolServer,
+  TaskStore,
+  acpErrorMessage,
+  fileEditStore,
+  formatReviewComments,
+  resolveAcpBinding,
+  validateAcpBinding,
+} from '@warden/engine';
+import type { AcpProfile, AgentProcessInfo, EditSubmission, EditVerdict, ReviewCommentInput } from '@warden/engine';
 import { DiagnosticLog, diagnosticError } from '@warden/shared';
 import type { AcpBinding, AcpConfiguration, AcpStatus } from '@warden/shared';
-import type { AcpProfile, AgentProcessInfo } from './contracts.js';
-import { resolveAcpBinding, validateAcpBinding } from './binding.js';
 import { readAcpProfiles, readAllowedTools } from './setup.js';
-import { AcpSession } from './session.js';
-import { acpErrorMessage } from './diagnostics.js';
-import { ApiSession } from '../edits/api-session.js';
-import { EDIT_INSTRUCTIONS } from '../edits/instructions.js';
-import { EditToolServer } from '../edits/mcp.js';
-import { formatReviewComments, type ReviewCommentInput } from '../edits/review-comments-format.js';
-import { EditSession, fileEditStore, type EditSubmission, type EditVerdict } from '../edits/session.js';
 
 export type TaskRunOutcome = 'stopped' | 'unsubmitted' | 'failed';
 

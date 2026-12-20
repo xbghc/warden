@@ -5,3 +5,38 @@ export { processExited } from './liveness.js';
 export { replaceFile } from './atomic.js';
 export { checkedOut } from './branch.js';
 export type { CheckedOut } from './branch.js';
+export { PerformanceLog, PerformanceSpan } from './performance.js';
+export type { PerformanceOutcome, PerformanceRecord, PerformanceStage } from './performance.js';
+export { EDIT_INSTRUCTIONS } from './edits/instructions.js';
+export { EDIT_TOOL_SPECS, EditSession, fileEditStore, resolveInRoot } from './edits/session.js';
+export type { EditSessionOptions, EditStore, EditSubmission, EditToolResult, EditVerdict } from './edits/session.js';
+export { EditToolServer } from './edits/mcp.js';
+export { previewEdits, readEditList } from './edits/preview.js';
+export type { EditPreview, EditPreviewFile } from './edits/preview.js';
+export { extractCommentSnippet, formatReviewComments } from './edits/review-comments-format.js';
+export type { ReviewCommentInput } from './edits/review-comments-format.js';
+export { AGENT_TOOLS, EditAgent } from './edits/agent.js';
+export type { EditAgentOptions, EditAgentOutcome } from './edits/agent.js';
+export { ApiSession } from './edits/api-session.js';
+export type { ApiSessionOptions } from './edits/api-session.js';
+export { MAX_ACP_MESSAGE_BYTES } from './acp/contracts.js';
+export type { AcpProfile, AcpSessionOptions, AgentProcessInfo } from './acp/contracts.js';
+export { parseAcpProfiles, parseAllowedTools } from './acp/profiles.js';
+export { decidePermission, declineMutation, toolMatchesAllowlist } from './acp/read-permissions.js';
+export type { PermissionDecision, PermissionOutcome } from './acp/read-permissions.js';
+export {
+  applyProfileSessionConfig,
+  applySessionControlUpdate,
+  configOptions,
+  emptySessionControlState,
+  hasProfileSessionConfig,
+  initSessionControlState,
+  requestSetConfigOption,
+  requestSetMode,
+  sessionModes,
+} from './acp/session-controls.js';
+export type { SessionControlState } from './acp/session-controls.js';
+export { AcpStderr, acpDiagnosticSecrets, acpErrorDiagnostic, acpErrorMessage, acpFailureLog, redactAcpDiagnostic } from './acp/diagnostics.js';
+export { resolveAcpBinding, sameAcpBinding, validateAcpBinding } from './acp/binding.js';
+export { AcpSession } from './acp/session.js';
+export { AcpReadinessCheck } from './acp/readiness.js';

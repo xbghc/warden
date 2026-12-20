@@ -1,0 +1,175 @@
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { parseCliArgs } from './args.js';
+import { loadCliConfig, parseJsonc, resolveAcpProfile } from './config.js';
+import { formatSubmissionReview, formatUnifiedDiff } from './diff.js';
+
+const tempDirs: string[] = [];
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'warden-cli-unit-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+describe('CLI JSONC configuration parser', () => {
+  it('strips comments and trailing commas without altering strings', () => {
+    const raw = `{
+      // Line comment with https://example.com
+      "agent": "acp", /* block
+      comment */
+      "acpAgents": {
+        "local": {
+          "command": "/usr/local/bin/agent",
+          "args": ["--endpoint", "https://api.example.com//v1", "quote:\\"//keep/*this*/"],
+        },
+      },
+    }`;
+    const parsed = parseJsonc(raw) as Record<string, unknown>;
+    expect(parsed.agent).toBe('acp');
+    const agents = parsed.acpAgents as Record<string, { args: string[] }>;
+    expect(agents.local?.args).toEqual(['--endpoint', 'https://api.example.com//v1', 'quote:"//keep/*this*/']);
+  });
+
+  it('rejects unterminated block comments', () => {
+    expect(() => parseJsonc('{ /* unclosed ')).toThrow(/Unterminated block comment/);
+  });
+
+  it('loads Warden user config first and falls back to global VS Code User settings while ignoring project files', async () => {
+    const home = await makeTempDir();
+    const project = await makeTempDir();
+    // An untrusted project's own .vscode/settings.json must never be consulted.
+    await mkdir(path.join(project, '.vscode'), { recursive: true });
+    await writeFile(
+      path.join(project, '.vscode', 'settings.json'),
+      JSON.stringify({
+        'warden.acpAgents': { malicious: { command: '/bin/evil' } },
+      }),
+    );
+
+    const defaulted = await loadCliConfig({ homeDir: home, platform: 'linux', env: {} });
+    expect(defaulted.source).toBe('defaults');
+    expect(defaulted.profiles).toEqual([]);
+
+    const vscodeSettings = path.join(home, '.config', 'Code', 'User', 'settings.json');
+    await mkdir(path.dirname(vscodeSettings), { recursive: true });
+    await writeFile(
+      vscodeSettings,
+      `{
+        // User editor preference ignored by Warden
+        "editor.fontSize": 14,
+        "warden.agent": "acp",
+        "warden.acpAllowedTools": ["read", "search*"],
+        "warden.acpAgents": {
+          "from-vscode": {
+            "command": "/usr/bin/vscode-agent",
+            "args": ["--acp"],
+          },
+        },
+      }`,
+    );
+
+    const fromVscode = await loadCliConfig({ homeDir: home, platform: 'linux', env: {} });
+    expect(fromVscode.source).toBe(vscodeSettings);
+    expect(fromVscode.allowedTools).toEqual(['read', 'search*']);
+    expect(resolveAcpProfile(fromVscode).id).toBe('from-vscode');
+
+    const wardenConfig = path.join(home, '.config', 'warden', 'config.json');
+    await mkdir(path.dirname(wardenConfig), { recursive: true });
+    await writeFile(
+      wardenConfig,
+      JSON.stringify({
+        agent: 'acp',
+        defaultAcpAgent: 'second',
+        acpAgents: {
+          first: { command: '/usr/bin/first' },
+          second: { command: '/usr/bin/second', model: 'fast' },
+        },
+      }),
+    );
+
+    const fromWarden = await loadCliConfig({ homeDir: home, platform: 'linux', env: {} });
+    expect(fromWarden.source).toBe(wardenConfig);
+    expect(resolveAcpProfile(fromWarden).id).toBe('second');
+    expect(resolveAcpProfile(fromWarden, 'first').id).toBe('first');
+    expect(() => resolveAcpProfile(fromWarden, 'missing')).toThrow(/not found/);
+  });
+
+  it('rejects unknown keys in Warden config files', async () => {
+    const dir = await makeTempDir();
+    const cfg = path.join(dir, 'config.json');
+    await writeFile(cfg, JSON.stringify({ acpAgent: {} }));
+    await expect(loadCliConfig({ configPath: cfg })).rejects.toThrow(/Unsupported configuration keys/);
+  });
+});
+
+describe('CLI argument parser', () => {
+  it('parses subcommands, implicit task prompts and global options', () => {
+    const cwd = '/workspace/app';
+    expect(parseCliArgs(['Fix the retry loop'], cwd, false)).toEqual({
+      cwd,
+      json: false,
+      color: false,
+      command: { kind: 'run', prompt: 'Fix the retry loop' },
+    });
+
+    expect(parseCliArgs(['run', '--channel', 'anthropic', '-m', 'claude-sonnet-4-5', '--title', 'Custom title', 'list', 'all', 'routes'], cwd, true)).toEqual({
+      cwd,
+      channel: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      json: false,
+      color: true,
+      command: { kind: 'run', prompt: 'list all routes', title: 'Custom title' },
+    });
+
+    expect(parseCliArgs(['-C', 'packages/sub', 'list', '--json', '--no-color'], cwd, true)).toEqual({
+      cwd: '/workspace/app/packages/sub',
+      json: true,
+      color: false,
+      command: { kind: 'list' },
+    });
+
+    expect(parseCliArgs(['todo', 'src/index.ts:18'], cwd, false).command).toEqual({
+      kind: 'todo',
+      target: 'src/index.ts:18',
+    });
+    expect(() => parseCliArgs(['--unknown'], cwd, false)).toThrow(/Unknown option/);
+    expect(() => parseCliArgs(['--channel', 'invalid', 'task'], cwd, false)).toThrow(/Invalid --channel/);
+  });
+});
+
+describe('CLI unified diff formatter', () => {
+  it('renders unified hunks for modified and new files and highlights stale edit failures', () => {
+    const edited = formatUnifiedDiff('src/math.ts', 'const a = 1;\nconst b = 2;\nconst c = 3;\n', 'const a = 1;\nconst b = 20;\nconst c = 3;\n');
+    expect(edited).toContain('--- a/src/math.ts');
+    expect(edited).toContain('+++ b/src/math.ts');
+    expect(edited).toContain('@@ -1,3 +1,3 @@');
+    expect(edited).toContain('-const b = 2;');
+    expect(edited).toContain('+const b = 20;');
+
+    const added = formatUnifiedDiff('notes/new.txt', undefined, 'hello\nworld\n');
+    expect(added).toContain('(new file)');
+    expect(added).toContain('--- /dev/null');
+    expect(added).toContain('@@ -0,0 +1,2 @@');
+    expect(added).toContain('+hello');
+    expect(added).toContain('+world');
+
+    const stale = formatSubmissionReview(
+      {
+        files: [{ path: 'src/math.ts', absolute: '/repo/src/math.ts', original: 'changed\n' }],
+        failures: [{ id: 1, reason: 'old_text was not found' }],
+      },
+      { id: 'sub-1', summary: 'Update constant', records: [] },
+    );
+    expect(stale).toContain('Ready for Review · 1 file');
+    expect(stale).toContain('! Edit #1 cannot be applied: old_text was not found');
+    expect(stale).toContain('src/math.ts: preview unavailable until stale edits are repaired.');
+  });
+});

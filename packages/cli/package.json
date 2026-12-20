@@ -1,0 +1,40 @@
+{
+  "name": "@xbghc/warden",
+  "version": "1.6.0",
+  "description": "Stay in control of what an agent changes: run tasks from the terminal, review proposed edits as unified diffs, and apply nothing until you accept.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xbghc/warden.git",
+    "directory": "packages/cli"
+  },
+  "keywords": [
+    "acp",
+    "agent",
+    "cli",
+    "code-review",
+    "diff",
+    "mcp"
+  ],
+  "bin": {
+    "warden": "./dist/cli.cjs"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "prepublishOnly": "node ../../scripts/check-release.mjs && node ../../scripts/build-cli.mjs && node ../../scripts/check-cli-package.mjs"
+  },
+  "devDependencies": {
+    "@warden/engine": "workspace:*",
+    "@warden/shared": "workspace:*"
+  }
+}

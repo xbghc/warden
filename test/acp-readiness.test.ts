@@ -3,10 +3,8 @@ import path from 'node:path';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { AcpReadinessCheck } from '../packages/vscode/src/acp/readiness.js';
-import type { AcpProfile } from '../packages/vscode/src/acp/contracts.js';
-import { PerformanceLog } from '../packages/vscode/src/performance.js';
-import type { PerformanceRecord } from '../packages/vscode/src/performance.js';
+import { AcpReadinessCheck, PerformanceLog } from '@warden/engine';
+import type { AcpProfile, PerformanceRecord } from '@warden/engine';
 import { DiagnosticLog } from '@warden/shared';
 
 const agent = fileURLToPath(new URL('./fixtures/acp-agent.mjs', import.meta.url));

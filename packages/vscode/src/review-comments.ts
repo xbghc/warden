@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 import type { Documents, Snapshot } from './documents.js';
-import { extractCommentSnippet, type ReviewCommentInput } from './edits/review-comments-format.js';
+import { extractCommentSnippet, type ReviewCommentInput } from '@warden/engine';
 
 interface ResolvedTarget {
   folder: string;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractCommentSnippet, formatReviewComments } from '../packages/vscode/src/edits/review-comments-format.js';
+import { extractCommentSnippet, formatReviewComments } from '@warden/engine';
 
 describe('inline diff review comment formatting', () => {
   it('quotes 1-based single-line and multi-line snippets and truncates long ranges', () => {

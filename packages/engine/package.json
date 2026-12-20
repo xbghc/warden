@@ -8,6 +8,8 @@
   },
   "types": "./src/index.ts",
   "dependencies": {
+    "@agentclientprotocol/sdk": "2.0.2",
+    "@anthropic-ai/sdk": "1.22.0",
     "@warden/shared": "workspace:*"
   }
 }

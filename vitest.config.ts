@@ -14,7 +14,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: 'unit',
-          include: ['packages/engine/src/**/*.test.ts', 'packages/shared/src/**/*.test.ts'],
+          include: ['packages/engine/src/**/*.test.ts', 'packages/shared/src/**/*.test.ts', 'packages/cli/src/**/*.test.ts'],
           exclude: [...configDefaults.exclude, ...integrationFiles],
           testTimeout: 5000,
         },

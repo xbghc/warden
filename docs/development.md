@@ -1,9 +1,10 @@
 # Development
 
 Warden is a pnpm workspace containing a VS Code extension (with a framework-free `--vscode-*`
-themed workbench card webview), a small engine package for the task list, and shared domain
-contracts. Use Node 22+ for development. `pnpm test` also runs on Node 20 and 24 in CI. The
-packaged extension is bundled JavaScript; VS Code supplies its Node runtime.
+themed workbench card webview), a standalone command-line package (`@xbghc/warden`), a shared
+headless engine package, and shared domain contracts. Use Node 22+ for development. `pnpm test`
+also runs on Node 20 and 24 in CI. Both the published CLI tarball and the packaged VS Code
+extension ship self-contained bundled JavaScript.
 
 ## Building and testing
 
@@ -12,30 +13,34 @@ pnpm install
 pnpm lint
 pnpm typecheck
 pnpm build
+pnpm check:cli
 pnpm test
 pnpm package:vscode
 pnpm check:vscode
 pnpm test:vscode
 ```
 
-`build` and `build:vscode` check the release metadata and bundle the extension (`dist/extension.cjs`)
-and its workbench card view (`dist/webview.js` and `dist/webview.css`). `package:vscode` builds and
+`build` checks the release metadata and bundles both the CLI (`packages/cli/dist/cli.cjs`) and the
+extension (`packages/vscode/dist/extension.cjs`, `webview.js` and `webview.css`). `check:cli`
+packs `@xbghc/warden` with `npm pack`, extracts the tarball outside the workspace, and verifies an
+end-to-end ACP task loop with zero external runtime dependencies. `package:vscode` builds and
 writes `packages/vscode/warden-<version>.vsix`; `check:vscode` verifies that the VSIX holds the
 manifest, the bundled entry point, the workbench webview assets (without Node globals), the license
-and the custom-agent example, and no sources or native addons. The extension manifest owns the
-release version. The repository root is private and ships no npm CLI.
+and the custom-agent example, and no sources or native addons. `packages/cli/package.json` and
+`packages/vscode/package.json` carry the same release version; the repository root remains private.
 
 | Directory | Responsibility |
 | --- | --- |
-| `packages/engine` | `TaskStore` and `dataDirectory` (`tasks.ts`), `withFileLock` (`lock.ts`), branch detection, error codes and process liveness |
+| `packages/engine` | `TaskStore` and `dataDirectory` (`tasks.ts`), `withFileLock` (`lock.ts`), branch detection, error codes, process liveness, edit sessions and MCP edit tools (`edits/`), and headless ACP client/permissions (`acp/`) |
 | `packages/shared` | Domain types, edit-list records and matching, `TODO` parsing, task ordering and diagnostic logging |
-| `packages/vscode` | Workbench card view (`webview/`), sidebar provider, agent menu, review documents, ACP connections (`acp/`) and edit tools (`edits/`) |
-| `test` | Integration tests, the ACP fixture agent (`fixtures/acp-agent.mjs`) and the packaged-host suite (`vscode/suite.cjs`) |
+| `packages/cli` | Published npm CLI (`@xbghc/warden`): user-level config loader (`config.ts`), Myers unified diff formatter (`diff.ts`), argument parser (`args.ts`) and interactive terminal task runner (`runner.ts`) |
+| `packages/vscode` | Workbench card view (`webview/`), sidebar provider, agent menu, review documents, inline diff comments and VS Code settings/conversation host (`acp/`) |
+| `test` | Integration tests (`acp*.test.ts`, `edit-tools.test.ts`, `cli.test.ts`), the ACP fixture agent (`fixtures/acp-agent.mjs`) and the packaged-host suite (`vscode/suite.cjs`) |
 
-`pnpm typecheck` checks engine, shared and tests, then the extension. `pnpm test` runs vitest in
-two projects. The unit project holds the colocated tests in `packages/shared/src` and
-`packages/engine/src`. The integration project holds `test/*.test.ts`: the `test/acp*.test.ts`
-files start the fixture agent as a real subprocess, and `test/edit-tools.test.ts` covers the edit
+`pnpm typecheck` checks engine, shared, cli and tests, then the extension and webview. `pnpm test` runs vitest in
+two projects. The unit project holds the colocated tests in `packages/shared/src`,
+`packages/engine/src` and `packages/cli/src`. The integration project holds `test/*.test.ts`: the `test/acp*.test.ts`
+and `test/cli.test.ts` files start the fixture agent as a real subprocess, and `test/edit-tools.test.ts` covers the edit
 tools over ACP, the Messages API agent against a stubbed client and the edit session. Integration
 files run one at a time on Windows and Intel macOS, where they compete for process startup and disk
 access.
@@ -48,7 +53,7 @@ records. Engine errors keep their lower_snake_case codes through the host.
 
 CI (`.github/workflows/ci.yml`) has four jobs:
 
-- `quality`: release metadata, lint, typecheck and build, on Linux with Node 22.
+- `quality`: release metadata, lint, typecheck, build and packed CLI smoke checks (including the publishing `npm@12.2.1` version), on Linux with Node 22.
 - `test`: `pnpm test` on Linux (Node 20, 22 and 24, x64; Node 22, arm64), macOS (arm64 and Intel)
   and Windows.
 - `vscode`: packages the VSIX after `quality`, checks it and uploads it as an artifact.
@@ -209,16 +214,18 @@ checks:
 ## Release
 
 Finished work that passed its checks is released without waiting for a request; see the
-[Git workflow](../AGENTS.md#git-workflow). The extension manifest holds the version; the repository
-root is a private workspace that publishes nothing to npm.
+[Git workflow](../AGENTS.md#git-workflow). `packages/cli/package.json` (`@xbghc/warden`) and
+`packages/vscode/package.json` (`xbghc.warden`) carry the same version; the repository root remains
+private.
 
-1. Change the version in `packages/vscode/package.json` and in the installation example of
-   `README.md`.
-2. Run `pnpm check:release`, which validates the release metadata.
+1. Change the version in `packages/cli/package.json`, `packages/vscode/package.json` and the
+   installation example of `README.md`.
+2. Run `pnpm check:release`, which validates that both manifests and any release tag match.
 3. Commit `Release X.Y.Z`, tag `vX.Y.Z`, and push `main` and the tag.
-4. Follow CI for that commit and the Marketplace publication to completion.
+4. Follow CI for that commit and both the npm and VS Code Marketplace publications to completion.
 
-Only a `vX.Y.Z` tag publishes `xbghc.warden`. The tag starts `.github/workflows/publish.yml`, which
-runs the whole CI workflow, downloads the VSIX that passed it and publishes that file through the
-`vscode-marketplace` Entra federated identity. A manual run of the workflow only checks that
-Marketplace authentication works. Never publish from a local machine.
+Only a `vX.Y.Z` tag publishes `@xbghc/warden` and `xbghc.warden`. The tag starts
+`.github/workflows/publish.yml`, which runs the whole CI workflow and then publishes `@xbghc/warden`
+to npm via OIDC trusted publishing (`--provenance`, no `NPM_TOKEN`) in parallel with publishing the
+CI-tested VSIX through the `vscode-marketplace` Entra federated identity. A manual run of the
+workflow only checks that Marketplace authentication works. Never publish from a local machine.

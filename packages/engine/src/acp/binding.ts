@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { TaskStore } from '@warden/engine';
+import type { TaskStore } from '../tasks.js';
 import type { AcpBinding } from '@warden/shared';
 
 /** A conversation belongs to one task of one folder; a deleted and recreated task is a new one. */

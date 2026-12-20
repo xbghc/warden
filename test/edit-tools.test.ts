@@ -7,13 +7,9 @@ import type { AddressInfo } from 'node:net';
 import Anthropic from '@anthropic-ai/sdk';
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { EDIT_INSTRUCTIONS } from '../packages/vscode/src/edits/instructions.js';
+import { AcpSession, EDIT_INSTRUCTIONS, EditAgent, EditSession, EditToolServer, fileEditStore } from '@warden/engine';
+import type { AcpProfile, EditSubmission, EditVerdict } from '@warden/engine';
 import type { AcpBinding } from '@warden/shared';
-import type { AcpProfile } from '../packages/vscode/src/acp/contracts.js';
-import { AcpSession } from '../packages/vscode/src/acp/session.js';
-import { EditAgent } from '../packages/vscode/src/edits/agent.js';
-import { EditToolServer } from '../packages/vscode/src/edits/mcp.js';
-import { EditSession, fileEditStore, type EditSubmission, type EditVerdict } from '../packages/vscode/src/edits/session.js';
 
 const fixtureAgent = fileURLToPath(new URL('./fixtures/acp-agent.mjs', import.meta.url));
 const cleanup: (() => Promise<unknown>)[] = [];

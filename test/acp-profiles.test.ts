@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { parseAcpProfiles, parseAllowedTools } from '../packages/vscode/src/acp/profiles.js';
+import { parseAcpProfiles, parseAllowedTools } from '@warden/engine';
 
 const profile = { label: 'Local agent', command: '/path/to/agent' };
 const named = (options: Record<string, unknown>) => ({ 'local-agent': options });
