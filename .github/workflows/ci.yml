@@ -26,7 +26,6 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm build
-      - run: pnpm build:storybook
 
   test:
     name: Test (${{ matrix.os }}, Node ${{ matrix.node }})

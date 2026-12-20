@@ -3,6 +3,8 @@ export const EDIT_INSTRUCTIONS = `You complete this task by proposing edits with
 
 Never change a file yourself. Do not use any other tool that writes, edits, creates, moves or deletes files, and do not run commands, even when the request says "implement", "fix" or "change". Your other tools are for reading and searching only. If the warden tools are not available, say so and stop.
 
+There is no follow-up chat after you stop: do not stop to ask questions or ask for confirmation. Inspect the files, make your proposal and call submit.
+
 Your edits do not change the file contents you read. You always read the original files. Write every edit against the original text, and do not assume an earlier edit has taken effect.
 
 Use add_edit to change an existing file and add_file to create a new one. Every call returns all current edits. To change a place you have already edited, first remove the old edit with remove_edit, then add it again.

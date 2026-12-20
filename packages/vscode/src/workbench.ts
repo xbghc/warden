@@ -7,10 +7,9 @@ import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import { TaskStore, WardenError, checkedOut } from '@warden/engine';
 import { DiagnosticLog, findTodos } from '@warden/shared';
-import type { AcpBinding, Task } from '@warden/shared';
+import type { Task } from '@warden/shared';
 import { AcpConversations } from './acp/conversations.js';
 import { acpDiagnosticSecrets, acpErrorDiagnostic } from './acp/diagnostics.js';
-import { readFolderReference } from './acp/file-reference.js';
 import { AcpAgentSetup } from './acp/setup.js';
 import { Documents } from './documents.js';
 import { previewEdits, readEditList } from './edits/preview.js';
@@ -29,9 +28,9 @@ type Node = SidebarNode;
 const agentCommands = new Set(['configureAgents', 'checkAgent', 'cancelAgentCheck', 'showOutput']);
 
 /**
- * The passive workbench: an ordered task list for the open folder, one agent conversation per
- * task, and the user's decision on each submitted edit list. It never edits files itself; an
- * accepted submission is applied by the task's edit session.
+ * The native workbench: an ordered task list for the open folder, one immediate agent run per
+ * created task, and the user's decision on each submitted edit list. It never edits files itself;
+ * an accepted submission is applied by the task's edit session.
  */
 export class Workbench {
   private readonly output = vscode.window.createOutputChannel('Warden', { log: true });
@@ -68,10 +67,7 @@ export class Workbench {
     this.activation = this.performance.start('activation', undefined, started);
     this.agentSetup = new AcpAgentSetup(
       () => this.folder,
-      () => {
-        this.conversations?.refresh();
-        this.render();
-      },
+      () => this.render(),
       context.globalState,
       this.performance,
       this.log.child({ component: 'acp.workbench' }),
@@ -80,8 +76,6 @@ export class Workbench {
     this.documents = new Documents(context);
     void this.documents.prune().catch((error) => this.log.write('warn', 'review.snapshots.prune.failed', { diagnostic: acpErrorDiagnostic(error) }));
     this.conversations = new AcpConversations(
-      context,
-      (binding, reference) => this.openReference(binding, reference),
       () => this.render(),
       (error) => this.log.write('error', 'conversation.failed', { diagnostic: acpErrorDiagnostic(error) }),
       (profile, message) => this.agentSetup.readiness.unavailable(profile, message),
@@ -125,10 +119,7 @@ export class Workbench {
     const commands: Record<string, (node?: Node) => unknown> = {
       refresh: () => this.refresh(),
       createTask: () => this.createTask(),
-      selectTask: (node) => this.openChat(node),
-      chat: (node) => this.openChat(node),
-      switchChat: () => this.openChat(),
-      expandChat: () => this.conversations.expand(),
+      stopTask: (node) => this.stopTask(node),
       renameTask: (node) => this.renameTask(node),
       deleteTask: (node) => this.deleteTask(node),
       moveTaskUp: (node) => this.moveTaskBy(node, -1),
@@ -138,7 +129,6 @@ export class Workbench {
       acceptEdits: (node) => this.decide(node, true),
       rejectEdits: (node) => this.decide(node, false),
       copyLocation: () => this.documents.copyLocation(),
-      sendSelectionToAgent: () => this.sendSelectionToAgent(),
       showOutput: () => this.output.show(true),
       configureAgents: () => this.configureAgents(),
       checkAgent: () => (this.conversations.configuration().status === 'configured' ? this.agentSetup.check() : this.configureAgents()),
@@ -194,10 +184,16 @@ export class Workbench {
     const reviewing = folder
       ? this.conversations.reviews().flatMap((row) => (row.binding.folder === folder && here.has(row.binding.taskId) ? [row.binding.taskId] : []))
       : [];
+    const running: string[] = [];
     const activity: Record<string, string> = {};
+    const details: Record<string, string> = {};
     for (const task of this.tasks) {
-      const label = folder && this.conversations.activity(folder, task.id);
+      if (!folder) continue;
+      if (this.conversations.isRunning(folder, task.id)) running.push(task.id);
+      const label = this.conversations.activity(folder, task.id);
       if (label) activity[task.id] = label;
+      const detail = this.conversations.detail(folder, task.id);
+      if (detail) details[task.id] = detail;
     }
     return {
       folder,
@@ -210,7 +206,9 @@ export class Workbench {
       agentReadiness: this.agentSetup.readiness.snapshot(),
       ready: this.ready,
       reviewing,
+      running,
       activity,
+      details,
       errors: [...this.errors.values()],
     };
   }
@@ -234,11 +232,6 @@ export class Workbench {
       'warden.agentSetupRequired',
       acp && !state.loading && !state.ready && (state.agentConfiguration.status !== 'configured' || !this.agentSetup.connecting),
     );
-    if (state.ready && state.folder)
-      this.conversations.prewarm(
-        state.folder,
-        state.tasks.filter((task) => task.status === 'open' && onBranch(task, state.branch)).map((task) => task.id),
-      );
     if (state.reviewing.length) {
       this.status.text = `$(git-pull-request) Warden: ${state.reviewing.length} to review`;
       this.status.tooltip = 'An agent submitted edits and is waiting for your decision.';
@@ -379,6 +372,8 @@ export class Workbench {
         return this.agentSetup.disconnect();
       case 'profiles':
         return setting('warden.acpAgents');
+      case 'allowedTools':
+        return setting('warden.acpAllowedTools');
       case 'channel':
         return setting('warden.agent');
       case 'model':
@@ -413,18 +408,20 @@ export class Workbench {
 
   private async createTask() {
     const store = this.requireStore();
-    const title = await this.ask({ title: 'New Task', prompt: 'What should change?', ignoreFocusOut: true });
-    if (!title?.trim()) return;
+    const input = await this.ask({ title: 'New Task', prompt: 'What should change?', ignoreFocusOut: true });
+    const prompt = input?.trim();
+    if (!prompt) return;
+    const title = prompt.replace(/\s+/g, ' ').slice(0, 200);
     const task = await store.create({
       title,
       agent: this.channel === 'anthropic' ? { kind: 'anthropic', model: this.model } : { kind: 'acp' },
       branch: (await checkedOut(store.folder)).branch,
     });
     await this.refresh();
-    await this.conversations.show(store.folder, task.id);
+    void this.conversations.start(store.folder, task.id, prompt).catch(() => {});
   }
 
-  /** A TODO becomes a task whose draft points at the comment; the user adds detail and sends it. */
+  /** A TODO becomes a task and starts running immediately against that comment. */
   private async implementTodo(uri?: vscode.Uri, line?: number) {
     const store = this.requireStore();
     if (!this.ready) return this.configureAgents();
@@ -440,6 +437,7 @@ export class Workbench {
     const relative = path.relative(store.folder, target.fsPath).split(path.sep).join('/');
     if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('This file is outside the folder Warden works in.');
     const title = (todo.text || `${todo.marker} in ${relative}`).slice(0, 120);
+    const prompt = `Propose edits that implement the ${todo.marker} comment at ${relative}:${todo.line + 1} and remove the comment:\n\n${document.lineAt(todo.line).text.trim()}${document.isDirty ? '\n\n(The file has unsaved changes; read the saved file.)' : ''}`;
     const task = await store.create({
       title,
       agent: this.channel === 'anthropic' ? { kind: 'anthropic', model: this.model } : { kind: 'acp' },
@@ -447,16 +445,15 @@ export class Workbench {
     });
     this.log.write('info', 'todo.task.created', { task: task.id, path: relative, line: todo.line + 1, unsaved: document.isDirty });
     await this.refresh();
-    await this.conversations.append(
-      store.folder,
-      task.id,
-      `Propose edits that implement the ${todo.marker} comment at ${relative}:${todo.line + 1} and remove the comment:\n\n${document.lineAt(todo.line).text.trim()}${document.isDirty ? '\n\n(The file has unsaved changes; read the saved file.)' : ''}`,
-    );
+    void this.conversations.start(store.folder, task.id, prompt).catch(() => {});
   }
 
-  private async openChat(node?: Node) {
-    const task = await this.pickTask(node, 'Open the chat of which task?');
-    if (task) await this.conversations.show(this.requireStore().folder, task.id);
+  private async stopTask(node?: Node) {
+    const folder = this.requireStore().folder;
+    const active = this.tasks.filter((task) => this.conversations.hasActiveSession(folder, task.id));
+    const task = await this.pickTask(node, 'Stop which running task?', active);
+    if (!task || !this.conversations.hasActiveSession(folder, task.id)) return;
+    await this.conversations.stop(folder, task.id);
   }
 
   private async renameTask(node?: Node) {
@@ -474,12 +471,11 @@ export class Workbench {
     const task = await this.pickTask(node, 'Delete which task?');
     if (!task) return;
     const remove = 'Delete Task';
-    const detail = 'Its conversation and any edits the agent has proposed are discarded. Your files are not changed.';
+    const detail = 'Any running agent is stopped and any edits it has proposed are discarded. Your files are not changed.';
     if (!(await this.confirm(`Delete “${task.title}”?`, detail, remove))) return;
     // The agent must be stopped first, or a late submit could still reach the user's files.
     const release = await this.conversations.prepareDeletion(store.folder, task.id);
     try {
-      await this.conversations.deleteRecords(store.folder, task.id);
       await store.remove(task.id);
       await this.conversations.forgetTask(store.folder, task.id);
       await rm(this.editsFile(task.id), { force: true });
@@ -587,42 +583,6 @@ export class Workbench {
       );
   }
 
-  /** File links in Task Chat open the user's own file; they never invoke URI handlers. */
-  private async openReference(binding: AcpBinding, reference: string) {
-    const file = await readFolderReference(binding.folder, reference);
-    const line = (file.line ?? 1) - 1;
-    const column = (file.column ?? 1) - 1;
-    await vscode.window.showTextDocument(vscode.Uri.file(path.join(binding.folder, file.path)), {
-      preview: true,
-      selection: new vscode.Range(line, column, line, column),
-    });
-  }
-
-  private async sendSelectionToAgent() {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor || editor.selection.isEmpty) throw new Error('Select the text to reference first.');
-    const text = editor.document.getText(editor.selection);
-    if (text.length > 80_000) throw new Error('The selection is too long. Select less text and retry.');
-    const uri = editor.document.uri;
-    const source = uri.scheme === 'warden-review' ? await this.documents.snapshot(uri) : undefined;
-    const origin = source
-      ? `Proposed content (read-only, not in the file yet): ${source.path}`
-      : `File: ${uri.toString()}${editor.document.isDirty ? ' (includes unsaved content; for reference only)' : ''}`;
-    const start = editor.selection.start.line + 1;
-    const end = editor.selection.end.line + (editor.selection.end.character === 0 && editor.selection.end.line > editor.selection.start.line ? 0 : 1);
-    const task = await this.pickTask(
-      undefined,
-      'Add the selection to which task?',
-      this.tasks.filter((row) => row.status === 'open' && onBranch(row, this.branch)),
-    );
-    if (!task) return;
-    await this.conversations.append(
-      this.requireStore().folder,
-      task.id,
-      `${origin}\nLines: ${start}–${end}\nThe following content is provided only as context:\n\n${text}`,
-    );
-  }
-
   private agentProcesses(): AgentProcess[] {
     const workbench = this.agentSetup.readiness.process();
     const tasks = this.conversations.processes().sort((a, b) => a.startedAt.localeCompare(b.startedAt));
@@ -641,9 +601,9 @@ export class Workbench {
     const live = () => this.conversations.processes().find((row) => row.binding.identity === binding.identity && row.pid === pid);
     // A replaced or finished row must not end a newer process for the same task.
     if (!live()) return;
-    if (['running', 'waiting_permission', 'cancelling'].includes(live()!.status)) {
+    if (['running', 'cancelling'].includes(live()!.status)) {
       const end = 'End Agent Process';
-      const detail = 'The current turn stops and a pending submission is withdrawn. The conversation and proposed edits are kept.';
+      const detail = 'The task stops and a pending submission is withdrawn. Your files are not changed.';
       if (!(await this.confirm(`End the agent for “${binding.title}”?`, detail, end)) || !live()) return;
     }
     await this.conversations.endProcess(binding.folder, binding.taskId, pid);

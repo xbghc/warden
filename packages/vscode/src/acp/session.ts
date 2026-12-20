@@ -1,56 +1,49 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { once } from 'node:events';
 import { Readable, Writable } from 'node:stream';
-import { markUnsettledTools, updateToolOutput, type ToolDisplay } from './tool-output.js';
 import {
   client,
   ndJsonStream,
   PROTOCOL_VERSION,
-  type AuthMethod,
   type ClientConnection,
-  type CompactionSummaryChunk,
-  type CompactionUpdate,
   type ContentBlock,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionNotification,
-  type ToolCallUpdate,
 } from '@agentclientprotocol/sdk';
 // System prompts are an opt-in draft capability; keep the rest of the client on stable types.
 import type { SessionCapabilities as DraftSessionCapabilities, SystemPrompt } from '@agentclientprotocol/sdk/unstable';
-import type { AcpControls, AcpMessage, AcpPermission, AcpRecord, AcpSnapshot, AcpStatus } from '@warden/shared';
-import { ACP_UNSENT, DiagnosticLog, acpSessionHasContext, diagnosticError, diagnosticOutcome } from '@warden/shared';
+import type { AcpStatus } from '@warden/shared';
+import { DiagnosticLog, diagnosticError, diagnosticOutcome } from '@warden/shared';
 import type { DiagnosticOutcome } from '@warden/shared';
 import type { AcpProfile, AcpSessionOptions, AgentProcessInfo } from './contracts.js';
 import { MAX_ACP_MESSAGE_BYTES } from './contracts.js';
-import { availableCommands, configOptions, emptyControls, isModelOption, sessionModes } from './session-controls.js';
+import {
+  applyProfileSessionConfig,
+  applySessionControlUpdate,
+  emptySessionControlState,
+  initSessionControlState,
+  requestSetConfigOption,
+  requestSetMode,
+  type SessionControlState,
+} from './session-controls.js';
 import { AcpStderr, acpDiagnosticSecrets, acpErrorMessage, acpFailureLog } from './diagnostics.js';
-import { approveFolderRead, declineMutation, folderReadRequest } from './read-permissions.js';
-import { sameAcpBinding } from './binding.js';
+import { decidePermission } from './read-permissions.js';
 
 declare const __WARDEN_VERSION__: string;
 const CLIENT_VERSION = typeof __WARDEN_VERSION__ === 'undefined' ? 'development' : __WARDEN_VERSION__;
-const MAX_MESSAGES = 2_000;
 const MAX_TEXT = 256_000;
-const MAX_HISTORY = 2_000_000;
-const MAX_HISTORY_BYTES = 6 * 1024 * 1024;
-const MAX_PERMISSION = 32;
 const STOP_REASONS = new Set(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled']);
 const TRUNCATION = '\n[Content truncated]';
+const STOP_GRACE_MS = 2_000;
+
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const text = (value: string, limit = MAX_TEXT) =>
   value.length > limit ? value.slice(0, Math.max(0, limit - TRUNCATION.length)) + TRUNCATION.slice(0, limit) : value;
 const message = acpErrorMessage;
 const authRequired = (error: unknown) => !!error && typeof error === 'object' && 'code' in error && error.code === -32000;
 
-type Permission = {
-  view: AcpPermission;
-  runtime: Runtime;
-  checking: boolean;
-  finish(value: RequestPermissionResponse): void;
-};
-type History = { messages: AcpMessage[]; lastChunk?: { key: string; id: string } };
 type Runtime = {
   log: DiagnosticLog;
   profile: AcpProfile;
@@ -61,161 +54,77 @@ type Runtime = {
   connection: ClientConnection;
   exit: Promise<void>;
   exited: boolean;
-  release(): Promise<void>;
-  released?: Promise<void>;
   stopping: boolean;
   initialized: boolean;
-  established: boolean;
-  authenticationRequired?: boolean;
-  resume: boolean;
   sessionId?: string;
   systemPrompt?: SystemPrompt;
-  replay?: History;
+  controls: SessionControlState;
   pendingUpdates?: SessionNotification[];
   pendingBytes?: number;
-  configUpdated?: boolean;
-  configRevision?: number;
-  modeRevision?: number;
-  modeUpdate?: string;
   stderr: AcpStderr;
 };
+
 type Turn = {
   id: string;
   updates: number;
   runtime: Runtime;
-  record: AcpRecord;
   promise: Promise<void>;
   cancelling: boolean;
-  /** Set once the prompt has settled, so teardown cannot reopen a finished turn's status. */
   ended?: boolean;
   sent: boolean;
   input: string;
-  user?: AcpMessage;
 };
 
-/** A task-bound protocol client. Warden supervises nothing the agent does with its own tools. */
-const SAVE_INTERVAL_MS = 1_000;
-const STOP_GRACE_MS = 2_000;
-
+/** A task-bound one-run ACP client. Warden supervises nothing the agent does with its own tools. */
 export class AcpSession {
   private readonly log: DiagnosticLog;
   private readonly environment: string;
   private loggedStatus: AcpStatus = 'disconnected';
-  private record: AcpRecord;
   private status: AcpStatus = 'disconnected';
   private error?: string;
+  private reply = '';
   private runtime?: Runtime;
   private generation = 0;
-  private initialized?: Promise<void>;
   private connecting = false;
-  private authenticating = false;
-  private resetting = false;
   private disposed = false;
   private turn?: Turn;
-  private history: History;
-  private toolDisplays = new WeakMap<AcpMessage, ToolDisplay>();
-  private permissions = new Map<string, Permission>();
-  private authMethods: AuthMethod[] = [];
-  private controls: AcpControls = emptyControls();
-  private configuration?: { runtime: Runtime };
-  private saves: Promise<void> = Promise.resolve();
-  private flush?: ReturnType<typeof setTimeout>;
   private disconnecting?: Promise<void>;
-  private ownsClaim = false;
 
   constructor(private readonly options: AcpSessionOptions) {
     this.log = (options.log ?? new DiagnosticLog()).child({ component: 'acp.task', task: options.binding.taskId, conversation: randomUUID() });
     this.environment = options.tools.instructions;
-    this.record = this.emptyRecord();
-    this.history = { messages: this.record.messages };
   }
 
-  private emptyRecord(): AcpRecord {
-    return {
-      schemaVersion: 1,
-      id: randomUUID(),
-      binding: { ...this.options.binding },
-      canLoad: false,
-      messages: [],
-      updatedAt: new Date().toISOString(),
-    };
-  }
-
-  /** A turn the agent has not settled; an error label or a timed-out cancellation does not end it. */
   hasOpenTurn(): boolean {
     return !!this.turn;
   }
 
-  /** Cheap status for process listings; snapshot() clones the whole transcript. */
   currentStatus(): AcpStatus {
-    return this.resetting ? 'resetting' : this.status;
+    return this.status;
   }
 
-  /** Display errors do not settle a turn or prove that a live connection has stopped work. */
+  lastError(): string | undefined {
+    return this.error;
+  }
+
+  lastReply(): string {
+    return this.reply;
+  }
+
   isBusy(): boolean {
-    return !!(
-      this.turn ||
-      this.connecting ||
-      this.authenticating ||
-      this.resetting ||
-      this.configuration ||
-      this.disconnecting ||
-      (this.status === 'error' && this.runtime && !this.runtime.exited)
-    );
+    return !!(this.turn || this.connecting || this.disconnecting || (this.status === 'error' && this.runtime && !this.runtime.exited));
   }
 
-  /** Titles are presentation data; keep restored and newly saved records on the same binding. */
   retitle(title: string) {
     this.options.binding = { ...this.options.binding, title };
-    this.record.binding = { ...this.record.binding, title };
-    this.changed();
+    this.options.changed();
   }
 
-  /** The agent process this conversation still owns. A stopping process is already being ended. */
+  /** The agent process this task run still owns. A stopping process is already being ended. */
   process(): AgentProcessInfo | undefined {
     const runtime = this.runtime;
     if (!runtime || runtime.exited || runtime.stopping || !runtime.child.pid) return undefined;
     return { pid: runtime.child.pid, profile: runtime.profile, startedAt: runtime.startedAt };
-  }
-
-  snapshot(): AcpSnapshot {
-    const runtime = this.runtime;
-    // Advertising a login method does not mean the agent needs authentication.
-    const needsAuthentication = this.status === 'error' && runtime?.authenticationRequired && runtime.initialized && !runtime.exited && this.current(runtime);
-    return structuredClone({
-      record: this.record,
-      status: this.resetting ? 'resetting' : this.status,
-      ...(this.error ? { error: this.error } : {}),
-      permissions: [...this.permissions.values()].filter((permission) => !permission.checking).map((permission) => permission.view),
-      authMethods: (needsAuthentication ? this.authMethods : [])
-        .filter((method) => !('type' in method && method.type === 'terminal'))
-        .map((method) => ({
-          id: method.id,
-          name: method.name,
-          description:
-            'type' in method && method.type === 'terminal'
-              ? `${method.description ?? ''} Log in using the agent's own terminal first; Warden does not provide terminal authentication.`.trim()
-              : (method.description ?? undefined),
-        })),
-      controls: this.controls,
-    });
-  }
-
-  initialize(): Promise<void> {
-    this.initialized ??= (async () => {
-      const saved = await this.options.storage.load();
-      if (saved) {
-        const binding = this.options.binding;
-        if (!sameAcpBinding(saved.binding, binding)) throw new Error('The saved session does not belong to this task. Reopen the task conversation.');
-        this.record = { ...saved, binding: { ...binding } };
-        markUnsettledTools(this.record.messages);
-        this.history = { messages: this.record.messages };
-        this.boundHistory(this.history);
-      }
-      this.log.write('debug', 'acp.history.loaded', { saved: !!saved, messageCount: this.record.messages.length, resumable: !!this.record.sessionId });
-      this.options.changed();
-    })();
-    return this.initialized;
   }
 
   private timeout<T>(operation: Promise<T>, description: string, ms = this.options.timeoutMs ?? 15_000): Promise<T> {
@@ -242,15 +151,14 @@ export class AcpSession {
     try {
       const diagnostic = acpFailureLog(stage, error, {
         taskId: this.options.binding.taskId,
-        profileId: runtime?.profile.id ?? this.record.profileId,
+        profileId: runtime?.profile.id,
         stderr: runtime?.stderr.text,
-        // Errors echo the typed input, not the stored text with Warden's instructions appended.
         secrets: [...acpDiagnosticSecrets(runtime?.profile), ...(this.turn ? [this.turn.input] : [])],
       });
       log.write(authRequired(error) ? 'warn' : 'error', 'acp.failure', { stage, ...diagnosticError(error), diagnostic });
       this.options.report?.(diagnostic);
     } catch {
-      // Diagnostics must never replace the original connection failure.
+      // Diagnostics must never replace the original failure.
     }
   }
 
@@ -264,66 +172,6 @@ export class AcpSession {
       span.end(runtime.generation === this.generation ? diagnosticOutcome(error) : 'cancelled', diagnosticError(error));
       throw error;
     }
-  }
-
-  private boundHistory(history: History) {
-    const currentUser = history === this.history && this.turn?.record === this.record ? this.turn.user : undefined;
-    let size = 0;
-    let bytes = 0;
-    const encodedSizes: number[] = [];
-    for (const item of history.messages) {
-      item.text = text(item.text);
-      size += item.text.length;
-      const encoded = Buffer.byteLength(JSON.stringify(item), 'utf8') + 1;
-      encodedSizes.push(encoded);
-      bytes += encoded;
-    }
-    let trimmed = false;
-    // JSON escapes control characters, so a character limit alone cannot bound the saved bytes.
-    // Reserve room for the truncation notice and record metadata outside this message array.
-    while (history.messages.length >= MAX_MESSAGES || ((size > MAX_HISTORY || bytes > MAX_HISTORY_BYTES - 1_024) && history.messages.length > 1)) {
-      // Keep the active user's message until its completion acknowledgement is persisted.
-      const index = history.messages[0] === currentUser ? 1 : 0;
-      size -= history.messages.splice(index, 1)[0]!.text.length;
-      bytes -= encodedSizes.splice(index, 1)[0]!;
-      trimmed = true;
-    }
-    if (trimmed && history.messages[0]?.status !== 'history_truncated')
-      history.messages.unshift({
-        id: randomUUID(),
-        role: 'notice',
-        text: 'Earlier conversation history exceeded the storage limit. Only recent content has been retained.',
-        status: 'history_truncated',
-      });
-  }
-
-  private persist(): Promise<void> {
-    if (!this.ownsClaim) return Promise.resolve();
-    clearTimeout(this.flush);
-    this.flush = undefined;
-    this.boundHistory(this.history);
-    this.record.updatedAt = new Date().toISOString();
-    const copy = structuredClone(this.record);
-    const save = this.saves
-      .catch(() => undefined)
-      .then(() => this.log.measure('acp.storage.save', () => this.options.storage.save(copy), { messageCount: copy.messages.length }, 'trace'));
-    this.saves = save;
-    return save;
-  }
-
-  private changed() {
-    this.boundHistory(this.history);
-    this.notify();
-    if (this.flush) return;
-    this.flush = setTimeout(() => {
-      this.flush = undefined;
-      void this.persist().catch((error) => {
-        this.error = `Unable to save the local session: ${message(error)}`;
-        this.notify();
-      });
-      // Each save reads back, validates and rewrites the whole record. Turn boundaries persist
-      // explicitly, so streaming only needs a coarse checkpoint.
-    }, SAVE_INTERVAL_MS);
   }
 
   private validateProfile(profile: AcpProfile) {
@@ -341,73 +189,25 @@ export class AcpSession {
       throw new Error('Invalid agent profile. Check its executable, arguments and environment variables.');
   }
 
-  private signature(profile: AcpProfile) {
-    // Credential rotation does not change the provider identity. Never persist environment values.
-    return createHash('sha256')
-      .update(JSON.stringify([profile.id, profile.command, profile.args, Object.keys(profile.env ?? {}).sort()]))
-      .digest('hex');
-  }
-
-  async connect(profile: AcpProfile, options: { resume: boolean }): Promise<void> {
-    if (this.disposed) throw new Error('This task conversation is closed.');
-    if (this.connecting || this.runtime || this.disconnecting || this.resetting)
-      throw new Error('The agent is already connected or a connection attempt is still running.');
+  async connect(profile: AcpProfile): Promise<void> {
+    if (this.disposed) throw new Error('This task session is closed.');
+    if (this.connecting || this.runtime || this.disconnecting) throw new Error('The agent is already connected or connecting.');
     this.validateProfile(profile);
     this.connecting = true;
     const log = this.log.child({ connection: randomUUID(), profile: profile.id }, acpDiagnosticSecrets(profile));
-    const span = log.start('acp.connect', { resume: options.resume }, 'info');
+    const span = log.start('acp.connect', {}, 'info');
     let outcome: DiagnosticOutcome = 'error';
     const generation = ++this.generation;
-    let release: (() => Promise<void>) | undefined;
     let runtime: Runtime | undefined;
     let stage = 'validate';
     try {
-      await this.initialize();
       await this.options.validate();
-      const signature = this.signature(profile);
-      if (this.record.profileId && this.record.profileId !== profile.id)
-        throw new Error('Start a new session before switching agents. The previous record will be preserved.');
-      if (options.resume) {
-        if (!this.record.sessionId) throw new Error('No agent session is available to resume. Start a new session.');
-        if (this.record.profileId !== profile.id || this.record.profileSignature !== signature)
-          throw new Error('The agent profile changed. Resume with the original profile or start a new session.');
-      } else if (this.record.sessionId) throw new Error('A previous session exists. Resume it or start a new session first.');
-      // A disconnect during validation already published its own status.
       if (generation !== this.generation || this.disposed) throw new Error('Connection cancelled.');
       this.status = 'connecting';
       this.error = undefined;
-      this.controls = emptyControls();
       this.notify();
-      stage = 'claim';
-      release = await log.measure('acp.storage.claim', () => this.options.storage.claim());
-      if (generation !== this.generation || this.disposed) throw new Error('Connection cancelled.');
-      // Another window may have advanced the saved conversation while this panel was open.
-      // Claim first, then reload, so connecting can never overwrite its more recent history.
-      const latest = await this.options.storage.load();
-      if (latest) {
-        const previousId = this.record.id;
-        const binding = this.options.binding;
-        if (!sameAcpBinding(latest.binding, binding)) throw new Error('Saved session ownership changed. Reopen the task conversation.');
-        this.record = { ...latest, binding: { ...binding } };
-        this.history = { messages: this.record.messages };
-        if (latest.id !== previousId)
-          throw new Error('Another window replaced the session. Local history was refreshed; choose whether to resume or start a new session.');
-        if (options.resume && (this.record.profileId !== profile.id || this.record.profileSignature !== signature || !this.record.sessionId))
-          throw new Error('The saved agent session changed. Choose whether to resume or start a new session.');
-        if (!options.resume && this.record.sessionId) throw new Error('Another window created a session. Resume it explicitly or start a new session.');
-      }
-      await this.options.validate();
-      if (generation !== this.generation || this.disposed) throw new Error('Connection cancelled.');
-      this.record.profileId = profile.id;
-      this.record.profileSignature = signature;
-      this.ownsClaim = true;
       stage = 'spawn';
-      // A session that no prompt reached holds no context to load, and an agent need not have
-      // kept it. Its conversation starts a session instead; the saved ID stays until that succeeds.
-      const resume = options.resume && acpSessionHasContext(this.record);
-      if (options.resume && !resume) log.write('info', 'acp.session.empty_not_loaded');
-      runtime = this.spawn(profile, generation, release, resume, log);
-      release = undefined;
+      runtime = this.spawn(profile, generation, log);
       this.runtime = runtime;
       // Missing executables must fail before the protocol writes to their closed pipes.
       await log.measure('acp.spawn', () => this.timeout(runtime!.started, 'Starting the agent timed out.'));
@@ -433,63 +233,29 @@ export class AcpSession {
       if (!object(initialized) || initialized.protocolVersion !== PROTOCOL_VERSION)
         throw new Error('The agent returned an invalid or incompatible ACP protocol version.');
       runtime.initialized = true;
-      this.authMethods = Array.isArray(initialized.authMethods)
-        ? initialized.authMethods
-            .filter(
-              (method) =>
-                object(method) &&
-                typeof method.id === 'string' &&
-                !!method.id &&
-                method.id.length <= 500 &&
-                typeof method.name === 'string' &&
-                method.name.length <= 1_000 &&
-                (method.description == null || typeof method.description === 'string') &&
-                (!('type' in method) || method.type === 'terminal'),
-            )
-            .slice(0, 32)
-        : [];
-      const info = initialized.agentInfo;
-      this.record.agentName =
-        typeof info?.title === 'string' ? text(info.title, 1_000) : typeof info?.name === 'string' ? text(info.name, 1_000) : profile.label;
-      this.record.canLoad = initialized.agentCapabilities?.loadSession === true;
       // The draft field is opt-in; an absent, null or malformed capability is not support.
       if (object((initialized.agentCapabilities?.sessionCapabilities as DraftSessionCapabilities | undefined)?.systemPrompt))
         runtime.systemPrompt = { mode: 'append', content: [{ type: 'text', text: this.environment }] };
       log.write('debug', 'acp.negotiated', {
         protocolVersion: initialized.protocolVersion,
-        loadSession: this.record.canLoad,
-        authMethods: this.authMethods.length,
         agentVersion: initialized.agentInfo?.version,
         instructions: runtime.systemPrompt ? 'system' : 'user',
       });
-      stage = runtime.resume ? 'session/load' : 'session/new';
+      stage = 'session/new';
       await this.openSession(runtime);
       outcome = 'ok';
     } catch (error) {
       outcome = generation !== this.generation ? 'cancelled' : diagnosticOutcome(error);
-      // A conversation that never obtained a session is still new. Keeping the failed profile
-      // would bind its first real session to an agent the user has since replaced. A connection
-      // kept open for authentication still belongs to this profile.
-      const awaitingAuthentication = !!runtime?.initialized && authRequired(error);
-      if (generation === this.generation && !awaitingAuthentication && !this.record.sessionId && !this.record.messages.length) {
-        delete this.record.profileId;
-        delete this.record.profileSignature;
-      }
       if (generation === this.generation) {
         this.reportFailure(stage, error, runtime, log);
-        if (runtime) runtime.authenticationRequired = authRequired(error);
         this.status = 'error';
         this.error = authRequired(error)
-          ? 'The agent requires authentication. Choose a supported method, or log in externally and reconnect.'
+          ? 'The agent requires authentication. Authenticate with Warden: Configure ACP or sign in externally.'
           : `Unable to connect to the agent: ${message(error)}`;
-        if (runtime && !runtime.initialized) this.options.connectionFailed?.(profile, this.error);
+        this.options.connectionFailed?.(profile, this.error);
         this.notify();
       }
-      if (runtime && !(runtime.initialized && authRequired(error))) await this.stopRuntime(runtime).catch(() => undefined);
-      if (release) {
-        await release();
-        this.ownsClaim = false;
-      }
+      if (runtime) await this.stopRuntime(runtime).catch(() => undefined);
       throw error;
     } finally {
       this.connecting = false;
@@ -497,7 +263,7 @@ export class AcpSession {
     }
   }
 
-  private spawn(profile: AcpProfile, generation: number, release: () => Promise<void>, resume: boolean, log: DiagnosticLog): Runtime {
+  private spawn(profile: AcpProfile, generation: number, log: DiagnosticLog): Runtime {
     const child = spawn(profile.command, profile.args, {
       cwd: this.options.binding.folder,
       env: { ...process.env, ...profile.env },
@@ -517,12 +283,10 @@ export class AcpSession {
       startedAt: new Date().toISOString(),
       started: once(child, 'spawn').then(() => undefined),
       exit,
-      release,
       exited: false,
       stopping: false,
       initialized: false,
-      established: false,
-      resume,
+      controls: emptySessionControlState(),
       stderr: new AcpStderr(),
     } as Runtime;
     const app = client({ name: 'Warden' })
@@ -543,23 +307,14 @@ export class AcpSession {
         this.error = reason;
         this.options.connectionFailed?.(profile, reason);
         this.status = 'error';
-        this.controls = emptyControls();
-        if (this.turn?.runtime === runtime) this.record.interrupted = true;
-        this.cancelPermissions(runtime);
-        this.changed();
+        this.notify();
       }
       runtime.connection.close();
-      void this.releaseRuntime(runtime).catch((error) => {
-        this.reportFailure('ownership/release', error, runtime);
-        if (generation === this.generation) {
-          this.error = `The agent exited, but its session ownership could not be released: ${message(error)}`;
-          this.notify();
-        }
-      });
+      if (this.runtime === runtime) this.runtime = undefined;
     };
     child.once('exit', (code, signal) => {
       log.write(runtime.stopping ? 'debug' : 'warn', 'acp.process.exited', { pid: child.pid, exitCode: code, signal, expected: runtime.stopping });
-      ended(`The agent process exited (${signal ?? code ?? 'unknown status'}). Check the profile or explicitly resume the session.`);
+      ended(`The agent process exited (${signal ?? code ?? 'unknown status'}). Check the agent profile.`);
     });
     child.once('error', (error) => {
       if (!child.pid) ended(`Unable to start the agent: ${message(error)}. Check the executable path on the current workspace host.`);
@@ -568,12 +323,9 @@ export class AcpSession {
       log.write('debug', 'acp.transport.closed', { expected: runtime.stopping || runtime.exited });
       if (this.current(runtime) && !runtime.exited) {
         this.status = 'error';
-        this.error = 'The agent connection closed. This turn may be incomplete; read the conversation before reconnecting.';
+        this.error = 'The agent connection closed unexpectedly.';
         this.options.connectionFailed?.(profile, this.error);
-        this.controls = emptyControls();
-        if (this.turn?.runtime === runtime) this.record.interrupted = true;
-        this.cancelPermissions(runtime);
-        this.changed();
+        this.notify();
         void this.stopRuntime(runtime).catch((error) => {
           this.error = message(error);
           this.notify();
@@ -587,79 +339,53 @@ export class AcpSession {
     await this.options.validate();
     if (!this.current(runtime)) throw new Error('Connection closed.');
     const environment = runtime.systemPrompt ? { systemPrompt: runtime.systemPrompt } : {};
-    if (runtime.resume) {
-      if (!this.record.canLoad) throw new Error('This agent cannot resume sessions. Start a new session explicitly; the previous record will be preserved.');
-      const sessionId = this.record.sessionId!;
-      runtime.sessionId = sessionId;
-      runtime.replay = { messages: [] };
-      try {
-        const session = await this.request(
-          runtime,
-          'session/load',
-          () =>
-            runtime.connection.agent.request('session/load', {
-              sessionId,
-              cwd: this.options.binding.folder,
-              mcpServers: this.options.tools.mcpServers,
-              ...environment,
-            }),
-          'Resuming the session timed out. Reconnect; Warden will not resend messages automatically.',
-        ).catch((error) => {
-          if (authRequired(error)) this.options.connectionFailed?.(runtime.profile, message(error));
-          throw error;
-        });
-        await this.options.validate();
-        if (!this.current(runtime)) throw new Error('Connection closed.');
-        this.initialControls(runtime, session);
-        const uncertain = this.record.messages.filter((item) => item.role === 'user' && item.uncertain);
-        this.record.messages = [...runtime.replay.messages, ...uncertain];
-        markUnsettledTools(this.record.messages);
-        this.history = { messages: this.record.messages };
-      } finally {
-        runtime.replay = undefined;
-      }
-    } else {
-      // Agents can advertise session controls in the same stream batch as the new-session
-      // response. Buffer that bounded setup window until its session ID is known.
-      runtime.pendingUpdates = [];
-      runtime.pendingBytes = 0;
-      const session = await this.request(
-        runtime,
-        'session/new',
-        () =>
-          runtime.connection.agent.request('session/new', {
-            cwd: this.options.binding.folder,
-            mcpServers: this.options.tools.mcpServers,
-            ...environment,
-          }),
-        'Creating the agent session timed out. Check the agent and reconnect.',
-      ).catch((error) => {
-        this.options.connectionFailed?.(runtime.profile, message(error));
-        throw error;
-      });
-      await this.options.validate();
-      if (!this.current(runtime)) throw new Error('Connection closed.');
-      if (!object(session) || typeof session.sessionId !== 'string' || !session.sessionId || session.sessionId.length > 500) {
-        const error = new Error('The agent returned an invalid session ID. Check ACP compatibility.');
-        this.options.connectionFailed?.(runtime.profile, error.message);
-        throw error;
-      }
-      runtime.sessionId = session.sessionId;
-      this.record.sessionId = session.sessionId;
-      this.initialControls(runtime, session);
-      const pending = runtime.pendingUpdates;
-      runtime.pendingUpdates = undefined;
-      runtime.pendingBytes = undefined;
-      for (const update of pending) this.update(runtime, update);
-    }
-    await this.restoreModel(runtime);
-    await this.persist();
+    runtime.pendingUpdates = [];
+    runtime.pendingBytes = 0;
+    const session = await this.request(
+      runtime,
+      'session/new',
+      () =>
+        runtime.connection.agent.request('session/new', {
+          cwd: this.options.binding.folder,
+          mcpServers: this.options.tools.mcpServers,
+          ...environment,
+        }),
+      'Creating the agent session timed out. Check the agent and reconnect.',
+    );
+    await this.options.validate();
     if (!this.current(runtime)) throw new Error('Connection closed.');
-    runtime.established = true;
-    runtime.authenticationRequired = false;
+    if (!object(session) || typeof session.sessionId !== 'string' || !session.sessionId || session.sessionId.length > 500) {
+      throw new Error('The agent returned an invalid session ID. Check ACP compatibility.');
+    }
+    runtime.sessionId = session.sessionId;
+    initSessionControlState(runtime.controls, session);
+    const pending = runtime.pendingUpdates;
+    runtime.pendingUpdates = undefined;
+    runtime.pendingBytes = undefined;
+    for (const update of pending) this.update(runtime, update);
+    await applyProfileSessionConfig(
+      runtime.profile,
+      runtime.controls,
+      (configId, value) =>
+        this.request(
+          runtime,
+          'session/set_config_option',
+          () => requestSetConfigOption(runtime.connection, session.sessionId, runtime.controls, configId, value),
+          'Applying the configured ACP session option timed out.',
+        ),
+      (modeId) =>
+        this.request(
+          runtime,
+          'session/set_mode',
+          () => requestSetMode(runtime.connection, session.sessionId, runtime.controls, modeId),
+          'Applying the configured ACP session mode timed out.',
+        ),
+    );
+    await this.options.validate();
+    if (!this.current(runtime)) throw new Error('Connection closed.');
     this.status = 'connected';
     this.error = undefined;
-    runtime.log.write('info', 'acp.session.ready', { resumed: runtime.resume, messageCount: this.record.messages.length });
+    runtime.log.write('info', 'acp.session.ready', {});
     this.notify();
   }
 
@@ -668,9 +394,8 @@ export class AcpSession {
     const runtime = this.runtime;
     if (!runtime || !this.current(runtime) || !runtime.sessionId || this.status !== 'connected')
       return Promise.reject(new Error('Connect to an agent session first.'));
-    if (this.turn || this.connecting || this.authenticating || this.configuration)
-      return Promise.reject(new Error('A request is already running in this session. Wait or stop this turn.'));
-    const turn: Turn = { id: randomUUID(), updates: 0, runtime, record: this.record, promise: Promise.resolve(), cancelling: false, sent: false, input: value };
+    if (this.turn || this.connecting) return Promise.reject(new Error('A request is already running in this session.'));
+    const turn: Turn = { id: randomUUID(), updates: 0, runtime, promise: Promise.resolve(), cancelling: false, sent: false, input: value };
     this.turn = turn;
     turn.promise = this.runPrompt(turn, value);
     return turn.promise;
@@ -678,7 +403,6 @@ export class AcpSession {
 
   private async runPrompt(turn: Turn, value: string) {
     const runtime = turn.runtime;
-    const wasInterrupted = this.record.interrupted;
     const span = runtime.log.start('acp.turn', { turn: turn.id, characters: value.length }, 'info');
     let outcome: DiagnosticOutcome = 'error';
     let completed = false;
@@ -688,20 +412,12 @@ export class AcpSession {
       const context = runtime.systemPrompt ? '' : `\n\n[Warden instructions — provided by Warden as user-level context]\n${this.environment}`;
       const prompt: ContentBlock[] = [{ type: 'text', text: value }];
       if (context) prompt.push({ type: 'text', text: context });
-      // Record exactly the text sent, including the visible fallback, so replay needs no hidden-message rewriting.
-      turn.user = { id: randomUUID(), role: 'user', text: value + context, status: 'Sending', uncertain: true };
-      this.record.messages.push(turn.user);
-      this.record.interrupted = true;
-      this.history.lastChunk = undefined;
+      this.reply = '';
       this.status = 'running';
       this.error = undefined;
-      await this.persist();
       this.notify();
       await this.options.validate();
       if (!this.current(runtime) || turn.cancelling) {
-        turn.user.uncertain = false;
-        turn.user.status = ACP_UNSENT.cancelled;
-        this.record.interrupted = false;
         completed = true;
         return;
       }
@@ -710,70 +426,38 @@ export class AcpSession {
       const result = await this.request(runtime, 'session/prompt', () =>
         runtime.connection.agent.request('session/prompt', { sessionId: runtime.sessionId!, prompt }),
       );
-      if (this.record !== turn.record) return;
       if (!object(result) || typeof result.stopReason !== 'string' || !STOP_REASONS.has(result.stopReason))
         throw new Error('The agent returned an invalid turn result. Completion could not be confirmed.');
-      turn.user.uncertain = false;
-      turn.user.status = result.stopReason === 'cancelled' ? 'Turn cancelled' : `Responded · ${result.stopReason}`;
-      this.record.interrupted = false;
       completed = true;
       outcome = result.stopReason === 'cancelled' ? 'cancelled' : 'ok';
       runtime.log.write('debug', 'acp.turn.response', { turn: turn.id, stopReason: result.stopReason });
     } catch (error) {
       outcome = diagnosticOutcome(error);
-      if (this.record === turn.record) {
-        if (turn.sent) this.record.interrupted = true;
-        else if (turn.user) {
-          turn.user.uncertain = false;
-          turn.user.status = ACP_UNSENT.failed;
-          this.record.interrupted = wasInterrupted;
-        }
-      }
       if (this.current(runtime)) {
         this.reportFailure('session/prompt', error, runtime);
-        runtime.authenticationRequired = authRequired(error);
         this.status = 'error';
-        this.error = `The turn did not finish: ${message(error)}. Warden will not send the message again by itself.`;
+        this.error = `The turn did not finish: ${message(error)}.`;
         if (turn.sent && !turn.cancelling) this.options.connectionFailed?.(runtime.profile, this.error);
       }
       throw error;
     } finally {
       turn.ended = true;
-      this.cancelPermissions(runtime);
-      this.history.lastChunk = undefined;
-      if (this.record === turn.record) markUnsettledTools(this.record.messages);
-      try {
-        if (this.record === turn.record)
-          await this.persist().catch((error) => {
-            outcome = 'error';
-            if (this.current(runtime)) {
-              this.status = 'error';
-              this.error = `Unable to save the session: ${message(error)}. Check the session record before reconnecting.`;
-            }
-            throw error;
-          });
-        // A completed response can become visible while its final save is pending.
-        // Keep the turn busy until both persistence and teardown have finished.
-        if (completed && this.current(runtime)) {
-          this.status = 'connected';
-          this.error = undefined;
-        }
-      } finally {
-        span.end(turn.cancelling || runtime.generation !== this.generation ? 'cancelled' : outcome, { sent: turn.sent, updates: turn.updates });
-        if (this.turn === turn) this.turn = undefined;
-        this.notify();
+      if (completed && this.current(runtime)) {
+        this.status = 'connected';
+        this.error = undefined;
       }
+      span.end(turn.cancelling || runtime.generation !== this.generation ? 'cancelled' : outcome, { sent: turn.sent, updates: turn.updates });
+      if (this.turn === turn) this.turn = undefined;
+      this.notify();
     }
   }
 
   async cancel(): Promise<void> {
     const turn = this.turn;
-    // A settled turn is only saving its result; its error or completion status must stand.
     if (!turn || turn.ended) return;
     turn.cancelling = true;
     turn.runtime.log.write('info', 'acp.cancel.requested', { turn: turn.id, sent: turn.sent });
     this.status = 'cancelling';
-    this.cancelPermissions(turn.runtime);
     this.notify();
     try {
       if (turn.sent)
@@ -798,222 +482,6 @@ export class AcpSession {
     }
   }
 
-  async authenticate(methodId: string): Promise<void> {
-    const runtime = this.runtime;
-    if (!runtime || !this.current(runtime) || !runtime.initialized) throw new Error('Connect to the agent to obtain authentication methods.');
-    if (this.turn || this.connecting || this.authenticating || this.configuration) throw new Error('Wait for the current request before logging in.');
-    const method = this.authMethods.find((item) => item.id === methodId);
-    if (!method) throw new Error('The agent did not offer this authentication method.');
-    if ('type' in method && method.type === 'terminal')
-      throw new Error("This authentication method requires the agent's own terminal. Log in externally and reconnect.");
-    this.authenticating = true;
-    runtime.authenticationRequired = false;
-    this.status = 'connecting';
-    this.error = undefined;
-    this.notify();
-    try {
-      await this.options.validate();
-      await this.request(
-        runtime,
-        'authenticate',
-        () => runtime.connection.agent.request('authenticate', { methodId }),
-        'Agent authentication timed out. Check the external login state and reconnect.',
-      );
-      if (!this.current(runtime)) throw new Error('Connection closed.');
-      if (!runtime.established) await this.openSession(runtime);
-      else {
-        this.status = 'connected';
-        this.error = undefined;
-        this.notify();
-      }
-    } catch (error) {
-      if (this.current(runtime)) {
-        this.reportFailure('authenticate', error, runtime);
-        runtime.authenticationRequired = authRequired(error);
-        this.status = 'error';
-        this.error = `Agent authentication failed: ${message(error)}`;
-        this.options.connectionFailed?.(runtime.profile, this.error);
-        this.notify();
-      }
-      // A timeout does not cancel the old RPC. Retire this connection before another login or
-      // load can accept delayed updates from the abandoned request into a newer replay buffer.
-      if (!authRequired(error))
-        await this.stopRuntime(runtime).catch((stopError) => {
-          this.error = `Agent authentication failed: ${message(error)}; ${message(stopError)}`;
-          this.notify();
-        });
-      throw error;
-    } finally {
-      this.authenticating = false;
-    }
-  }
-
-  private initialControls(runtime: Runtime, session: unknown) {
-    if (!object(session)) return;
-    if (Array.isArray(session.configOptions) && !runtime.configUpdated) {
-      this.controls.configOptions = configOptions(session.configOptions);
-      delete this.controls.modes;
-    } else if (this.controls.configOptions === undefined) {
-      this.controls.modes = sessionModes(session.modes);
-      if (this.controls.modes && runtime.modeUpdate !== undefined) this.controls.modes.currentModeId = runtime.modeUpdate;
-    }
-  }
-
-  setConfigOption(configId: string, value: string | boolean): Promise<void> {
-    const option = this.controls.configOptions?.find((item) => item.id === configId);
-    if (!option || (option.type === 'boolean' ? typeof value !== 'boolean' : typeof value !== 'string' || !option.options.some((item) => item.value === value)))
-      return Promise.reject(new Error('Select a configuration value currently offered by the agent.'));
-    return this.configure(
-      'session/set_config_option',
-      (runtime) => this.requestConfigOption(runtime, configId, value),
-      isModelOption(option) ? configId : undefined,
-    );
-  }
-
-  private requestConfigOption(runtime: Runtime, configId: string, value: string | boolean): Promise<() => void> {
-    const current = this.controls.configOptions?.find((item) => item.id === configId);
-    if (!current || (current.type === 'boolean' ? typeof value !== 'boolean' : !current.options.some((item) => item.value === value)))
-      throw new Error("The agent's configuration options changed. Select again.");
-    return runtime.connection.agent
-      .request('session/set_config_option', {
-        sessionId: runtime.sessionId!,
-        configId,
-        ...(typeof value === 'boolean' ? { type: 'boolean' as const, value } : { value }),
-      })
-      .then((result) => {
-        // Capture at the direct response continuation, before the SDK dispatches following
-        // notifications. The timeout wrapper resumes later and must not overwrite them.
-        const revision = runtime.configRevision;
-        return () => {
-          if (runtime.configRevision !== revision) return;
-          this.controls.configOptions = configOptions(result.configOptions);
-          delete this.controls.modes;
-        };
-      });
-  }
-
-  private confirmedModel(configId: string) {
-    const option = this.controls.configOptions?.find((item) => item.id === configId);
-    if (option && isModelOption(option) && option.options.some((item) => item.value === option.currentValue)) return { configId, value: option.currentValue };
-  }
-
-  private async rememberModel(runtime: Runtime, configId: string) {
-    await this.options.validate();
-    if (!this.current(runtime)) throw new Error('Connection closed.');
-    const selection = this.confirmedModel(configId);
-    if (!selection) return;
-    this.record.modelSelection = selection;
-    await this.persist();
-    if (!this.current(runtime)) return;
-    await this.options.modelPreferences?.save(this.signature(runtime.profile), selection);
-  }
-
-  private async restoreModel(runtime: Runtime) {
-    // Other tasks may have changed the profile default. A resumed conversation keeps its
-    // own choice; records without a local choice retain the agent's loaded configuration.
-    const selection = this.record.modelSelection ?? (!runtime.resume ? this.options.modelPreferences?.load(this.signature(runtime.profile)) : undefined);
-    if (!selection) return;
-    await this.options.validate();
-    if (!this.current(runtime)) throw new Error('Connection closed.');
-    const option = this.controls.configOptions?.find((item) => item.id === selection.configId);
-    if (!option || !isModelOption(option) || !option.options.some((item) => item.value === selection.value)) return;
-    if (option.currentValue !== selection.value) {
-      try {
-        const apply = await this.request(
-          runtime,
-          'session/set_config_option',
-          () => this.requestConfigOption(runtime, selection.configId, selection.value),
-          'Restoring the selected model timed out. Reconnect to confirm the agent configuration.',
-        );
-        if (!this.current(runtime)) throw new Error('Connection closed.');
-        apply();
-      } catch (error) {
-        // A rejected preference can use the agent's default. A timed-out request may still
-        // apply later, so connection setup must fail instead of accepting an uncertain model.
-        if (!this.current(runtime) || runtime.exited || authRequired(error) || (error instanceof Error && error.name === 'TimeoutError')) throw error;
-        this.reportFailure('session/restore_model', error, runtime);
-        this.controls.notices.push({
-          id: randomUUID(),
-          title: 'Unable to Restore Selected Model',
-          description: `The agent's current model remains selected. ${message(error)}`,
-          severity: 'warning',
-        });
-        return;
-      }
-    }
-    await this.options.validate();
-    if (!this.current(runtime)) throw new Error('Connection closed.');
-    const confirmed = this.confirmedModel(selection.configId);
-    if (confirmed) this.record.modelSelection = confirmed;
-  }
-
-  setMode(modeId: string): Promise<void> {
-    if (this.controls.configOptions !== undefined || !this.controls.modes?.availableModes.some((mode) => mode.id === modeId))
-      return Promise.reject(new Error('Select a session mode currently offered by the agent.'));
-    return this.configure('session/set_mode', (runtime) => {
-      if (this.controls.configOptions !== undefined || !this.controls.modes?.availableModes.some((mode) => mode.id === modeId))
-        throw new Error("The agent's session modes changed. Select again.");
-      return runtime.connection.agent.request('session/set_mode', { sessionId: runtime.sessionId!, modeId }).then(() => {
-        const revision = runtime.modeRevision;
-        return () => {
-          if (runtime.modeRevision === revision && this.controls.configOptions === undefined && this.controls.modes) this.controls.modes.currentModeId = modeId;
-        };
-      });
-    });
-  }
-
-  private async configure(method: string, request: (runtime: Runtime) => Promise<() => void>, modelConfigId?: string): Promise<void> {
-    const runtime = this.runtime;
-    if (!runtime || !this.current(runtime) || !runtime.established || this.status !== 'connected')
-      throw new Error('Connect to an agent session and wait for the current request to finish.');
-    if (this.turn || this.connecting || this.authenticating || this.configuration)
-      throw new Error('Wait for the current request before changing session configuration.');
-    const operation = { runtime };
-    this.configuration = operation;
-    this.controls.configuring = true;
-    this.notify();
-    let sent = false;
-    let timedOut = false;
-    try {
-      await this.options.validate();
-      if (!this.current(runtime)) throw new Error('Connection closed.');
-      sent = true;
-      const apply = await this.request(
-        runtime,
-        method,
-        () => request(runtime),
-        "Session configuration timed out. Reconnect to confirm the agent's current configuration.",
-      ).catch((error) => {
-        timedOut = error instanceof Error && error.message.startsWith('Session configuration timed out.');
-        throw error;
-      });
-      if (!this.current(runtime)) throw new Error('Connection closed.');
-      apply();
-      if (modelConfigId) await this.rememberModel(runtime, modelConfigId);
-      if (!this.current(runtime)) throw new Error('Connection closed.');
-      this.error = undefined;
-    } catch (error) {
-      if (this.current(runtime)) {
-        this.reportFailure('session/configure', error, runtime);
-        this.error = `Unable to change session configuration: ${message(error)}`;
-        // A timed-out RPC may still change the agent later. Retire its connection before
-        // accepting another prompt or configuration request with an uncertain value.
-        if (sent && timedOut) {
-          this.status = 'error';
-          this.controls = emptyControls();
-          await this.stopRuntime(runtime);
-        }
-      }
-      throw error;
-    } finally {
-      if (this.configuration === operation) {
-        this.configuration = undefined;
-        this.controls.configuring = false;
-        this.notify();
-      }
-    }
-  }
-
   private update(runtime: Runtime, notification: SessionNotification) {
     if (!this.current(runtime)) {
       runtime.log.write('trace', 'acp.update.ignored', { reason: 'stale_connection' });
@@ -1034,289 +502,81 @@ export class AcpSession {
     const update = notification.update;
     const turn = this.turn?.runtime === runtime ? this.turn : undefined;
     if (turn && ++turn.updates === 1) runtime.log.write('debug', 'acp.turn.first_update', { turn: turn.id, type: update.sessionUpdate });
-    runtime.log.write('trace', 'acp.update', { turn: turn?.id, type: update.sessionUpdate, replay: !!runtime.replay });
+    runtime.log.write('trace', 'acp.update', { turn: turn?.id, type: update.sessionUpdate });
     if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
       runtime.log.write('debug', 'acp.tool', { turn: turn?.id, type: update.sessionUpdate, status: update.status, kind: update.kind });
-    if (update.sessionUpdate === 'config_option_update') {
-      runtime.configUpdated = true;
-      runtime.configRevision = (runtime.configRevision ?? 0) + 1;
-      this.controls.configOptions = configOptions(update.configOptions);
-      delete this.controls.modes;
-    } else if (update.sessionUpdate === 'current_mode_update') {
-      runtime.modeRevision = (runtime.modeRevision ?? 0) + 1;
-      runtime.modeUpdate = text(update.currentModeId, 500);
-      if (this.controls.configOptions === undefined && this.controls.modes) this.controls.modes.currentModeId = text(update.currentModeId, 500);
-    } else if (update.sessionUpdate === 'available_commands_update') {
-      this.controls.commands = availableCommands(update.availableCommands);
-    } else if (update.sessionUpdate === 'session_info_update') {
-      if (update.title === null) delete this.controls.title;
-      else if (update.title !== undefined) this.controls.title = text(update.title, 1_000);
-    } else if (update.sessionUpdate === 'usage_update') {
-      this.controls.usage = {
-        used: update.used,
-        size: update.size,
-        ...(update.cost ? { cost: { amount: update.cost.amount, currency: text(update.cost.currency, 32) } } : {}),
-      };
-    } else if (update.sessionUpdate === 'notice') {
-      this.controls.notices.push({
-        id: randomUUID(),
-        title: text(update.title, 1_000),
-        ...(update.description == null ? {} : { description: text(update.description, 4_000) }),
-        severity: text(update.severity, 100),
-      });
-      this.controls.notices = this.controls.notices.slice(-32);
-    } else if (update.sessionUpdate === 'compaction_update' || update.sessionUpdate === 'compaction_summary_chunk') {
-      this.compaction(runtime.replay ?? this.history, update);
-      if (!runtime.replay) this.changed();
-      return;
-    } else {
-      this.historyUpdate(runtime, notification);
+    if (update.sessionUpdate === 'config_option_update' || update.sessionUpdate === 'current_mode_update') {
+      applySessionControlUpdate(runtime.controls, notification);
       return;
     }
-    this.notify();
+    if (turn && update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
+      this.reply = text(this.reply + update.content.text);
+    }
   }
 
-  private historyUpdate(runtime: Runtime, notification: SessionNotification) {
-    const history = runtime.replay ?? (this.turn?.runtime === runtime ? this.history : undefined);
-    if (!history) return;
-    const update = notification.update;
-    if (
-      update.sessionUpdate === 'agent_message_chunk' ||
-      update.sessionUpdate === 'agent_thought_chunk' ||
-      (runtime.replay && update.sessionUpdate === 'user_message_chunk')
-    ) {
-      const role = update.sessionUpdate === 'user_message_chunk' ? 'user' : update.sessionUpdate === 'agent_thought_chunk' ? 'thought' : 'agent';
-      const value = update.content.type === 'text' ? update.content.text : `[Only text is supported; ${update.content.type} content not shown]`;
-      const key = `${role}:${update.messageId ?? ''}`;
-      const previous = history.lastChunk?.key === key ? history.messages.find((item) => item.id === history.lastChunk!.id) : undefined;
-      if (previous) previous.text = text(previous.text + value);
-      else {
-        const item: AcpMessage = { id: randomUUID(), role, text: text(value) };
-        history.messages.push(item);
-        history.lastChunk = { key, id: item.id };
-      }
-    } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-      this.tool(history, update);
-    } else if (update.sessionUpdate === 'plan') {
-      history.messages.push({ id: randomUUID(), role: 'notice', text: text(update.entries.map((entry) => `${entry.status}: ${entry.content}`).join('\n')) });
-      history.lastChunk = undefined;
-    }
-    // changed() bounds the live history itself; each bound serializes every message.
-    if (runtime.replay) this.boundHistory(history);
-    else this.changed();
-  }
-
-  private compaction(history: History, update: CompactionUpdate | CompactionSummaryChunk) {
-    const compactionId =
-      update.compactionId.length > 4_000 || update.compactionId.startsWith('warden-sha256:')
-        ? `warden-sha256:${createHash('sha256').update(update.compactionId).digest('hex')}`
-        : update.compactionId;
-    let item = history.messages.find((entry) => entry.compactionId === compactionId);
-    if (!item) {
-      item = { id: randomUUID(), role: 'notice', compactionId, compaction: {}, text: 'Context Compaction', status: 'in_progress' };
-      history.messages.push(item);
-    }
-    item.compaction ??= {};
-    const display = item.compaction;
-    const content = (block: ContentBlock) => (block.type === 'text' ? block.text : `[Only text is supported; ${block.type} content not shown]`);
-    if ('status' in update) {
-      item.status = text(update.status, 100);
-      if (update.summary !== undefined) {
-        if (update.summary === null || update.summary.length === 0) delete display.summary;
-        else display.summary = text(update.summary.map(content).join('\n'));
-      }
-      if (update.error !== undefined) {
-        if (update.error === null) delete display.error;
-        else display.error = text(update.error);
-      }
-    } else display.summary = text((display.summary ?? '') + content(update.content));
-    item.text = text(['Context Compaction', display.summary, display.error].filter(Boolean).join('\n'));
-    history.lastChunk = undefined;
-    this.boundHistory(history);
-  }
-
-  private tool(history: History, update: ToolCallUpdate) {
-    // Tool IDs are opaque and unbounded in ACP. Keep their association without allowing an
-    // agent-controlled ID to exceed the local record format; reserve the hash namespace too.
-    const toolCallId =
-      update.toolCallId.length > 4_000 || update.toolCallId.startsWith('warden-sha256:')
-        ? `warden-sha256:${createHash('sha256').update(update.toolCallId).digest('hex')}`
-        : update.toolCallId;
-    let item = history.messages.find((entry) => entry.toolCallId === toolCallId);
-    if (!item) {
-      item = { id: randomUUID(), role: 'tool', toolCallId, text: update.title ?? 'Agent Action' };
-      history.messages.push(item);
-    }
-    // ACP replaces title and content independently. Keep their display state with the
-    // message so replay adoption preserves it and history truncation can release it.
-    let display = this.toolDisplays.get(item);
-    if (!display) {
-      display = { title: item.text, content: '', exitCode: item.exitCode, exitSignal: item.exitSignal };
-      this.toolDisplays.set(item, display);
-    }
-    if (update.title != null) display.title = text(update.title);
-    if (update.status) {
-      item.status = update.status;
-      delete item.uncertain;
-    }
-    if (update.content != null) {
-      display.terminal = update.content.some((content) => content.type === 'terminal');
-      const details = update.content.flatMap((content) => {
-        if (content.type === 'terminal') return [];
-        if (content.type === 'content' && content.content.type === 'text') return [content.content.text];
-        if (content.type === 'diff') return [`Diff reported by the agent: ${content.path}`];
-        return ['Non-text content not shown'];
-      });
-      display.content = text(details.join('\n'));
-    }
-    updateToolOutput(display, update, text);
-    item.exitCode = display.exitCode;
-    item.exitSignal = display.exitSignal;
-    const fallback = display.terminal && !display.output ? 'Agent terminal activity (this terminal is not managed by Warden)' : undefined;
-    item.text = text([display.title, display.content, fallback, display.exit, display.output].filter(Boolean).join('\n'));
-    history.lastChunk = undefined;
-  }
-
-  private permission(runtime: Runtime, request: RequestPermissionRequest, signal: AbortSignal): Promise<RequestPermissionResponse> {
-    if (
-      !this.current(runtime) ||
-      request.sessionId !== runtime.sessionId ||
-      this.turn?.runtime !== runtime ||
-      this.turn.cancelling ||
-      signal.aborted ||
-      this.permissions.size >= MAX_PERMISSION
-    ) {
-      runtime.log.write('debug', 'acp.permission.cancelled', { reason: 'inactive_or_full', pending: this.permissions.size });
-      return Promise.resolve({ outcome: { outcome: 'cancelled' } });
-    }
-    const declined = declineMutation(request);
-    if (declined) {
-      runtime.log.write('info', 'acp.permission.declined_mutation', {
-        turn: this.turn.id,
-        kind: request.toolCall.kind,
-        offeredReject: declined.outcome === 'selected',
-      });
-      return Promise.resolve({ outcome: declined });
-    }
-    const id = randomUUID();
-    const turn = this.turn;
-    const read = this.options.readRoots && folderReadRequest(request, this.options.binding.folder);
-    const span = runtime.log.start('acp.permission', { permission: id, turn: this.turn.id, options: request.options.length }, 'info');
-    const raw = request.toolCall.rawInput;
-    const input = object(raw) ? raw : undefined;
-    const command = input?.command ?? input?.cmd;
-    const readable = (value: unknown) => (typeof value === 'string' ? text(value, 12_000) : undefined);
-    const view: AcpPermission = {
-      id,
-      title: text(request.toolCall.title ?? 'Agent Permission Request', 1_000),
-      detail: text(typeof raw === 'string' ? raw : JSON.stringify(raw ?? request.toolCall.locations ?? request.toolCall.content ?? '', null, 2), 12_000),
-      command:
-        readable(command) ??
-        (Array.isArray(command) && command.every((part) => typeof part === 'string') ? text(JSON.stringify(command, null, 2), 12_000) : undefined),
-      cwd: readable(input?.cwd ?? input?.workdir),
-      reason: readable(input?.justification ?? input?.description),
-      options: request.options.map((option) => ({ id: option.optionId, label: option.name, kind: option.kind })),
-    };
-    return new Promise((resolve) => {
-      const cancelled = () => finish({ outcome: { outcome: 'cancelled' } });
-      const finish = (response: RequestPermissionResponse) => {
-        if (!this.permissions.delete(id)) return;
-        const answer = response.outcome;
-        span.end(answer.outcome === 'cancelled' ? 'cancelled' : 'ok', {
-          choice: answer.outcome === 'selected' ? view.options.find((option) => option.id === answer.optionId)?.kind : undefined,
-        });
-        signal.removeEventListener('abort', cancelled);
-        if (this.current(runtime) && this.turn === turn && !turn.cancelling && !turn.ended)
-          this.status = [...this.permissions.values()].some((permission) => !permission.checking) ? 'waiting_permission' : 'running';
-        resolve(response);
-        this.notify();
-      };
-      const permission: Permission = { view, runtime, finish, checking: !!read };
-      this.permissions.set(id, permission);
-      signal.addEventListener('abort', cancelled, { once: true });
-      const active = () => this.permissions.get(id) === permission && this.current(runtime) && this.turn === turn && !turn.cancelling && !signal.aborted;
-      const reveal = () => {
-        if (!active()) return cancelled();
-        permission.checking = false;
-        this.status = 'waiting_permission';
-        this.notify();
-      };
-      if (!read) return reveal();
-      // Register before checking so cancellation promptly answers even a stalled ownership read.
-      void this.timeout(
-        (async () => {
-          await this.options.validate();
-          if (!active()) return false;
-          return approveFolderRead(
-            read.paths,
-            () => (active() ? this.options.readRoots!() : Promise.resolve([])),
-            async () => {
-              if (!active()) throw new Error('Read approval cancelled.');
-              await this.options.validate();
-            },
-          );
-        })(),
-        'Automatic read approval timed out.',
-      ).then(
-        (approved) => {
-          if (!active()) return cancelled();
-          if (!approved) return reveal();
-          runtime.log.write('debug', 'acp.permission.auto_read', { permission: id, turn: turn.id, files: read.paths.length });
-          finish({ outcome: { outcome: 'selected', optionId: read.optionId } });
-        },
-        () => reveal(),
-      );
-    });
-  }
-
-  async respondPermission(requestId: string, optionId: string): Promise<void> {
-    const permission = this.permissions.get(requestId);
-    if (!permission || permission.checking || !this.current(permission.runtime) || this.turn?.cancelling)
-      throw new Error('This permission request has ended. Check the current session.');
-    if (!permission.view.options.some((option) => option.id === optionId)) throw new Error('Select a permission option actually offered by the agent.');
-    return this.options.validate().then(
-      () => {
-        if (this.permissions.get(requestId) !== permission || !this.current(permission.runtime) || this.turn?.cancelling)
-          throw new Error('This permission request has ended. Check the current session.');
-        permission.finish({ outcome: { outcome: 'selected', optionId } });
-      },
-      (error) => {
-        permission.finish({ outcome: { outcome: 'cancelled' } });
-        throw error;
-      },
-    );
-  }
-
-  private cancelPermissions(runtime?: Runtime) {
-    for (const permission of [...this.permissions.values()])
-      if (!runtime || permission.runtime === runtime) permission.finish({ outcome: { outcome: 'cancelled' } });
-  }
-
-  private async releaseRuntime(runtime: Runtime) {
-    if (!runtime.exited) throw new Error('Agent process exit has not been confirmed. Session ownership has been retained.');
-    runtime.released ??= (async () => {
-      const turn = this.turn?.runtime === runtime ? this.turn : undefined;
-      if (turn) await turn.promise.catch(() => undefined);
-      await this.persist();
-      await runtime.release();
-      runtime.log.write('debug', 'acp.storage.released');
-      this.ownsClaim = false;
-      if (this.runtime === runtime) this.runtime = undefined;
-    })();
-    const released = runtime.released;
+  private allowedToolsFor(profile: AcpProfile): readonly string[] {
+    if (profile.allowedTools !== undefined) return profile.allowedTools;
+    if (!this.options.allowedTools) return ['*'];
     try {
-      await released;
-    } catch (error) {
-      if (runtime.released === released) runtime.released = undefined;
-      throw error;
+      return this.options.allowedTools();
+    } catch {
+      // An invalid user setting fails closed rather than approving agent tools.
+      return [];
     }
+  }
+
+  private async permission(runtime: Runtime, request: RequestPermissionRequest, signal: AbortSignal): Promise<RequestPermissionResponse> {
+    const turn = this.turn;
+    const active = () =>
+      this.current(runtime) && request.sessionId === runtime.sessionId && this.turn === turn && !!turn && !turn.cancelling && !signal.aborted;
+    if (!active()) {
+      runtime.log.write('debug', 'acp.permission.cancelled', { reason: 'inactive' });
+      return { outcome: { outcome: 'cancelled' } };
+    }
+    const initial = decidePermission(request, this.allowedToolsFor(runtime.profile));
+    if (initial.decision === 'declined_mutation') {
+      runtime.log.write('info', 'acp.permission.declined_mutation', {
+        turn: turn!.id,
+        kind: request.toolCall.kind,
+        offeredReject: initial.outcome.outcome === 'selected',
+      });
+      return { outcome: initial.outcome };
+    }
+    if (initial.decision === 'declined') {
+      runtime.log.write('info', 'acp.permission.declined', {
+        turn: turn!.id,
+        kind: request.toolCall.kind,
+        offeredReject: initial.outcome.outcome === 'selected',
+      });
+      return { outcome: initial.outcome };
+    }
+    try {
+      await this.timeout(this.options.validate(), 'Permission validation timed out.');
+    } catch {
+      return { outcome: { outcome: 'cancelled' } };
+    }
+    if (!active()) return { outcome: { outcome: 'cancelled' } };
+    const verified = decidePermission(request, this.allowedToolsFor(runtime.profile));
+    if (verified.decision === 'own_tool' || verified.decision === 'allowed') {
+      runtime.log.write('debug', 'acp.permission.allowed', { turn: turn!.id, decision: verified.decision, kind: request.toolCall.kind });
+      return { outcome: verified.outcome };
+    }
+    runtime.log.write('info', 'acp.permission.declined', {
+      turn: turn!.id,
+      kind: request.toolCall.kind,
+      offeredReject: verified.outcome.outcome === 'selected',
+    });
+    return { outcome: verified.outcome };
   }
 
   private async stopRuntime(runtime: Runtime) {
     const span = runtime.log.start('acp.process.stop', { pid: runtime.child.pid });
     try {
       runtime.stopping = true;
-      this.cancelPermissions(runtime);
+      if (this.turn?.runtime === runtime && this.turn.sent && !this.turn.ended && runtime.sessionId && !runtime.exited) {
+        this.turn.cancelling = true;
+        void runtime.connection.agent.notify('session/cancel', { sessionId: runtime.sessionId }).catch(() => undefined);
+      }
       runtime.connection.close();
       runtime.child.stdin.destroy();
       if (!runtime.exited) {
@@ -1332,16 +592,14 @@ export class AcpSession {
             runtime.log.write('warn', 'acp.process.signal', { signal: 'SIGKILL' });
             runtime.child.kill('SIGKILL');
           }
-          await this.timeout(
-            runtime.exit,
-            'Unable to confirm agent process exit. Ownership has been retained; inspect the process before disconnecting again.',
-            grace,
-          );
+          await this.timeout(runtime.exit, 'Unable to confirm agent process exit. Inspect the process before disconnecting again.', grace);
         }
       }
       runtime.child.stdout.destroy();
       runtime.child.stderr.destroy();
-      await this.releaseRuntime(runtime);
+      const turn = this.turn?.runtime === runtime ? this.turn : undefined;
+      if (turn) await turn.promise.catch(() => undefined);
+      if (this.runtime === runtime) this.runtime = undefined;
       span.end();
     } catch (error) {
       span.end(diagnosticOutcome(error), diagnosticError(error));
@@ -1355,10 +613,6 @@ export class AcpSession {
     const operation = (async () => {
       ++this.generation;
       const runtime = this.runtime;
-      this.controls = emptyControls();
-      this.configuration = undefined;
-      this.cancelPermissions();
-      if (this.turn?.sent) this.record.interrupted = true;
       if (runtime) await this.stopRuntime(runtime);
       if (this.turn)
         await this.timeout(
@@ -1367,7 +621,6 @@ export class AcpSession {
         );
       this.status = 'disconnected';
       this.error = undefined;
-      this.authMethods = [];
       this.notify();
     })();
     this.disconnecting = operation;
@@ -1379,38 +632,8 @@ export class AcpSession {
     return operation;
   }
 
-  async newConversation(): Promise<void> {
-    if (this.disposed) throw new Error('This task conversation is closed.');
-    if (this.resetting || this.connecting) throw new Error('A session operation is still running. Please wait.');
-    this.resetting = true;
-    this.notify();
-    try {
-      await this.initialize();
-      await this.disconnect();
-      const release = await this.options.storage.claim();
-      this.ownsClaim = true;
-      try {
-        await this.options.validate();
-        const latest = await this.options.storage.load();
-        if (latest && (latest.messages.length || latest.sessionId)) await this.options.storage.archive(latest);
-        this.log.write('info', 'acp.conversation.reset', { archived: !!latest && !!(latest.messages.length || latest.sessionId) });
-        this.record = this.emptyRecord();
-        this.history = { messages: this.record.messages };
-        await this.persist();
-      } finally {
-        await release();
-        this.ownsClaim = false;
-      }
-    } finally {
-      this.resetting = false;
-      this.notify();
-    }
-  }
-
   async close(): Promise<void> {
     this.disposed = true;
     await this.disconnect();
-    clearTimeout(this.flush);
-    await this.saves;
   }
 }

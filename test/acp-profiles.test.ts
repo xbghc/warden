@@ -1,20 +1,41 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { parseAcpProfiles } from '../packages/vscode/src/acp/profiles.js';
+import { parseAcpProfiles, parseAllowedTools } from '../packages/vscode/src/acp/profiles.js';
 
 const profile = { label: 'Local agent', command: '/path/to/agent' };
 const named = (options: Record<string, unknown>) => ({ 'local-agent': options });
 
 describe('ACP executable profiles', () => {
-  it('accepts named Zed and JetBrains agent entries with stable names and optional labels', () => {
+  it('accepts named Zed and JetBrains agent entries plus ACP session options and tool allowlists', () => {
     expect(
       parseAcpProfiles({
-        'My Agent': { type: 'custom', command: '/agent', args: ['acp'], env: { OPTION: 'literal' } },
+        'My Agent': {
+          type: 'custom',
+          command: '/agent',
+          args: ['acp'],
+          env: { OPTION: 'literal' },
+          model: 'deep',
+          mode: 'code',
+          thoughtLevel: 'high',
+          configOptions: { thinking: true, budget: '8192' },
+          allowedTools: ['read', 'mcp__docs__*'],
+        },
         'local-agent': { label: 'Renamed display', command: '/other' },
       }),
     ).toEqual([
-      { id: 'My Agent', label: 'My Agent', command: '/agent', args: ['acp'], env: { OPTION: 'literal' } },
+      {
+        id: 'My Agent',
+        label: 'My Agent',
+        command: '/agent',
+        args: ['acp'],
+        env: { OPTION: 'literal' },
+        model: 'deep',
+        mode: 'code',
+        thoughtLevel: 'high',
+        configOptions: { thinking: true, budget: '8192' },
+        allowedTools: ['read', 'mcp__docs__*'],
+      },
       { id: 'local-agent', label: 'Renamed display', command: '/other', args: [] },
     ]);
     expect(parseAcpProfiles({})).toEqual([]);
@@ -41,6 +62,14 @@ describe('ACP executable profiles', () => {
     { agent: { command: '/agent', id: 'another-identity' } },
     { agent: { command: '/agent', type: 'registry' } },
     { agent: { command: '/agent', use_idea_mcp: true } },
+    { agent: { command: '/agent', model: '' } },
+    { agent: { command: '/agent', mode: '  ' } },
+    { agent: { command: '/agent', thoughtLevel: 3 } },
+    { agent: { command: '/agent', configOptions: [] } },
+    { agent: { command: '/agent', configOptions: { thinking: 1 } } },
+    { agent: { command: '/agent', configOptions: { '': true } } },
+    { agent: { command: '/agent', allowedTools: 'read' } },
+    { agent: { command: '/agent', allowedTools: [''] } },
     { agent_servers: { agent: { command: '/agent' } } },
     Object.fromEntries(Array.from({ length: 41 }, (_, i) => [`agent-${i}`, { command: '/agent' }])),
   ])('rejects malformed or unsupported named profiles: %j', (value) => {
@@ -68,7 +97,14 @@ describe('ACP executable profiles', () => {
     expect(() => parseAcpProfiles(agents(41))).toThrow('40');
   });
 
-  // The array of `{ id, label, command }` that earlier versions read is no longer a profile list.
+  it('validates global allowedTools lists', () => {
+    expect(parseAllowedTools(['*', ' read ', 'mcp__docs__*'])).toEqual(['*', 'read', 'mcp__docs__*']);
+    expect(parseAllowedTools([])).toEqual([]);
+    for (const invalid of [null, 'read', [''], ['bad\nname'], Array.from({ length: 201 }, () => 'read')]) {
+      expect(() => parseAllowedTools(invalid)).toThrow();
+    }
+  });
+
   it.each([
     ['an empty array', []],
     ['an array of profiles', [{ id: 'local-agent', ...profile }]],

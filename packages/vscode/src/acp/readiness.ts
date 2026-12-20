@@ -2,13 +2,22 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
-import { client, ndJsonStream, PROTOCOL_VERSION, type ClientConnection } from '@agentclientprotocol/sdk';
+import { client, ndJsonStream, PROTOCOL_VERSION, type ClientConnection, type SessionNotification } from '@agentclientprotocol/sdk';
 import type { AcpAuthMethod, AcpReadiness } from '@warden/shared';
 import { DiagnosticLog, diagnosticError } from '@warden/shared';
 import type { AcpProfile, AgentProcessInfo } from './contracts.js';
 import { MAX_ACP_MESSAGE_BYTES } from './contracts.js';
 import type { PerformanceLog, PerformanceOutcome, PerformanceSpan, PerformanceStage } from '../performance.js';
 import { AcpStderr, acpDiagnosticSecrets, acpErrorDiagnostic, redactAcpDiagnostic } from './diagnostics.js';
+import {
+  applyProfileSessionConfig,
+  applySessionControlUpdate,
+  emptySessionControlState,
+  initSessionControlState,
+  requestSetConfigOption,
+  requestSetMode,
+  type SessionControlState,
+} from './session-controls.js';
 
 declare const __WARDEN_VERSION__: string;
 const clientVersion = typeof __WARDEN_VERSION__ === 'undefined' ? 'development' : __WARDEN_VERSION__;
@@ -23,6 +32,10 @@ type Runtime = {
   exited: boolean;
   stopping: boolean;
   cwd: string;
+  sessionId?: string;
+  controls: SessionControlState;
+  pendingUpdates?: SessionNotification[];
+  pendingBytes?: number;
   authMethods: AcpAuthMethod[];
   log: DiagnosticLog;
   stderr: AcpStderr;
@@ -33,7 +46,7 @@ class ConnectionTimeout extends Error {
   override name = 'TimeoutError';
 }
 
-/** The workbench owns this live ACP connection; task conversations keep their own connections. */
+/** The workbench owns this live ACP connection; task runs keep their own connections. */
 export class AcpReadinessCheck {
   private state: AcpReadiness = { status: 'unchecked' };
   private profile?: AcpProfile;
@@ -122,23 +135,15 @@ export class AcpReadinessCheck {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    const connection = client({ name: 'Warden ACP connection' })
-      .onNotification('session/update', ({ params }) =>
-        log.write('trace', 'acp.update.ignored', { reason: 'workbench_connection', type: params.update.sessionUpdate }),
-      )
-      .onRequest('session/request_permission', () => {
-        log.write('debug', 'acp.permission.cancelled', { reason: 'workbench_connection' });
-        return { outcome: { outcome: 'cancelled' } };
-      })
-      .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout), { maxMessageBytes: MAX_ACP_MESSAGE_BYTES }));
     let ended!: () => void;
     let reject!: (error: Error) => void;
     const runtime: Runtime = {
       child,
       startedAt: new Date().toISOString(),
       started: once(child, 'spawn').then(() => undefined),
-      connection,
+      connection: undefined as unknown as ClientConnection,
       cwd,
+      controls: emptySessionControlState(),
       authMethods: [],
       log,
       stderr: new AcpStderr(),
@@ -151,6 +156,24 @@ export class AcpReadinessCheck {
         reject = fail;
       }),
     };
+    runtime.connection = client({ name: 'Warden ACP connection' })
+      .onNotification('session/update', ({ params }) => {
+        if (!runtime.sessionId && runtime.pendingUpdates) {
+          const bytes = Buffer.byteLength(JSON.stringify(params), 'utf8');
+          if (runtime.pendingUpdates.length < 100 && (runtime.pendingBytes ?? 0) + bytes <= 2 * 1024 * 1024) {
+            runtime.pendingUpdates.push(params);
+            runtime.pendingBytes = (runtime.pendingBytes ?? 0) + bytes;
+          }
+          return;
+        }
+        if (params.sessionId === runtime.sessionId) applySessionControlUpdate(runtime.controls, params);
+        log.write('trace', 'acp.update.ignored', { reason: 'workbench_connection', type: params.update.sessionUpdate });
+      })
+      .onRequest('session/request_permission', () => {
+        log.write('debug', 'acp.permission.cancelled', { reason: 'workbench_connection' });
+        return { outcome: { outcome: 'cancelled' } };
+      })
+      .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout), { maxMessageBytes: MAX_ACP_MESSAGE_BYTES }));
     // A process can exit while the user is choosing an authentication method.
     void runtime.dead.catch(() => {});
     const failed = (reason: string) => {
@@ -180,7 +203,7 @@ export class AcpReadinessCheck {
       ended();
       failed(`The agent process exited (${signal ?? code ?? 'unknown status'}). Check its executable and arguments.`);
     });
-    void connection.closed.then(() => failed('The ACP connection closed.'));
+    void runtime.connection.closed.then(() => failed('The ACP connection closed.'));
     return runtime;
   }
 
@@ -331,7 +354,7 @@ export class AcpReadinessCheck {
         authMethods: runtime.authMethods.length,
         agentVersion: initialized.agentInfo?.version,
       });
-      await this.openSession(runtime, generation, trace);
+      await this.openSession(runtime, profile, generation, trace);
       return generation !== this.generation ? 'cancelled' : this.state.status === 'ready' ? 'ok' : 'error';
     } catch (error) {
       await this.failure(error, runtime, generation);
@@ -339,11 +362,14 @@ export class AcpReadinessCheck {
     }
   }
 
-  private openSession(runtime: Runtime, generation: number, trace?: PerformanceSpan) {
+  private openSession(runtime: Runtime, profile: AcpProfile, generation: number, trace?: PerformanceSpan) {
     return this.timed(
       trace,
       'acp.session.new',
       async () => {
+        runtime.controls = emptySessionControlState();
+        runtime.pendingUpdates = [];
+        runtime.pendingBytes = 0;
         const session = await this.deadline(
           runtime.connection.agent.request('session/new', { cwd: runtime.cwd, mcpServers: [] }),
           runtime,
@@ -351,6 +377,28 @@ export class AcpReadinessCheck {
         );
         if (typeof session.sessionId !== 'string' || !session.sessionId.trim() || session.sessionId.length > 500)
           throw new Error('The agent returned an invalid session ID.');
+        runtime.sessionId = session.sessionId;
+        initSessionControlState(runtime.controls, session);
+        const pending = runtime.pendingUpdates;
+        runtime.pendingUpdates = undefined;
+        runtime.pendingBytes = undefined;
+        for (const update of pending) if (update.sessionId === session.sessionId) applySessionControlUpdate(runtime.controls, update);
+        await applyProfileSessionConfig(
+          profile,
+          runtime.controls,
+          (configId, value) =>
+            this.deadline(
+              requestSetConfigOption(runtime.connection, session.sessionId, runtime.controls, configId, value),
+              runtime,
+              'Applying the configured ACP session option timed out.',
+            ),
+          (modeId) =>
+            this.deadline(
+              requestSetMode(runtime.connection, session.sessionId, runtime.controls, modeId),
+              runtime,
+              'Applying the configured ACP session mode timed out.',
+            ),
+        );
         if (generation !== this.generation || this.runtime !== runtime) return;
         this.publish({ status: 'ready', profile: this.state.profile, message: 'ACP connected.' });
       },
@@ -380,8 +428,9 @@ export class AcpReadinessCheck {
 
   async authenticate(methodId: string) {
     const runtime = this.runtime;
+    const profile = this.profile;
     const generation = this.generation;
-    if (this.state.status !== 'authentication_required' || !runtime?.authMethods.some((method) => method.id === methodId))
+    if (this.state.status !== 'authentication_required' || !profile || !runtime?.authMethods.some((method) => method.id === methodId))
       throw new Error('Choose an authentication method offered by the agent.');
     const span = this.performance?.start('acp.authenticate');
     const diagnostic = runtime.log.start('acp.authenticate', {}, 'info');
@@ -394,7 +443,7 @@ export class AcpReadinessCheck {
         'Authentication timed out. Sign in externally and retry.',
         120_000,
       );
-      if (generation === this.generation && this.runtime === runtime) await this.openSession(runtime, generation, span);
+      if (generation === this.generation && this.runtime === runtime) await this.openSession(runtime, profile, generation, span);
     } catch (error) {
       await this.failure(error, runtime, generation);
       outcome = this.outcome(error, generation);

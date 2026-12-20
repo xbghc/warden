@@ -218,6 +218,7 @@ export class EditSession {
       this.options.changed?.();
     }
     if (verdict.decision === 'reject') {
+      this.failures = 0;
       this.log.write('info', 'edits.submit.rejected', { submission: submission.id });
       return { text: `The user did not accept these edits. Their feedback:\n${verdict.comment}\n\nCurrent edits:\n${editSummary(this.list)}`, isError: false };
     }
@@ -234,6 +235,7 @@ export class EditSession {
     }
     const plan = planEdits(this.list, (file) => files.get(file)!.content);
     if (!plan.ok) {
+      this.failures = 0;
       this.log.write('info', 'edits.apply.stale', { submission: submission.id, failed: plan.failures.map((row) => row.id).join(',') });
       const lines = plan.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}.`).join('\n');
       return {

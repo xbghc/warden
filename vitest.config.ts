@@ -1,12 +1,8 @@
-import { fileURLToPath } from 'node:url';
 import { configDefaults, defineConfig } from 'vitest/config';
 
 const integrationFiles = ['test/**/*.test.ts'];
 
 export default defineConfig({
-  // Task Chat components import through the webview's alias; a rendered test needs it too.
-  resolve: { alias: { '@': fileURLToPath(new URL('./packages/webview/src', import.meta.url)) } },
-  esbuild: { jsx: 'automatic' },
   test: {
     environment: 'node',
     setupFiles: ['test/setup.ts'],
@@ -18,7 +14,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: 'unit',
-          include: ['packages/engine/src/**/*.test.ts', 'packages/shared/src/**/*.test.ts', 'packages/webview/src/**/*.test.{ts,tsx}'],
+          include: ['packages/engine/src/**/*.test.ts', 'packages/shared/src/**/*.test.ts'],
           exclude: [...configDefaults.exclude, ...integrationFiles],
           testTimeout: 5000,
         },

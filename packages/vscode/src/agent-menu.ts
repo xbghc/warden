@@ -1,7 +1,18 @@
 import type { AcpStatus, AgentReadiness } from '@warden/shared';
 import type { AgentProcess, WorkbenchState } from './model.js';
 
-export type AgentMenuAction = 'connect' | 'cancel' | 'authenticate' | 'disconnect' | 'profiles' | 'channel' | 'model' | 'example' | 'processes' | 'output';
+export type AgentMenuAction =
+  | 'connect'
+  | 'cancel'
+  | 'authenticate'
+  | 'disconnect'
+  | 'profiles'
+  | 'allowedTools'
+  | 'channel'
+  | 'model'
+  | 'example'
+  | 'processes'
+  | 'output';
 
 export interface AgentMenuItem {
   action: AgentMenuAction;
@@ -25,10 +36,8 @@ const processLabels: Record<AgentReadiness['status'] | AcpStatus, string> = {
   authentication_required: 'Authentication Required',
   ready: 'Idle',
   connected: 'Idle',
-  running: 'Responding',
-  waiting_permission: 'Permission Required',
-  cancelling: 'Stopping Turn',
-  resetting: 'Starting New Session',
+  running: 'Running',
+  cancelling: 'Stopping',
   error: 'Failed',
 };
 
@@ -67,7 +76,10 @@ export function agentMenu(state: WorkbenchState, processes: AgentProcess[]): Age
     if (configuration.status === 'configured' && (readiness.status === 'ready' || readiness.status === 'authentication_required'))
       items.push({ action: 'disconnect', label: 'Disconnect ACP' });
     // Without a valid profile the remedy above already opens the profile settings.
-    if (configuration.status === 'configured') items.push({ action: 'profiles', label: 'Agent Profiles' });
+    if (configuration.status === 'configured') {
+      items.push({ action: 'profiles', label: 'Agent Profiles' });
+      items.push({ action: 'allowedTools', label: 'Allowed Tools' });
+    }
     items.push({ action: 'example', label: 'Custom Agent Example' });
   }
   if (processes.length) items.push({ action: 'processes', label: 'Agent Processes', description: `${processes.length} running` });

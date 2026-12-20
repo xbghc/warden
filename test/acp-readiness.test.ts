@@ -217,3 +217,17 @@ it('invalidates a verified agent after an observed connection failure without co
   check.unavailable(configured, 'Connection lost');
   expect(check.snapshot()).toMatchObject({ status: 'error', message: 'Connection lost' });
 });
+
+it('applies and validates configured session options during the workbench connection', async () => {
+  await check.check({ ...profile('controls-effort'), model: 'deep', thoughtLevel: 'max', configOptions: { thinking: true } }, directory);
+  expect(check.snapshot().status).toBe('ready');
+  const wire = await events();
+  expect(wire.filter((row) => row.method === 'session/set_config_option').map((row) => [row.params.configId, row.params.value])).toEqual([
+    ['model', 'deep'],
+    ['thinking-budget', 'max'],
+  ]);
+  await check.check({ ...profile('controls-composer'), model: 'unknown' }, directory);
+  expect(check.snapshot().status).toBe('error');
+  expect(check.snapshot().message).toContain('Model "unknown" is not offered by the agent (available: fast, deep)');
+  await stopped();
+});

@@ -47,7 +47,17 @@ export class Sidebar implements vscode.TreeDataProvider<SidebarNode>, vscode.Tre
     const badge = state.reviewing.length ? { value: state.reviewing.length, tooltip: `${state.reviewing.length} waiting for review` } : undefined;
     if (this.view.badge?.value !== badge?.value) this.view.badge = badge;
     // Invalidating an unchanged tree makes VS Code reload expanded rows and show progress.
-    const signature = JSON.stringify([state.folder, state.branch, state.ready, state.tasks, state.reviewing, state.activity, state.errors]);
+    const signature = JSON.stringify([
+      state.folder,
+      state.branch,
+      state.ready,
+      state.tasks,
+      state.reviewing,
+      state.running,
+      state.activity,
+      state.details,
+      state.errors,
+    ]);
     if (signature === this.signature) return;
     this.signature = signature;
     this.changed.fire(undefined);
@@ -90,30 +100,36 @@ export class Sidebar implements vscode.TreeDataProvider<SidebarNode>, vscode.Tre
       const task = state.tasks.find((row) => row.id === node.task.id) ?? node.task;
       const here = onBranch(task, state.branch);
       const reviewing = state.reviewing.includes(task.id);
+      const running = state.running.includes(task.id);
+      const activity = state.activity[task.id];
+      const detail = state.details[task.id];
       const errors = state.errors.filter((error) => error.scope === `task:${task.id}`);
+      const failed = errors.length > 0 || activity === 'Failed' || activity === 'No Submission';
       const item = new vscode.TreeItem(task.title, reviewing ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
       item.id = `task:${task.id}`;
       // Accepting writes against the checked-out files, so a task of another branch offers no decision.
-      item.contextValue = `wardenTask:${task.status}${here ? '' : ':elsewhere'}${reviewing && here ? ':review' : ''}`;
-      item.description = errors.length ? 'Failed' : reviewing ? 'Review' : task.status === 'applied' ? 'Applied' : state.activity[task.id];
+      item.contextValue = `wardenTask:${task.status}${here ? '' : ':elsewhere'}${reviewing && here ? ':review' : running ? ':running' : ''}`;
+      item.description = errors.length ? 'Failed' : reviewing ? 'Review' : task.status === 'applied' ? 'Applied' : activity;
       item.tooltip = [
         task.title,
         task.agent.kind === 'anthropic' ? `Anthropic API · ${task.agent.model}` : 'ACP agent',
         ...(task.branch ? [`Branch: ${task.branch}`] : []),
+        ...(detail ? [detail] : []),
         ...errors.map((error) => error.message),
       ].join('\n');
       item.iconPath = new vscode.ThemeIcon(
-        errors.length
+        failed
           ? 'warning'
           : reviewing
             ? 'git-pull-request'
             : task.status === 'applied'
               ? 'pass'
-              : state.activity[task.id]
-                ? 'comment-discussion'
-                : 'circle-outline',
+              : running || activity === 'Stopping'
+                ? 'loading~spin'
+                : activity === 'Stopped'
+                  ? 'circle-slash'
+                  : 'circle-outline',
       );
-      item.command = { command: 'warden.selectTask', title: 'Open Task Chat', arguments: [node] };
       return item;
     }
     if (node.kind === 'file') {

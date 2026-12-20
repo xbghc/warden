@@ -13,13 +13,12 @@ hex digits of the SHA-1 of the folder path.
 | --- | --- | --- |
 | `tasks.json` | `{ schemaVersion: 3, tasks: Task[] }` in the user's order | `TaskStore` in `packages/engine/src/tasks.ts` |
 | `edits/<taskId>.json` | The task's edit list, `{ schemaVersion: 1, nextId, records }` | `fileEditStore` in `packages/vscode/src/edits/session.ts` |
-| `acp/` | Conversation records, connection claims and archives per task | `AcpSessionStorage` in `packages/vscode/src/acp/storage.ts` |
 
 A task is `{ id, title, createdAt, agent, status, branch }`. `agent` is `{ kind: 'acp' }` or
 `{ kind: 'anthropic', model }`; `status` is `open` or `applied`; `branch` is the branch name checked
 out at creation, or null. A version 2 file, which recorded no branch, is read with every task on no
-branch and saved as version 3 by the next change. The edit list and the conversation
-are separate files keyed by the task, so the task list stays small and no value is stored twice.
+branch and saved as version 3 by the next change. The edit list is a separate file keyed by the
+task, so the task list stays small and no value is stored twice. Warden saves no chat transcript.
 
 Every change to `tasks.json` re-reads the file under a lock, validates it and replaces it with an
 atomic rename. A file that fails validation is reported as `state_invalid` and is never overwritten.
@@ -32,17 +31,13 @@ owner's process id. A waiter reclaims a lock whose owner has exited, or one that
 owner within two seconds, by renaming it away first, so two waiters cannot both reclaim it. A lock
 held by a live process is reported as `operation_locked` after five seconds.
 
-Drafts, the chat view position and review snapshots are window state in VS Code's own storage.
-Review snapshots that no open tab refers to are removed at startup.
+Review snapshots are window state in VS Code's own storage. Snapshots that no open tab refers to
+are removed at startup.
 
-State that does not survive a window reload: a waiting submission (the agent's `submit` call ends
-with its process; the edit list is kept), and the model context of an `anthropic` conversation
-(the visible transcript is kept, the next message starts a fresh context).
-
-Earlier formats are not read or migrated. A conversation record saved by version 1.1 or earlier
-names the user's folder `repository` and is rejected: its Task Chat does not open, and the way out is
-to delete the task or the record under `acp/`. Data from versions before the edit-list model is not
-read either.
+Active runs and waiting submissions live in the window that started the task and do not survive a
+window reload: when the window closes, its agent processes end, and reopening Warden resumes no
+work. An unapplied task left from a previous window or a finished turn takes no further runs and
+can be deleted from the sidebar.
 
 ## Security model
 
@@ -62,33 +57,36 @@ declines the permission requests it receives for edits, deletions, moves and com
 an agent that asks first and does not stop one that does not. Select the agent's read-only or
 ask-first mode. Warden does not sandbox the process.
 
-**Reads.** With `warden.acpAutoApproveReads` on, an ACP agent's request to read explicit existing
-files inside the user's folder is approved once, after checking that each path resolves inside the
-folder, is a regular file with one link and is not a known credential name. Directory reads and
-everything else stay with the user.
+**Tool permissions.** There are no interactive permission dialogs. On the `acp` channel Warden
+approves its own four MCP edit tools once, declines mutating and command requests (`edit`, `delete`,
+`move`, `execute`, diff and terminal content), and approves other tools once only when matched by
+the profile's `allowedTools` or `warden.acpAllowedTools` (`["*"]` by default) after validating the
+task binding. Persistent approvals (`allow_always`) are never selected, and an invalid allowlist
+setting fails closed.
 
 **The checked-out branch.** Warden reads the `HEAD` file of the folder's repository, following the
 pointer file of a linked worktree, and watches that directory for a replaced `HEAD`. It reads nothing
 else there, writes nothing there and runs no Git command. A repository it cannot read is treated as
-none. The branch name decides only which tasks take messages and decisions; it is not a security
-boundary.
+none. The branch name decides only which tasks offer decisions; it is not a security boundary.
 
 **TODO comments.** The **Implement with Warden** CodeLens reads the text of documents VS Code has
 already opened, in the extension host, to find `TODO` and `FIXME` comments. Running it saves a task
-and puts the file path, line number and that one comment line into the task's draft. Nothing reaches
-a model until the user sends the draft, and no file is written.
+and immediately starts an agent run carrying the file path, line number and that comment line. No
+file is written until a submission is accepted.
 
 **The MCP endpoint.** The edit tools reach an ACP agent through a Unix socket in a directory only
 the user can enter, or a randomly named pipe on Windows. The agent starts a relay that copies bytes
-between its stdio and that socket. Anything that can connect to the socket can call the four tools
-for that task; it can propose and submit, and cannot apply.
+between its stdio and that socket. Anything that can connect to the socket while the task runs can
+call the four tools for that task; it can propose and submit, and cannot apply. The socket is
+closed and removed as soon as the task's run ends.
 
-**Executable configuration.** Agent commands come only from User or Remote User settings. A folder's
-own settings cannot supply a command, an agent channel or a read policy.
+**Executable configuration.** Agent commands, session options and tool allowlists come only from
+User or Remote User settings. A folder's own settings cannot supply a command, an agent channel, a
+model or tool approvals.
 
 **Credentials.** The `anthropic` channel uses the Anthropic SDK's default credential lookup in the
 extension host environment. Warden stores no key. ACP profile environment values are kept out of
 diagnostic logs.
 
-**Content sent to a model.** File content the agent reads leaves the machine through the chosen
-channel. Warden does not scan files for secrets.
+**Content sent to a model.** Task descriptions, `TODO` comments and file content the agent reads
+leave the machine through the chosen channel. Warden does not scan files for secrets.

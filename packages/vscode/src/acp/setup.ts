@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { parseAcpProfiles } from './profiles.js';
+import { parseAcpProfiles, parseAllowedTools } from './profiles.js';
 import type { AcpProfile } from './contracts.js';
 import { AcpReadinessCheck } from './readiness.js';
 import type { PerformanceLog } from '../performance.js';
@@ -16,10 +16,11 @@ export function readAcpProfiles() {
   return parseAcpProfiles(profileValue());
 }
 
-export function autoApproveFolderReads() {
-  const inspected = vscode.workspace.getConfiguration('warden').inspect<boolean>('acpAutoApproveReads');
-  // A folder's own settings cannot enable approvals that the User or Remote User profile disabled.
-  return (inspected?.globalValue ?? inspected?.defaultValue) === true;
+export function readAllowedTools(): string[] {
+  const inspected = vscode.workspace.getConfiguration('warden').inspect<unknown>('acpAllowedTools');
+  // A folder's own settings cannot expand tool approvals configured in User or Remote User settings.
+  const value = inspected?.globalValue === undefined ? inspected?.defaultValue : inspected.globalValue;
+  return value === undefined ? ['*'] : parseAllowedTools(value);
 }
 
 /** Connects to the profile the user configured. Warden writes no profile itself: executable configuration is the user's. */
@@ -54,6 +55,7 @@ export class AcpAgentSetup implements vscode.Disposable {
     );
     this.configurationChanged = vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('warden.acpAgents')) this.scheduleConnection();
+      else if (event.affectsConfiguration('warden.acpAllowedTools') && !this.closed) this.changed();
     });
   }
 
@@ -101,6 +103,7 @@ export class AcpAgentSetup implements vscode.Disposable {
     let profiles: AcpProfile[];
     try {
       profiles = readAcpProfiles();
+      readAllowedTools();
     } catch (error) {
       this.log.write('warn', 'acp.configuration.invalid', { ...diagnosticError(error), diagnostic: acpErrorDiagnostic(error) });
       return;
@@ -145,6 +148,7 @@ export class AcpAgentSetup implements vscode.Disposable {
   private async checkAgent(revision: number, profileId?: string) {
     if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace first.');
     const profiles = readAcpProfiles();
+    readAllowedTools();
     if (!profiles.length) {
       await vscode.commands.executeCommand('workbench.action.openSettings', 'warden.acpAgents');
       return;

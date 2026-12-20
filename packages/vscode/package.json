@@ -41,13 +41,6 @@
           "title": "Warden",
           "icon": "media/warden.svg"
         }
-      ],
-      "secondarySidebar": [
-        {
-          "id": "warden-chat",
-          "title": "Task Chat",
-          "icon": "$(comment-discussion)"
-        }
       ]
     },
     "views": {
@@ -56,15 +49,6 @@
           "id": "warden.task",
           "name": "Workbench",
           "when": "workspaceFolderCount > 0"
-        }
-      ],
-      "warden-chat": [
-        {
-          "id": "warden.taskChat",
-          "name": "Task Chat",
-          "type": "webview",
-          "when": "workspaceFolderCount > 0 && (warden.agentReady || warden.chatInSidebar)",
-          "icon": "$(comment-discussion)"
         }
       ]
     },
@@ -84,30 +68,10 @@
         "enablement": "warden.agentReady"
       },
       {
-        "command": "warden.selectTask",
-        "title": "Open Task Chat",
+        "command": "warden.stopTask",
+        "title": "Stop Task",
         "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.chat",
-        "title": "Chat with Agent",
-        "category": "Warden",
-        "icon": "$(comment-discussion)",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.switchChat",
-        "title": "Switch Task Chat",
-        "category": "Warden",
-        "icon": "$(list-selection)",
-        "enablement": "warden.agentReady"
-      },
-      {
-        "command": "warden.expandChat",
-        "title": "Open Chat in Editor",
-        "category": "Warden",
-        "icon": "$(link-external)",
+        "icon": "$(debug-stop)",
         "enablement": "warden.agentReady"
       },
       {
@@ -165,12 +129,6 @@
         "enablement": "warden.agentReady"
       },
       {
-        "command": "warden.sendSelectionToAgent",
-        "title": "Add Selection to Task Chat",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
         "command": "warden.showOutput",
         "title": "Show Output",
         "category": "Warden"
@@ -220,16 +178,6 @@
           "command": "warden.showOutput",
           "when": "view == warden.task",
           "group": "5_settings@2"
-        },
-        {
-          "command": "warden.switchChat",
-          "when": "warden.agentReady && view == warden.taskChat",
-          "group": "navigation@1"
-        },
-        {
-          "command": "warden.expandChat",
-          "when": "warden.agentReady && view == warden.taskChat && warden.chatInSidebar",
-          "group": "navigation@2"
         }
       ],
       "commandPalette": [
@@ -244,10 +192,6 @@
         {
           "command": "warden.moveTaskDown",
           "when": "false"
-        },
-        {
-          "command": "warden.selectTask",
-          "when": "false"
         }
       ],
       "editor/context": [
@@ -255,14 +199,19 @@
           "command": "warden.copyLocation",
           "when": "resourceScheme == warden-review",
           "group": "navigation"
-        },
-        {
-          "command": "warden.sendSelectionToAgent",
-          "when": "editorHasSelection && warden.agentReady",
-          "group": "navigation"
         }
       ],
       "view/item/context": [
+        {
+          "command": "warden.stopTask",
+          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:running$/",
+          "group": "inline@1"
+        },
+        {
+          "command": "warden.stopTask",
+          "when": "view == warden.task && viewItem =~ /^wardenTask:.*:running$/",
+          "group": "1_review@1"
+        },
         {
           "command": "warden.acceptEdits",
           "when": "view == warden.task && viewItem =~ /^wardenTask:.*:review$/",
@@ -284,14 +233,9 @@
           "group": "1_review@2"
         },
         {
-          "command": "warden.chat",
-          "when": "view == warden.task && viewItem =~ /^wardenTask:/",
-          "group": "2_task@1"
-        },
-        {
           "command": "warden.renameTask",
           "when": "view == warden.task && viewItem =~ /^wardenTask:/",
-          "group": "2_task@2"
+          "group": "2_task@1"
         },
         {
           "command": "warden.deleteTask",
@@ -328,17 +272,22 @@
           "scope": "machine",
           "markdownDescription": "Model ID for tasks created on the `anthropic` channel."
         },
-        "warden.acpAutoApproveReads": {
-          "type": "boolean",
-          "default": true,
+        "warden.acpAllowedTools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "*"
+          ],
           "scope": "machine",
-          "markdownDescription": "Automatically approve explicit ACP reads of existing files in the workspace folder. Directory reads, known credential files and ambiguous requests still require a choice. Warden picks only the agent's allow-once option, and the agent's own restrictions still apply. Configure in User or Remote User settings."
+          "markdownDescription": "ACP tool names or kinds (`read`, `search`, `think`, `fetch`, `switch_mode`, `other`, or `*` wildcards) that Warden approves automatically. Warden's four edit tools are always approved, and mutating or command operations (`edit`, `delete`, `move`, `execute`, diffs and terminals) are always declined. There are no interactive permission prompts. Configure only in User or Remote User settings."
         },
         "warden.acpAgents": {
           "type": "object",
           "default": {},
           "scope": "machine",
-          "markdownDescription": "Named ACP agents, using the object inside Zed or JetBrains `agent_servers`. Each entry supplies `command`, `args` and optional `env`; its name identifies saved conversations. Configure only in User or Remote User settings. Open **Warden: Configure ACP → Custom Agent Example** for a commented template. Warden offers the agent its edit tools over MCP and declines its own write and command requests.",
+          "markdownDescription": "Named ACP agents, compatible with Zed and JetBrains `agent_servers` entries plus optional ACP session settings (`model`, `mode`, `thoughtLevel`, `configOptions`, `allowedTools`). Configure only in User or Remote User settings. Open **Warden: Configure ACP → Custom Agent Example** for a commented template. Warden offers the agent its edit tools over MCP and declines its own write and command requests.",
           "maxProperties": 40,
           "propertyNames": {
             "minLength": 1,
@@ -354,11 +303,11 @@
             "properties": {
               "label": {
                 "type": "string",
-                "description": "Optional display name; defaults to the agent name. Changing the display name preserves conversation bindings."
+                "description": "Optional display name; defaults to the agent name."
               },
               "command": {
                 "type": "string",
-                "description": "Executable on the local or remote extension host; launched without an implicit shell"
+                "description": "Executable on the local or remote extension host; launched without an implicit shell."
               },
               "args": {
                 "type": "array",
@@ -373,6 +322,35 @@
                   "type": "string"
                 },
                 "description": "Optional environment variables. Prefer the agent's own authentication setup instead of storing credentials in settings."
+              },
+              "model": {
+                "type": "string",
+                "description": "Optional model value for the agent's ACP `model` config option."
+              },
+              "mode": {
+                "type": "string",
+                "description": "Optional mode value for the agent's ACP `mode` config option or legacy session modes."
+              },
+              "thoughtLevel": {
+                "type": "string",
+                "description": "Optional reasoning value for the agent's ACP `thought_level` config option."
+              },
+              "configOptions": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": [
+                    "string",
+                    "boolean"
+                  ]
+                },
+                "description": "Optional ACP session config options keyed by option ID."
+              },
+              "allowedTools": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Optional per-agent tool names or kinds (`*` wildcards supported), overriding `warden.acpAllowedTools`."
               },
               "type": {
                 "type": "string",

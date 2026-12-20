@@ -1,6 +1,7 @@
 # Working with agents
 
-In Warden the agent proposes and the user applies. The agent reads the user's files, builds an
+In Warden the agent proposes and the user applies. Creating a task or clicking **Implement with
+Warden** on a `TODO` comment immediately starts the agent; it reads the user's files, builds an
 [edit list](edits.md) and submits it; it does not write files, run tests or run commands. The
 instructions Warden gives every agent say so, and each channel enforces as much of it as it can.
 
@@ -9,10 +10,11 @@ instructions Warden gives every agent say so, and each channel enforces as much 
 | | `acp` | `anthropic` |
 | --- | --- | --- |
 | Model reached through | An ACP agent process configured in `warden.acpAgents` | The Anthropic Messages API, called by Warden |
+| Model and session options | `model`, `mode`, `thoughtLevel` and `configOptions` in the `warden.acpAgents` profile | `warden.anthropicModel` |
 | Tools the model has | The agent's own, plus Warden's four edit tools over MCP | Seven supplied by Warden: read, list, search and the four edit tools |
 | Can the model write or run commands | Only if the agent does so without asking; requests are declined | No such tool exists |
+| Permission prompts | None: configured tools are approved once and all others declined | None |
 | How long `submit` may wait | Until the agent's MCP tool timeout | Without limit |
-| Conversation after a reload | Resumed when the agent supports loading sessions | Transcript kept; the model starts a fresh context |
 | Credentials | The agent's own | The SDK's default lookup in the extension host environment |
 
 Choose the channel in `warden.agent`. A task keeps the channel it was created with.
@@ -29,7 +31,7 @@ by the user or by an agent the user asks to read it. The setting's fields are in
 
 Warden starts the profile's `command` with its `args`, directly and without a shell, with `env`
 laid over the host environment and the user's folder as working directory. One process carries the
-workbench connection and each open task conversation has its own.
+workbench connection and each running task has its own process until that task's run ends.
 
 The command is any executable, so it is also where an agent is fitted to Warden: a launcher that
 passes the agent's flags, selects its read-only or ask-first mode, or runs it where the user's
@@ -40,72 +42,58 @@ writable and stdio untouched. Warden has tested no particular launcher and suppl
 
 1. `initialize` with protocol version 1. The client capabilities offer no filesystem and no
    terminal method, and announce boolean config options, notices and context compaction. A task
-   conversation also announces the `_meta.terminal_output_delta` display convention.
-2. `session/new` with the user's folder as `cwd`. A task conversation names one stdio entry in
+   session also announces the `_meta.terminal_output_delta` convention.
+2. `session/new` with the user's folder as `cwd`. A task session names one stdio entry in
    `mcpServers`, the relay to Warden's four edit tools; the workbench connection sends an empty
-   list and no prompt. A conversation that a prompt reached, or may have reached, gets
-   `session/load` with the same two fields, and only if the agent advertised `loadSession`. One
-   that no prompt reached starts a session again, so an agent is never asked to load a session
-   that received no prompt.
+   list and no prompt.
 3. Its instructions, as an appended system prompt when the agent advertises
-   `agentCapabilities.sessionCapabilities.systemPrompt`, and otherwise as visible text on each
-   message, marked as provided by Warden. They name the four edit tools as the only way to change
-   anything and forbid the agent's own write tools and commands, including when the request says to
-   implement or fix something. They are advice to a model, not enforcement.
-4. `session/prompt` with the user's text, and answers to the agent's permission requests as in
-   [Permissions on the ACP channel](#permissions-on-the-acp-channel).
+   `agentCapabilities.sessionCapabilities.systemPrompt`, and otherwise as visible text on the task
+   prompt, marked as provided by Warden. They name the four edit tools as the only way to change
+   anything, tell the agent not to stop to ask questions, and forbid the agent's own write tools
+   and commands, including when the request says to implement or fix something. They are advice to
+   a model, not enforcement.
+4. Configured session options (`mode`, `model`, `thoughtLevel`, `configOptions`) via
+   `session/set_config_option` or legacy `session/set_mode`, in that order so model-dependent
+   options refresh after `model` changes.
+5. One `session/prompt` carrying the task description or `TODO` prompt, and immediate answers to
+   permission requests as in [Permissions on the ACP channel](#permissions-on-the-acp-channel).
 
 ### What the agent must do
 
 | The agent | Otherwise | Seen in **Output → Warden** |
 | --- | --- | --- |
 | Answers `initialize` with protocol version 1 over stdio | The connection fails and its reason is announced | `acp.negotiated` at the Debug log level |
-| Starts the stdio MCP server named in `session/new` and `session/load` | It can read and chat but cannot propose; Warden warns once in that conversation | `edits.mcp.connected`, `edits.mcp.initialized` with the agent's MCP client name, `edits.mcp.tools_listed`; `edits.mcp.unconnected` when a turn starts without the relay |
+| Starts the stdio MCP server named in `session/new` | It can read but cannot propose; Warden warns once for that task | `edits.mcp.connected`, `edits.mcp.initialized` with the agent's MCP client name, `edits.mcp.tools_listed`; `edits.mcp.unconnected` when a turn starts without the relay |
 | Asks before writing or running a command, or has no such tool | Warden declines what is asked; it cannot stop an agent that does not ask | `acp.permission.declined_mutation` |
-| Keeps a tool call open for as long as a review takes | `submit` returns only when the user decides; if the agent gives up first the submission is withdrawn and the edit list is kept | `edits.submit.withdrawn` |
-| Loads the sessions it advertised as loadable once they received a prompt | Opening that chat fails, the record is kept and the user chooses **New Session** | A `session/load failed` report with the agent's error |
-| Gives its model selector the category `model` | The choice is not remembered for new sessions | |
-| Gives its mode, model and reasoning selectors the categories `mode`, `model` and `thought_level` | Task Chat shows the first selector of each of those categories and no other; only an agent that uses none of the three has its first three selectors shown instead | |
+| Keeps a tool call open for as long as a review takes | `submit` returns only when the user decides; if the agent gives up first the submission is withdrawn and the run ends | `edits.submit.withdrawn` |
+| Calls `submit` before ending its turn | A turn that ends without an accepted submission closes its session as **No Submission** and must be deleted and recreated | `task.turn.no_submission` |
+| Gives its mode, model and reasoning selectors the categories `mode`, `model` and `thought_level` when configured via `mode`, `model` or `thoughtLevel` | Use `configOptions` with the agent's exact option ID instead | |
 
 A relay that cannot reach Warden exits with the reason on its stderr, prefixed `warden edit tools:`.
 
-### What a profile cannot change
-
-A profile changes how the process is started, not what it says. The last three rows of the table
-are what the agent says: they change only in the agent, or in a stdio proxy placed in front of it,
-which is again just a `command`. Warden has no per-agent switch for them.
-
-### Checking a profile
-
-Save `warden.acpAgents` in User or Remote User settings; Warden reconnects by itself and announces a
-failure once with its reason. Then create a task, open its chat and look for the three
-`edits.mcp.*` events above. Ask for a one-line edit: the task must show **Review**, and the
-folder must be unchanged until **Accept Edits**.
-
-Checked on Linux on 2026-12-18 through Warden's own session and tool-server code, outside VS Code:
-`@agentclientprotocol/codex-acp` 2.5.0 with Codex CLI 0.167.0, and `agy acp`. Both connected the relay
-at `session/new`, started by Node and by VS Code's Electron binary, and at `session/load` with a new
-socket, started by Node; both proposed and submitted through the tools.
-
 ## Permissions on the ACP channel
 
-Warden answers the agent's permission requests in this order.
+There are no interactive permission prompts. Warden answers every `session/request_permission`
+immediately in this order:
 
-1. A request to edit, delete, move or execute, or one carrying a diff or terminal content, gets the
-   offered one-time rejection, or is cancelled when none is offered. The user is not asked.
-2. With `warden.acpAutoApproveReads` on, a request to read explicit existing files inside the user's
-   folder gets the offered one-time approval. Directory reads, searches, missing files, paths
-   outside the folder, known credential names, hard links and ambiguous requests are not approved
-   this way. Persistent options are never selected automatically.
-3. Everything else is shown in Task Chat for the user to choose.
+1. Warden's own four MCP edit tools (`add_edit`, `add_file`, `remove_edit`, `submit`), when carrying
+   no diff or terminal content and not of kind `execute`, get the offered unique `allow_once`
+   option.
+2. A request of kind `edit`, `delete`, `move` or `execute`, or one carrying a diff or terminal
+   content, gets the offered `reject_once` option, or is cancelled when none is offered.
+3. Every other request is matched against the profile's `allowedTools`, or `warden.acpAllowedTools`
+   when the profile omits `allowedTools` (`["*"]` by default). Entries match `*`, non-mutating ACP
+   tool kinds (`read`, `search`, `think`, `fetch`, `switch_mode`, `other`), or `toolCall.name` with
+   `*` wildcards. A matched request gets the offered unique `allow_once` option; unmatched requests
+   and requests offering only persistent approvals (`allow_always`) are declined.
 
 ## Connection and processes
 
 Warden connects to the configured ACP agent at startup and after profile changes, with an empty
-session and no prompt. The workbench appears once that succeeds. Each task conversation has its own
-connection and process, started in the user's folder when its chat opens. Reopening Warden resumes
-no work. **Configure ACP → Agent Processes** lists and ends the processes this window started.
-Accepting a task's submission closes its session; ending a process withdraws a waiting submission.
+session and no prompt, validating any configured session options. The workbench appears once that
+succeeds. Each created task starts its own connection and process in the user's folder and closes
+it as soon as the task's turn ends, is accepted or is stopped. Reopening Warden resumes no work.
+**Configure ACP → Agent Processes** lists and ends the processes this window started.
 
 The profile setting is described in [VS Code](vscode.md#acp-agent-configuration);
 the protocol details are in the [ACP design](acp-design.md).

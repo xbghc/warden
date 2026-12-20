@@ -71,7 +71,7 @@ export function acpErrorMessage(error: unknown): string {
 
 export function acpFailureLog(stage: string, error: unknown, context: { taskId: string; profileId?: string; stderr?: string; secrets?: string[] }): string {
   return [
-    `[ACP Task Chat] ${new Date().toISOString()} ${stage} failed; task=${context.taskId}${context.profileId ? `; profile=${context.profileId}` : ''}`,
+    `[ACP Task] ${new Date().toISOString()} ${stage} failed; task=${context.taskId}${context.profileId ? `; profile=${context.profileId}` : ''}`,
     acpErrorDiagnostic(error, context.secrets),
     context.stderr ? `Agent stderr:\n${limit(redactAcpDiagnostic(context.stderr, context.secrets))}` : undefined,
   ]

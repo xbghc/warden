@@ -23,7 +23,10 @@ export interface WorkbenchState {
   ready: boolean;
   /** Tasks whose agent submitted edits and is waiting for the user. */
   reviewing: string[];
+  /** Tasks currently connecting or running, excluding those waiting for review. */
+  running: string[];
   activity: Record<string, string>;
+  details: Record<string, string>;
   errors: WorkbenchError[];
 }
 

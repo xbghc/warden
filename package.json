@@ -20,19 +20,16 @@
   },
   "packageManager": "pnpm@10.33.0",
   "scripts": {
-    "storybook": "pnpm --filter @warden/webview storybook",
-    "build:storybook": "pnpm --filter @warden/webview build:storybook",
     "build": "pnpm build:vscode",
     "lint": "biome check .",
-    "typecheck": "tsc --noEmit -p tsconfig.json && pnpm --filter @warden/webview typecheck && tsc --noEmit -p packages/vscode/tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/vscode/tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "check:release": "node scripts/check-release.mjs",
     "check:vscode": "node scripts/check-vscode-package.mjs",
-    "build:vscode": "node scripts/check-release.mjs && node scripts/build-vscode.mjs && pnpm build:webview",
+    "build:vscode": "node scripts/check-release.mjs && node scripts/build-vscode.mjs",
     "package:vscode": "pnpm build:vscode && cd packages/vscode && vsce package --no-dependencies",
-    "test:vscode": "node --import tsx scripts/test-vscode.mjs",
-    "build:webview": "pnpm --filter @warden/webview build"
+    "test:vscode": "node --import tsx scripts/test-vscode.mjs"
   },
   "devDependencies": {
     "@agentclientprotocol/sdk": "2.0.2",

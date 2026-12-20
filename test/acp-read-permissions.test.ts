@@ -1,143 +1,114 @@
-import os from 'node:os';
-import path from 'node:path';
-import { link, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
-import { approveFolderRead, folderReadRequest } from '../packages/vscode/src/acp/read-permissions.js';
+import { decidePermission, declineMutation, toolMatchesAllowlist } from '../packages/vscode/src/acp/read-permissions.js';
 
-let directory: string;
-let root: string;
-let file: string;
-beforeEach(async () => {
-  directory = await realpath(await mkdtemp(path.join(os.tmpdir(), 'warden-read-permissions-')));
-  root = path.join(directory, 'task');
-  await mkdir(root);
-  file = path.join(root, 'source.ts');
-  await writeFile(file, 'source\n');
-});
-afterEach(() => rm(directory, { recursive: true, force: true }));
+const defaultOptions: RequestPermissionRequest['options'] = [
+  { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+  { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
+  { optionId: 'reject', name: 'Reject once', kind: 'reject_once' },
+];
 
-function request(): RequestPermissionRequest {
+function request(
+  toolCall: Partial<RequestPermissionRequest['toolCall']>,
+  options: RequestPermissionRequest['options'] = defaultOptions,
+): RequestPermissionRequest {
   return {
     sessionId: 'task',
-    toolCall: { toolCallId: 'read', kind: 'read', locations: [{ path: file }], rawInput: { file_path: 'source.ts', limit: 100 } },
-    options: [{ optionId: 'one', name: 'Read', kind: 'allow_once' }],
+    toolCall: { toolCallId: 'call-1', ...toolCall },
+    options,
   };
 }
-const roots = () => Promise.resolve([{ path: root, identity: 'allocation' }]);
-const approve = (paths: string[], validate = async () => {}) => approveFolderRead(paths, roots, validate);
 
-describe('ACP automatic read permissions', () => {
-  it('uses structured operation and exact option IDs instead of human-readable labels', () => {
-    expect(folderReadRequest(request(), root)).toEqual({ paths: [file], optionId: 'one' });
-    const changed = request();
-    changed.toolCall.title = 'Run anything';
-    changed.options[0]!.name = 'An agent-provided label';
-    expect(folderReadRequest(changed, root)?.optionId).toBe('one');
-  });
-
-  it('keeps a request with terminal output manual even when its kind says read', () => {
-    const changed = request();
-    delete changed.toolCall.rawInput;
-    expect(folderReadRequest(changed, root)?.optionId).toBe('one');
-    changed.toolCall.content = [{ type: 'terminal', terminalId: 'shell' }];
-    expect(folderReadRequest(changed, root)).toBeUndefined();
-  });
-
-  it.each(['.envrc', '.env', '.env.local', 'production.env'])('keeps the environment file %s manual', async (name) => {
-    const secret = path.join(root, name);
-    await writeFile(secret, 'TOKEN=1\n');
-    expect(await approve([secret])).toBe(false);
-    expect(await approve([file])).toBe(true);
-  });
-
-  it.each(['execute', 'edit', 'delete', 'search', 'other'] as const)('keeps %s requests manual even when labeled as reads', (kind) => {
-    const changed = request();
-    changed.toolCall.kind = kind;
-    changed.toolCall.title = 'Read source';
-    expect(folderReadRequest(changed, root)).toBeUndefined();
-  });
-
-  it('rejects missing, relative, conflicting and ambiguous request metadata', () => {
-    const edits: ((value: RequestPermissionRequest) => void)[] = [
-      (value) => {
-        value.toolCall.locations = [];
-      },
-      (value) => {
-        value.toolCall.locations = [{ path: 'source.ts' }];
-      },
-      (value) => {
-        value.toolCall.rawInput = { path: path.join(root, 'other.ts') };
-      },
-      (value) => {
-        value.toolCall.rawInput = { command: 'cat source.ts' };
-      },
-      (value) => {
-        value.toolCall.rawInput = { path: file, recursive: true };
-      },
-      (value) => {
-        value.toolCall.rawInput = JSON.stringify({ path: file });
-      },
-      (value) => {
-        value.toolCall.content = [{ type: 'diff', path: file, newText: 'changed' }];
-      },
-      (value) => {
-        value.options[0]!.kind = 'allow_always';
-      },
-      (value) => {
-        value.options.push({ ...value.options[0]!, kind: 'reject_once' });
-      },
-      (value) => {
-        value.options.push({ ...value.options[0]!, optionId: 'another' });
-      },
-    ];
-    for (const edit of edits) {
-      const changed = request();
-      edit(changed);
-      expect(folderReadRequest(changed, root)).toBeUndefined();
+describe('ACP deterministic tool permissions', () => {
+  it('always approves Warden edit tools once, even when allowedTools is empty', () => {
+    for (const toolCall of [
+      { kind: 'edit' as const, name: 'add_edit' },
+      { kind: 'edit' as const, name: 'mcp__warden__add_file' },
+      { kind: 'other' as const, name: 'warden/remove_edit' },
+      { kind: 'other' as const, name: 'warden:submit' },
+      { kind: 'edit' as const, title: 'warden: add_edit' },
+    ]) {
+      expect(decidePermission(request(toolCall), [])).toEqual({
+        decision: 'own_tool',
+        outcome: { outcome: 'selected', optionId: 'allow' },
+      });
     }
   });
 
-  it('requires every target to be an existing file inside a validated root', async () => {
-    expect(await approve([file])).toBe(true);
-    const outside = path.join(directory, 'outside.ts');
-    await writeFile(outside, 'outside');
-    for (const files of [[root], [outside], [file, outside], [path.join(root, 'missing')]]) expect(await approve(files).catch(() => false)).toBe(false);
+  it('never treats execute or diff/terminal requests as Warden edit tools', () => {
+    expect(decidePermission(request({ kind: 'execute', name: 'add_edit' }), ['*'])).toEqual({
+      decision: 'declined_mutation',
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
+    expect(decidePermission(request({ kind: 'edit', title: 'warden: add_edit', content: [{ type: 'terminal', terminalId: 't' }] }), ['*'])).toEqual({
+      decision: 'declined_mutation',
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
+    expect(decidePermission(request({ kind: 'other', name: 'submit', content: [{ type: 'diff', path: 'a.ts', newText: 'x' }] }), ['*'])).toEqual({
+      decision: 'declined_mutation',
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
   });
 
-  it.each(['.env', '.env.local', '.git/config', '.aws/credentials', '.npmrc', 'secrets.json', 'private.key'])('keeps %s manual', async (name) => {
-    const sensitive = path.join(root, name);
-    await mkdir(path.dirname(sensitive), { recursive: true });
-    await writeFile(sensitive, 'sensitive');
-    expect(await approve([sensitive])).toBe(false);
+  it.each(['edit', 'delete', 'move', 'execute'] as const)('always declines %s requests even when allowedTools is ["*"]', (kind) => {
+    const req = request({ kind, name: kind });
+    expect(declineMutation(req)).toEqual({ outcome: 'selected', optionId: 'reject' });
+    expect(decidePermission(req, ['*', kind])).toEqual({
+      decision: 'declined_mutation',
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
   });
 
-  it('rejects escaping directory symlinks and hardlinks to files outside the root', async () => {
-    const outside = path.join(directory, 'outside');
-    await mkdir(outside);
-    await writeFile(path.join(outside, 'source.ts'), 'outside');
-    await symlink(outside, path.join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
-    expect(await approve([path.join(root, 'linked', 'source.ts')])).toBe(false);
-    await link(path.join(outside, 'source.ts'), path.join(root, 'alias.ts'));
-    expect(await approve([path.join(root, 'alias.ts')])).toBe(false);
+  it('cancels declined requests when the agent offers no reject_once option', () => {
+    const allowOnly = [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }];
+    expect(decidePermission(request({ kind: 'execute' }, allowOnly), ['*'])).toEqual({
+      decision: 'declined_mutation',
+      outcome: { outcome: 'cancelled' },
+    });
+    expect(decidePermission(request({ kind: 'fetch', name: 'web_fetch' }, allowOnly), ['read'])).toEqual({
+      decision: 'declined',
+      outcome: { outcome: 'cancelled' },
+    });
   });
 
-  it('rejects targets and allocations replaced during validation, including disabled settings', async () => {
-    expect(
-      await approve([file], async () => {
-        await rename(file, path.join(root, 'old.ts'));
-        await writeFile(file, 'replacement');
-      }),
-    ).toBe(false);
-    const readRoots = vi
-      .fn()
-      .mockResolvedValueOnce(await roots())
-      .mockResolvedValueOnce([]);
-    expect(await approveFolderRead([file], readRoots, async () => {})).toBe(false);
-    await expect(
-      approve([file], async () => {
-        throw new Error('Stale binding');
-      }),
-    ).rejects.toThrow('Stale binding');
+  it('approves non-mutating tools by default with allow_once and never picks allow_always', () => {
+    for (const kind of ['read', 'search', 'think', 'fetch', 'switch_mode', 'other'] as const) {
+      expect(decidePermission(request({ kind }), ['*'])).toEqual({
+        decision: 'allowed',
+        outcome: { outcome: 'selected', optionId: 'allow' },
+      });
+    }
+    const persistentOnly = [
+      { optionId: 'always', name: 'Always allow', kind: 'allow_always' as const },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' as const },
+    ];
+    expect(decidePermission(request({ kind: 'read' }, persistentOnly), ['*'])).toEqual({
+      decision: 'declined',
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
+    const ambiguousAllow = [
+      { optionId: 'allow-1', name: 'Allow 1', kind: 'allow_once' as const },
+      { optionId: 'allow-2', name: 'Allow 2', kind: 'allow_once' as const },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' as const },
+    ];
+    expect(decidePermission(request({ kind: 'read' }, ambiguousAllow), ['*'])).toEqual({
+      decision: 'declined',
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
+  });
+
+  it('matches configured tool names, tool kinds and * wildcards without matching free-form titles', () => {
+    expect(toolMatchesAllowlist({ toolCallId: '1', kind: 'read', title: 'Read file' }, ['read'])).toBe(true);
+    expect(toolMatchesAllowlist({ toolCallId: '1', kind: 'other', name: 'mcp__docs__search' }, ['mcp__docs__*'])).toBe(true);
+    expect(toolMatchesAllowlist({ toolCallId: '1', kind: 'other', name: 'mcp__github__pr' }, ['mcp__docs__*'])).toBe(false);
+    expect(toolMatchesAllowlist({ toolCallId: '1', kind: 'other', title: 'read' }, ['read'])).toBe(false);
+    expect(decidePermission(request({ kind: 'other', name: 'mcp__docs__search' }), ['read', 'mcp__docs__*'])).toEqual({
+      decision: 'allowed',
+      outcome: { outcome: 'selected', optionId: 'allow' },
+    });
+    expect(decidePermission(request({ kind: 'fetch', name: 'web_fetch' }), ['read', 'mcp__docs__*'])).toEqual({
+      decision: 'declined',
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
   });
 });

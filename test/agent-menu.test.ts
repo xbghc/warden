@@ -27,13 +27,14 @@ describe('agent menu', () => {
     expect(rows(invalid).filter(([action]) => action === 'profiles')).toEqual([['profiles', 'Fix Agent Configuration', 'Invalid Configuration']]);
   });
 
-  it('keeps the profile settings beside the connection actions of a configured agent', () => {
+  it('keeps the profile and tool settings beside the connection actions of a configured agent', () => {
     const profile = { id: 'agent', label: 'My agent', command: '/agent', args: [] };
     const ready = state({ status: 'configured', count: 1 }, { status: 'ready', profile } as AgentReadiness);
     expect(rows(ready).map(([action, label]) => [action, label])).toEqual([
       ['connect', 'Reconnect ACP'],
       ['disconnect', 'Disconnect ACP'],
       ['profiles', 'Agent Profiles'],
+      ['allowedTools', 'Allowed Tools'],
       ['example', 'Custom Agent Example'],
       ['channel', 'Agent Channel'],
       ['output', 'Show Output'],

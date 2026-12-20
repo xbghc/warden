@@ -4,8 +4,7 @@
 // Warden automatically connects without sending a work prompt.
 {
   "warden.acpAgents": {
-    // This is the object inside Zed or JetBrains "agent_servers".
-    // Names identify saved conversations. Keep a name stable once it is in use.
+    // Compatible with the object inside Zed or JetBrains "agent_servers".
     "my-agent": {
       // Optional display name. If omitted, Warden displays "my-agent".
       "label": "My ACP Agent",
@@ -19,6 +18,12 @@
       "env": {
         // "EXAMPLE_OPTION": "replace-with-an-option-your-agent-supports"
       }
+      // Optional ACP session settings applied before each task runs:
+      // "model": "replace-with-a-model-your-agent-advertises",
+      // "mode": "replace-with-a-mode-your-agent-advertises",
+      // "thoughtLevel": "replace-with-a-thought-level-your-agent-advertises",
+      // "configOptions": { "option-id": "value-or-boolean" },
+      // "allowedTools": ["*"]
     }
   }
 }
@@ -37,5 +42,3 @@
 // path in the agent's arguments. Sign in using the agent's own setup on this host.
 // Zed's optional "type": "custom" is accepted. Other client-specific options
 // (MCP forwarding, WSL launch settings, registry agents) are not implemented.
-// An array of profiles is not read. To convert one, use each old id as the object
-// key, so that saved conversations stay bound to it, and remove the inner "id".

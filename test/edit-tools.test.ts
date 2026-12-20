@@ -8,7 +8,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EDIT_INSTRUCTIONS } from '../packages/vscode/src/edits/instructions.js';
-import type { AcpBinding, AcpRecord } from '@warden/shared';
+import type { AcpBinding } from '@warden/shared';
 import type { AcpProfile } from '../packages/vscode/src/acp/contracts.js';
 import { AcpSession } from '../packages/vscode/src/acp/session.js';
 import { EditAgent } from '../packages/vscode/src/edits/agent.js';
@@ -45,24 +45,16 @@ function edits(options: { maxFailures?: number } = {}) {
   return { session, create, call, user, applied };
 }
 
-async function connected(session: EditSession) {
+async function connected(session: EditSession, allowedTools: () => readonly string[] = () => ['*']) {
   const tools = await EditToolServer.start(session);
   const wire = path.join(directory, 'agent.wire');
   const binding: AcpBinding = { folder: primary, taskId: 'task', title: 'task', identity: 'edits' };
   const profile: AcpProfile = { id: 'fixture', label: 'Fixture', command: process.execPath, args: [fixtureAgent, wire] };
-  let record: AcpRecord | undefined;
   const acp = new AcpSession({
     binding,
-    storage: {
-      load: async () => record,
-      save: async (next) => {
-        record = structuredClone(next);
-      },
-      archive: async () => {},
-      claim: async () => async () => {},
-    },
     validate: async () => {},
     changed: () => {},
+    allowedTools,
     tools: { instructions: EDIT_INSTRUCTIONS, mcpServers: [tools.descriptor()], turnStarted: () => session.turnStarted() },
     timeoutMs: 15_000,
   });
@@ -70,13 +62,8 @@ async function connected(session: EditSession) {
     () => acp.close(),
     () => tools.close(),
   );
-  await acp.initialize();
-  await acp.connect(profile, { resume: false });
-  const reply = () =>
-    acp
-      .snapshot()
-      .record.messages.filter((message) => message.role === 'agent')
-      .at(-1)!.text;
+  await acp.connect(profile);
+  const reply = () => acp.lastReply();
   const journal = async () =>
     (await readFile(wire, 'utf8'))
       .split('\n')
@@ -180,7 +167,7 @@ describe('edit tools over ACP', () => {
     expect(first.submission).toMatchObject({ summary: 'Raise a and add c.', records: [{ id: 1 }, { id: 2, kind: 'file' }] });
     // Nothing reaches the user's files, and the agent's turn stays open, while the user decides.
     expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
-    expect(acp.snapshot().status).toBe('running');
+    expect(acp.currentStatus()).toBe('running');
     first.decide({ decision: 'reject', comment: 'Use 100, not 10.' });
     const second = await f.user.next();
     expect(second.submission.records.map((row) => row.id)).toEqual([2, 3]);
@@ -219,11 +206,12 @@ describe('edit tools over ACP', () => {
     expect(f.session.snapshot().list.records).toHaveLength(1);
   });
 
-  it("declines the agent's own writes and commands without asking the user", async () => {
+  it("declines the agent's own writes and commands and approves configured tools without interactive prompts", async () => {
     const f = edits();
-    const { acp, reply } = await connected(f.session);
+    let allowed: readonly string[] = ['*'];
+    const { acp, reply } = await connected(f.session, () => allowed);
     const ask = async (toolCall: object, options?: object[]) => {
-      await acp.send(`ask ${JSON.stringify({ toolCall, options })}`);
+      await acp.send(`ask ${JSON.stringify({ toolCall, options, writeIfAllowed: true })}`);
       return reply();
     };
     expect(await ask({ kind: 'edit', locations: [{ path: file('src/a.ts') }] })).toContain('"optionId":"reject"');
@@ -234,13 +222,18 @@ describe('edit tools over ACP', () => {
     // Without a one-time rejection to choose, the request is cancelled rather than approved.
     expect(await ask({ kind: 'execute' }, [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }])).toContain('"outcome":"cancelled"');
     await expect(content('agent-wrote.txt')).rejects.toThrow('ENOENT');
-    // Anything else, including Warden's own tools reported as edits, is still the user's choice.
-    for (const toolCall of [{ kind: 'edit', title: 'warden: add_edit' }, { kind: 'fetch' }]) {
-      const turn = acp.send(`ask ${JSON.stringify({ toolCall })}`);
-      await vi.waitFor(() => expect(acp.snapshot().permissions).toHaveLength(1), { timeout: 10_000 });
-      await acp.respondPermission(acp.snapshot().permissions[0]!.id, 'reject');
-      await turn;
-    }
+
+    // Warden's own four MCP edit tools are always approved once, even when allowedTools is empty.
+    allowed = [];
+    expect(await ask({ kind: 'edit', title: 'warden: add_edit' })).toContain('"optionId":"allow"');
+    expect(await ask({ kind: 'other', name: 'mcp__warden__submit' })).toContain('"optionId":"allow"');
+    expect(await ask({ kind: 'fetch', name: 'web_fetch' })).toContain('"optionId":"reject"');
+
+    // Configured tool kinds and names are approved once without user clicks.
+    allowed = ['read', 'mcp__docs__*'];
+    expect(await ask({ kind: 'read', locations: [{ path: file('src/a.ts') }] })).toContain('"optionId":"allow"');
+    expect(await ask({ kind: 'other', name: 'mcp__docs__search' })).toContain('"optionId":"allow"');
+    expect(await ask({ kind: 'fetch', name: 'web_fetch' })).toContain('"optionId":"reject"');
   });
 });
 
@@ -470,7 +463,7 @@ describe('edit session', () => {
     expect(await content('src/a.ts')).toBe('// mine\nconst a = 1;\nconst b = 3;\n');
   });
 
-  it('stops accepting additions after repeated failures until the next user message', async () => {
+  it('stops accepting additions after repeated failures until user feedback or a new turn', async () => {
     const f = edits({ maxFailures: 2 });
     const bad = { path: 'src/a.ts', old_text: 'missing', new_text: 'x' };
     const good = { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' };
@@ -480,9 +473,11 @@ describe('edit session', () => {
     await f.call('add_edit', bad);
     await f.call('add_file', { path: 'src/a.ts', content: '' });
     expect((await f.call('add_edit', { ...good, old_text: 'const b = 2;' })).text).toContain('retry_limit');
-    expect((await f.call('remove_edit', { id: 1 })).isError).toBe(false);
-    f.session.turnStarted();
-    expect((await f.call('add_edit', good)).isError).toBe(false);
+    // Rejection feedback inside the same turn resets the consecutive failure counter.
+    const submitted = f.call('submit', { summary: 's' });
+    (await f.user.next()).decide({ decision: 'reject', comment: 'Also update b.' });
+    await submitted;
+    expect((await f.call('add_edit', { path: 'src/a.ts', old_text: 'const b = 2;', new_text: 'const b = 20;' })).isError).toBe(false);
   });
 
   it('keeps the list across sessions and refuses a damaged one', async () => {
