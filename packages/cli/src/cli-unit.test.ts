@@ -112,7 +112,7 @@ describe('CLI JSONC configuration parser', () => {
 
 describe('CLI argument parser', () => {
   it('parses subcommands, implicit task prompts and global options', () => {
-    const cwd = '/workspace/app';
+    const cwd = path.resolve('/workspace/app');
     expect(parseCliArgs(['Fix the retry loop'], cwd, false)).toEqual({
       cwd,
       json: false,
@@ -130,7 +130,7 @@ describe('CLI argument parser', () => {
     });
 
     expect(parseCliArgs(['-C', 'packages/sub', 'list', '--json', '--no-color'], cwd, true)).toEqual({
-      cwd: '/workspace/app/packages/sub',
+      cwd: path.resolve(cwd, 'packages/sub'),
       json: true,
       color: false,
       command: { kind: 'list' },
