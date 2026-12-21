@@ -169,7 +169,7 @@ function syncComposerControls() {
 
 function resizeComposer() {
   composerInput.style.height = 'auto';
-  composerInput.style.height = `${Math.min(composerInput.scrollHeight, 116)}px`;
+  composerInput.style.height = `${Math.min(composerInput.scrollHeight, 128)}px`;
   syncComposerControls();
 }
 

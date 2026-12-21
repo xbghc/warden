@@ -16,6 +16,8 @@ exports.run = async () => {
   const fixture = JSON.parse(await fs.readFile(process.env.WARDEN_VSCODE_FIXTURE, 'utf8'));
   const extension = vscode.extensions.getExtension('xbghc.warden');
   assert(extension, 'extension is installed');
+  const viewTitleCommands = (extension.packageJSON.contributes?.menus?.['view/title'] ?? []).map((entry) => entry.command);
+  assert(!viewTitleCommands.includes('warden.createTask'), 'the sidebar view title omits the redundant + New Task button');
   const workbench = await extension.activate();
   const readme = path.join(fixture.root, 'README.md');
   const added = path.join(fixture.root, 'notes', 'new.txt');

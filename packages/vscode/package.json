@@ -178,11 +178,6 @@
     "menus": {
       "view/title": [
         {
-          "command": "warden.createTask",
-          "when": "view == warden.task && warden.agentReady",
-          "group": "navigation@1"
-        },
-        {
           "command": "warden.configureAgents",
           "when": "view == warden.task",
           "group": "5_settings@1"

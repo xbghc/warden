@@ -20,7 +20,7 @@ tokens. It shows no connection state and no settings once an agent is available.
 
 An inline composer card sits at the top (`New task on <branch>…`): **Enter** (**Ctrl+Enter** /
 **Cmd+Enter**) saves the task and starts its agent run immediately, and **Shift+Enter** adds a
-new line. **New Task** in the view title or Command Palette starts a task from a native input box.
+new line. **Warden: New Task** in the Command Palette starts a task from a native input box.
 With a task card focused, **Alt+Up** and **Alt+Down** reorder tasks; order has no other meaning.
 **Rename Task** and **Delete** are on each card and in the Command Palette. Deleting stops any
 running agent, discards its edit list, and changes no file in the user's folder.
