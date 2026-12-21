@@ -63,7 +63,7 @@ To build a local VSIX:
 ```sh
 pnpm install
 pnpm package:vscode
-code --install-extension packages/vscode/warden-1.9.2.vsix
+code --install-extension packages/vscode/warden-1.9.3.vsix
 ```
 
 ## The loop
