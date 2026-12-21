@@ -24,6 +24,8 @@ export interface EditSessionOptions {
   review(submission: EditSubmission, signal: AbortSignal): Promise<EditVerdict>;
   /** The edits are in the user's files; the task and its agent session are over. */
   applied(submission: EditSubmission): void;
+  /** An accepted submission no longer matched the files on disk; nothing was written and the agent was asked to redo them. */
+  stale?(failures: readonly { id: number; reason: string }[]): void;
   changed?(): void;
   log?: DiagnosticLog;
   maxFailures?: number;
@@ -237,6 +239,7 @@ export class EditSession {
     if (!plan.ok) {
       this.failures = 0;
       this.log.write('info', 'edits.apply.stale', { submission: submission.id, failed: plan.failures.map((row) => row.id).join(',') });
+      this.options.stale?.(plan.failures);
       const lines = plan.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}.`).join('\n');
       return {
         text: `Nothing was applied. The user changed files after you read them.\n${lines}\nRead each file again, remove those edits, add them against the new content, then submit again.\n\nCurrent edits:\n${editSummary(this.list)}`,

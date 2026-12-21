@@ -6,6 +6,7 @@ import { extractCommentSnippet, type ReviewCommentInput } from '@warden/engine';
 interface ResolvedTarget {
   folder: string;
   taskId: string;
+  runId: string;
   path: string;
   side: 'current' | 'proposed';
 }
@@ -14,6 +15,7 @@ interface TrackedThread {
   id: string;
   folder: string;
   taskId: string;
+  runId: string;
   thread: vscode.CommentThread;
   comment: vscode.Comment;
   status: 'queued' | 'sent';
@@ -21,8 +23,8 @@ interface TrackedThread {
 
 /**
  * Native inline commenting inside `vscode.diff` review editors. Comments send immediately when the
- * task's submission is waiting, or queue on the task while the agent is working and flush as soon
- * as the agent calls `submit` again.
+ * candidate's submission is waiting, or queue on that candidate run while its agent is working and
+ * flush as soon as that agent calls `submit` again.
  */
 export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Disposable {
   private readonly controller: vscode.CommentController;
@@ -30,9 +32,9 @@ export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Di
 
   constructor(
     private readonly documents: Documents,
-    private readonly canCommentTask: (folder: string, taskId: string) => boolean,
-    private readonly submitComment: (folder: string, taskId: string, comment: ReviewCommentInput) => 'sent' | 'queued',
-    private readonly cancelQueuedComment: (folder: string, taskId: string, commentId: string) => boolean,
+    private readonly canCommentTask: (folder: string, taskId: string, runId: string) => boolean,
+    private readonly submitComment: (folder: string, taskId: string, comment: ReviewCommentInput, runId: string) => 'sent' | 'queued',
+    private readonly cancelQueuedComment: (folder: string, taskId: string, commentId: string, runId: string) => boolean,
   ) {
     this.controller = vscode.comments.createCommentController('warden-review', 'Warden Review');
     this.controller.commentingRangeProvider = this;
@@ -47,6 +49,7 @@ export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Di
     return {
       folder: snapshot.folder,
       taskId: snapshot.taskId,
+      runId: snapshot.runId ?? 'run-1',
       path: snapshot.path,
       side: overrideSide ?? (snapshot.side === 'base' ? 'current' : 'proposed'),
     };
@@ -54,6 +57,10 @@ export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Di
 
   private findDiffCounterpart(fileUri: vscode.Uri): vscode.Uri | undefined {
     const target = fileUri.toString();
+    const active = vscode.window.tabGroups.activeTabGroup?.activeTab;
+    if (active?.input instanceof vscode.TabInputTextDiff && active.input.original.toString() === target && active.input.modified.scheme === 'warden-review') {
+      return active.input.modified;
+    }
     for (const group of vscode.window.tabGroups.all) {
       for (const tab of group.tabs) {
         const input = tab.input;
@@ -81,7 +88,7 @@ export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Di
 
   async provideCommentingRanges(document: vscode.TextDocument): Promise<vscode.Range[]> {
     const target = await this.resolveTarget(document.uri);
-    if (!target || !this.canCommentTask(target.folder, target.taskId)) return [];
+    if (!target || !this.canCommentTask(target.folder, target.taskId, target.runId)) return [];
     return [new vscode.Range(0, 0, Math.max(0, document.lineCount - 1), 0)];
   }
 
@@ -103,15 +110,20 @@ export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Di
     const snippet = extractCommentSnippet(document.getText(), startLine, endLine);
     const id = randomUUID();
 
-    const status = this.submitComment(target.folder, target.taskId, {
-      id,
-      path: target.path,
-      startLine,
-      endLine,
-      side: target.side,
-      snippet,
-      body,
-    });
+    const status = this.submitComment(
+      target.folder,
+      target.taskId,
+      {
+        id,
+        path: target.path,
+        startLine,
+        endLine,
+        side: target.side,
+        snippet,
+        body,
+      },
+      target.runId,
+    );
 
     const comment: vscode.Comment = {
       body: new vscode.MarkdownString(body),
@@ -124,6 +136,7 @@ export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Di
       id,
       folder: target.folder,
       taskId: target.taskId,
+      runId: target.runId,
       thread: reply.thread,
       comment,
       status,
@@ -148,39 +161,40 @@ export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Di
   deleteQueued(target: vscode.CommentThread | vscode.Comment | string | undefined): boolean {
     const tracked = [...this.threads.values()].find((item) => item.id === target || item.thread === target || item.comment === target);
     if (tracked?.status !== 'queued') return false;
-    this.cancelQueuedComment(tracked.folder, tracked.taskId, tracked.id);
+    this.cancelQueuedComment(tracked.folder, tracked.taskId, tracked.id, tracked.runId);
     this.threads.delete(tracked.id);
     tracked.thread.dispose();
     return true;
   }
 
-  markSent(folder: string, taskId: string, commentIds: readonly string[]) {
+  markSent(folder: string, taskId: string, commentIds: readonly string[], runId?: string) {
     const ids = new Set(commentIds);
     for (const id of ids) {
       const tracked = this.threads.get(id);
       if (!tracked || tracked.folder !== folder || tracked.taskId !== taskId) continue;
+      if (runId !== undefined && tracked.runId !== runId) continue;
       tracked.status = 'sent';
       this.applyThreadPresentation(tracked);
     }
   }
 
   /** Disposes addressed comments once a revised submission arrives for review. */
-  clearSent(folder: string, taskId: string) {
+  clearSent(folder: string, taskId: string, runId?: string) {
     for (const [id, tracked] of this.threads) {
-      if (tracked.folder === folder && tracked.taskId === taskId && tracked.status === 'sent') {
-        this.threads.delete(id);
-        tracked.thread.dispose();
-      }
+      if (tracked.folder !== folder || tracked.taskId !== taskId || tracked.status !== 'sent') continue;
+      if (runId !== undefined && tracked.runId !== runId) continue;
+      this.threads.delete(id);
+      tracked.thread.dispose();
     }
   }
 
-  /** Disposes every thread of a task whose session has ended. */
-  clearTask(folder: string, taskId: string) {
+  /** Disposes threads of a candidate run or an entire task whose session has ended. */
+  clearTask(folder: string, taskId: string, runId?: string) {
     for (const [id, tracked] of this.threads) {
-      if (tracked.folder === folder && tracked.taskId === taskId) {
-        this.threads.delete(id);
-        tracked.thread.dispose();
-      }
+      if (tracked.folder !== folder || tracked.taskId !== taskId) continue;
+      if (runId !== undefined && tracked.runId !== runId) continue;
+      this.threads.delete(id);
+      tracked.thread.dispose();
     }
   }
 

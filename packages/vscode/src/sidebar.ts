@@ -31,7 +31,7 @@ export class Sidebar implements vscode.WebviewViewProvider, vscode.Disposable {
     private readonly state: () => WorkbenchState,
     private readonly setupRequired: () => boolean,
     private readonly waitingElsewhere: () => ReadonlySet<string>,
-    private readonly preview: (task: Task) => Promise<TaskPreviewSummary>,
+    private readonly preview: (task: Task, runId?: string) => Promise<TaskPreviewSummary>,
     private readonly onAction: (action: WorkbenchClientMessage) => Promise<void>,
     private readonly onInvalidMessage: (error: unknown) => void,
   ) {
@@ -101,17 +101,35 @@ export class Sidebar implements vscode.WebviewViewProvider, vscode.Disposable {
   async latestModel(): Promise<WorkbenchViewModel> {
     const state = this.state();
     const previews = new Map<string, TaskPreviewSummary>();
+    const candidatePreviews = new Map<string, TaskPreviewSummary>();
     if (state.ready && state.folder) {
-      const reviewingTasks = state.tasks.filter((task) => state.reviewing.includes(task.id));
-      await Promise.all(
-        reviewingTasks.map(async (task) => {
-          previews.set(task.id, await this.preview(task));
-        }),
-      );
+      const jobs: Promise<void>[] = [];
+      for (const task of state.tasks) {
+        const taskCandidates = state.candidates?.[task.id];
+        if (taskCandidates?.length) {
+          for (const cand of taskCandidates) {
+            if (cand.reviewing) {
+              jobs.push(
+                this.preview(task, cand.runId).then((summary) => {
+                  candidatePreviews.set(`${task.id}:${cand.runId}`, summary);
+                }),
+              );
+            }
+          }
+        } else if (state.reviewing.includes(task.id)) {
+          jobs.push(
+            this.preview(task).then((summary) => {
+              previews.set(task.id, summary);
+            }),
+          );
+        }
+      }
+      await Promise.all(jobs);
     }
     return buildWorkbenchViewModel(state, {
       setupRequired: this.setupRequired(),
       previews,
+      candidatePreviews,
       waitingElsewhere: this.waitingElsewhere(),
     });
   }

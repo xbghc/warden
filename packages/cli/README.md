@@ -27,7 +27,11 @@ VS Code User `settings.json` — never from a project folder's own files.
       "command": "/absolute/path/to/acp-agent",
       "args": []
     }
-  }
+  },
+  "multiRunAgents": [
+    { "agent": "my-agent", "label": "Minimal", "prompt": "Keep the diff minimal; add no new files." },
+    { "agent": "my-agent", "label": "Thorough", "prompt": "Cover edge cases and extract clean helpers." }
+  ]
 }
 ```
 
@@ -46,6 +50,9 @@ Or use the Anthropic Messages API directly (`ANTHROPIC_API_KEY` or an `ant auth 
 # Start a task immediately, review its unified diff, and accept or send feedback
 warden "Extract duplicate retry logic into a helper"
 
+# Launch all parallel candidate slots configured in multiRunAgents for one task
+warden --multi "Extract duplicate retry logic into a helper"
+
 # Run a task from a TODO or FIXME comment at path:line (1-based)
 warden todo src/client.ts:42
 
@@ -61,9 +68,10 @@ warden delete <task-id>
 warden todos
 ```
 
-When a submission arrives, type `y` (or `accept`) to apply all edits atomically, enter feedback to
-send the submission back for revision, or type `q` (or press `Ctrl+C`) to stop without changing
-any file.
+When a submission arrives, type `y` (or `accept`) to apply all edits atomically, `s` (in `--multi`
+mode) to cycle to the next candidate submission, enter feedback to send the submission back to that
+candidate for revision, or type `q` (or press `Ctrl+C`) to stop without changing any file. Accepting
+any candidate automatically stops all sibling candidate runs.
 
 ## License
 

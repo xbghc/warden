@@ -173,6 +173,12 @@
         "title": "Cancel Queued Comment",
         "category": "Warden",
         "icon": "$(trash)"
+      },
+      {
+        "command": "warden.toggleMultiRun",
+        "title": "Toggle Multi-Run",
+        "category": "Warden",
+        "enablement": "warden.agentReady"
       }
     ],
     "menus": {
@@ -272,6 +278,55 @@
           ],
           "scope": "machine",
           "markdownDescription": "ACP tool names or kinds (`read`, `search`, `think`, `fetch`, `switch_mode`, `other`, or `*` wildcards) that Warden approves automatically. Warden's four edit tools are always approved, and mutating or command operations (`edit`, `delete`, `move`, `execute`, diffs and terminals) are always declined. There are no interactive permission prompts. Configure only in User or Remote User settings."
+        },
+        "warden.multiRunAgents": {
+          "type": "array",
+          "default": [],
+          "maxItems": 8,
+          "scope": "machine",
+          "markdownDescription": "Candidate agent slots launched in parallel when Multi-Run is enabled in the Workbench composer. Each slot chooses an ACP profile name from `warden.acpAgents` (or `\"anthropic\"`) and an optional per-slot `prompt` and `label`. Repeat an agent with different prompts or mix multiple agents. Configure only in User or Remote User settings.",
+          "items": {
+            "type": "object",
+            "required": [
+              "agent"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "agent": {
+                "type": "string",
+                "description": "Named profile key in `warden.acpAgents`, or `\"anthropic\"`."
+              },
+              "label": {
+                "type": "string",
+                "description": "Optional short candidate tab label on the review card."
+              },
+              "prompt": {
+                "type": "string",
+                "description": "Optional additional instructions appended to the task prompt for this candidate."
+              },
+              "model": {
+                "type": "string",
+                "description": "Optional Anthropic model override when `agent` is `\"anthropic\"`."
+              }
+            }
+          },
+          "defaultSnippets": [
+            {
+              "label": "Two parallel candidate runs",
+              "body": [
+                {
+                  "agent": "${1:my-agent}",
+                  "label": "${2:Minimal}",
+                  "prompt": "${3:Prefer the smallest possible diff without adding new files.}"
+                },
+                {
+                  "agent": "${1:my-agent}",
+                  "label": "${4:Thorough}",
+                  "prompt": "${5:Cover edge cases and structure helpers cleanly.}"
+                }
+              ]
+            }
+          ]
         },
         "warden.acpAgents": {
           "type": "object",

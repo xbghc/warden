@@ -31,16 +31,19 @@ is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/
 
 1. **Start a task.** Enter what should change in the sidebar composer (or run **New Task**), or
    click **Implement with Warden** on a `TODO` or `FIXME` comment. Nothing is copied or branched,
-   and the agent begins working immediately in its own card. Use **Stop** on a running card to stop
-   it; if a run finishes without calling `submit`, delete the card and create a clearer task.
-2. **Review.** When the agent submits, the card shows **Ready for Review** with the agent's summary
-   and the files it would change. Selecting a file opens a native diff of your current file against
-   the proposed content.
+   and the agent begins working immediately in its own card. Toggle the **Multi-Run** icon in the
+   composer to run all candidate entries configured in `warden.multiRunAgents` in parallel inside a
+   single task card. Use **Stop** on a running card to stop it; if a run finishes without calling
+   `submit`, delete the card and create a clearer task.
+2. **Review.** When an agent submits, the card shows **Ready for Review** (with candidate tabs when
+   Multi-Run is enabled) alongside the summary and changed files. Selecting a file opens a native
+   diff of your current file against that candidate's proposed content.
 3. **Decide.** Leave inline comments directly on lines in the diff editor (`+` in the gutter) or
-   click **Reject…** on the card to send feedback back to the running agent; comments added while
+   click **Reject…** on the card to send feedback back to that running agent; comments added while
    the agent is working queue and flush automatically when it returns. **Accept** matches every edit
-   again in your files as they are now and writes all of them, or none if one no longer matches. An
-   accepted task moves to the **Applied** tab.
+   again in your files as they are now and writes all of them, or none if one no longer matches.
+   Accepting any candidate automatically stops all sibling runs and moves the task to the
+   **Applied** tab.
 
 ## Guides
 

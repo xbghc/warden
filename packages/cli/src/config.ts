@@ -1,8 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { parseAcpProfiles, parseAllowedTools } from '@warden/engine';
-import type { AcpProfile } from '@warden/engine';
+import { parseAcpProfiles, parseAllowedTools, parseMultiRunAgents } from '@warden/engine';
+import type { AcpProfile, MultiRunSlot } from '@warden/engine';
 
 export type CliAgentChannel = 'acp' | 'anthropic';
 
@@ -14,6 +14,7 @@ export interface CliConfig {
   profiles: AcpProfile[];
   allowedTools: string[];
   anthropicModel: string;
+  multiRunAgents: MultiRunSlot[];
 }
 
 export interface LoadCliConfigOptions {
@@ -156,11 +157,13 @@ const allowedWardenKeys = new Set([
   'acpAgents',
   'acpAllowedTools',
   'anthropicModel',
+  'multiRunAgents',
   'warden.agent',
   'warden.defaultAcpAgent',
   'warden.acpAgents',
   'warden.acpAllowedTools',
   'warden.anthropicModel',
+  'warden.multiRunAgents',
 ]);
 
 function normalizeConfigObject(value: unknown, source: string, kind: 'warden' | 'vscode'): CliConfig {
@@ -172,7 +175,7 @@ function normalizeConfigObject(value: unknown, source: string, kind: 'warden' | 
     const unknown = Object.keys(raw).filter((key) => !allowedWardenKeys.has(key));
     if (unknown.length > 0) {
       throw new Error(
-        `Unsupported configuration keys in ${source}: ${unknown.join(', ')}. Use agent, defaultAcpAgent, acpAgents, acpAllowedTools and anthropicModel.`,
+        `Unsupported configuration keys in ${source}: ${unknown.join(', ')}. Use agent, defaultAcpAgent, acpAgents, acpAllowedTools, anthropicModel and multiRunAgents.`,
       );
     }
   }
@@ -210,6 +213,9 @@ function normalizeConfigObject(value: unknown, source: string, kind: 'warden' | 
     anthropicModel = rawModel.trim();
   }
 
+  const rawMultiRun = pick('multiRunAgents', 'warden.multiRunAgents');
+  const multiRunAgents = parseMultiRunAgents(rawMultiRun, kind === 'warden' ? 'multiRunAgents' : 'warden.multiRunAgents');
+
   return {
     source,
     channel,
@@ -217,6 +223,7 @@ function normalizeConfigObject(value: unknown, source: string, kind: 'warden' | 
     profiles,
     allowedTools,
     anthropicModel,
+    multiRunAgents,
   };
 }
 
@@ -264,6 +271,7 @@ export async function loadCliConfig(options: LoadCliConfigOptions = {}): Promise
     profiles: [],
     allowedTools: ['*'],
     anthropicModel: 'claude-haiku-5-5',
+    multiRunAgents: [],
   };
 }
 

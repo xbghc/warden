@@ -8,6 +8,7 @@ export type AgentMenuAction =
   | 'disconnect'
   | 'profiles'
   | 'allowedTools'
+  | 'multiRun'
   | 'channel'
   | 'model'
   | 'example'
@@ -79,12 +80,24 @@ export function agentMenu(state: WorkbenchState, processes: AgentProcess[]): Age
     if (configuration.status === 'configured') {
       items.push({ action: 'profiles', label: 'Agent Profiles' });
       items.push({ action: 'allowedTools', label: 'Allowed Tools' });
+      items.push({
+        action: 'multiRun',
+        label: 'Multi-Run Agents',
+        ...(state.multiRunCount ? { description: `${state.multiRunCount} configured` } : {}),
+      });
     }
     items.push({ action: 'example', label: 'Custom Agent Example' });
   }
   if (processes.length) items.push({ action: 'processes', label: 'Agent Processes', description: `${processes.length} running` });
   items.push({ action: 'channel', label: 'Agent Channel', description: state.channel === 'anthropic' ? 'Anthropic API' : 'ACP' });
-  if (state.channel === 'anthropic') items.push({ action: 'model', label: 'Model', description: state.model });
+  if (state.channel === 'anthropic') {
+    items.push({ action: 'model', label: 'Model', description: state.model });
+    items.push({
+      action: 'multiRun',
+      label: 'Multi-Run Agents',
+      ...(state.multiRunCount ? { description: `${state.multiRunCount} configured` } : {}),
+    });
+  }
   items.push({ action: 'output', label: 'Show Output' });
   return items;
 }

@@ -141,13 +141,40 @@ async function openMcp() {
 }
 
 async function handleWorkbenchPrompt(id, text) {
-  if (text === 'Hold task' || text === 'Second task') return;
+  if (text === 'Hold task' || text === 'Second task' || text.includes('VARIANT_HOLD')) return;
   if (text === 'Talk without submitting') {
     answer(id, 'Please clarify which file to change.');
     return;
   }
   const mcp = await openMcp();
   try {
+    if (text.startsWith('Multi-run greeting')) {
+      const minimal = text.includes('VARIANT_MINIMAL');
+      const current = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trim();
+      await mcp.call('add_edit', {
+        path: 'README.md',
+        old_text: current,
+        new_text: minimal ? 'Minimal Greeting' : 'Thorough Greeting',
+      });
+      if (!minimal) {
+        await mcp.call('add_file', { path: 'notes/multi.txt', content: 'Thorough extra note\n' });
+      }
+      let reply = await mcp.call('submit', { summary: minimal ? 'Minimal 1-line greeting' : 'Thorough greeting with note' });
+      while (reply.result.isError || reply.result.content[0].text.includes('Their feedback:')) {
+        const feedback = reply.result.content[0].text;
+        appendFileSync(`${journal}.submits`, `${JSON.stringify(feedback)}\n`);
+        await mcp.call('remove_edit', { id: 1 });
+        const latest = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trim();
+        await mcp.call('add_edit', {
+          path: 'README.md',
+          old_text: latest,
+          new_text: feedback.includes('Add exclamation') ? 'Minimal Greeting!' : 'Revised Greeting',
+        });
+        reply = await mcp.call('submit', { summary: 'Revised minimal greeting' });
+      }
+      answer(id, 'Finished multi-run candidate');
+      return;
+    }
     if (text === 'Rename the greeting') {
       await mcp.call('add_edit', { path: 'README.md', old_text: 'Baseline', new_text: 'Proposed' });
       await mcp.call('add_file', { path: 'notes/new.txt', content: 'New\n' });
@@ -327,7 +354,7 @@ async function handle(message) {
   }
   if (method === 'session/cancel') {
     if (turn) turn.cancelled = true;
-    if (turn?.text === 'hold' || turn?.text === 'Hold task' || turn?.text === 'Second task') {
+    if (turn?.text === 'hold' || turn?.text === 'Hold task' || turn?.text === 'Second task' || turn?.text?.includes('VARIANT_HOLD')) {
       result(turn.id, { stopReason: 'cancelled' });
       turn = undefined;
     }

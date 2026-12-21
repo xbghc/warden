@@ -209,7 +209,11 @@ checks:
   identifier named `TODO` gets no lens and a stale lens creates nothing;
 - branch isolation: tasks record the checked-out branch, checkouts are noticed automatically,
   other-branch tasks move into the **Branches** tab without offering review decisions, and
-  **Move here** (`move-task-to-branch`) moves a task to the checked-out branch.
+  **Move here** (`move-task-to-branch`) moves a task to the checked-out branch;
+- Multi-Run candidate slots: toggling Multi-Run on in the composer launches parallel candidate
+  subprocesses inside one task card, isolates each candidate's diff snapshot, rejection feedback and
+  individual **Stop**, and automatically terminates all sibling candidate subprocesses when any
+  candidate is accepted.
 
 ## Release
 

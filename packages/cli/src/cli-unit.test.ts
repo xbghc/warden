@@ -73,6 +73,10 @@ describe('CLI JSONC configuration parser', () => {
             "args": ["--acp"],
           },
         },
+        "warden.multiRunAgents": [
+          { "agent": "from-vscode", "label": "Minimal", "prompt": "Keep it short." },
+          { "agent": "from-vscode", "label": "Thorough" },
+        ],
       }`,
     );
 
@@ -80,6 +84,10 @@ describe('CLI JSONC configuration parser', () => {
     expect(fromVscode.source).toBe(vscodeSettings);
     expect(fromVscode.allowedTools).toEqual(['read', 'search*']);
     expect(resolveAcpProfile(fromVscode).id).toBe('from-vscode');
+    expect(fromVscode.multiRunAgents).toEqual([
+      { agent: 'from-vscode', label: 'Minimal', prompt: 'Keep it short.' },
+      { agent: 'from-vscode', label: 'Thorough' },
+    ]);
 
     const wardenConfig = path.join(home, '.config', 'warden', 'config.json');
     await mkdir(path.dirname(wardenConfig), { recursive: true });
@@ -115,15 +123,19 @@ describe('CLI argument parser', () => {
     const cwd = path.resolve('/workspace/app');
     expect(parseCliArgs(['Fix the retry loop'], cwd, false)).toEqual({
       cwd,
+      multi: false,
       json: false,
       color: false,
       command: { kind: 'run', prompt: 'Fix the retry loop' },
     });
 
-    expect(parseCliArgs(['run', '--channel', 'anthropic', '-m', 'claude-sonnet-4-5', '--title', 'Custom title', 'list', 'all', 'routes'], cwd, true)).toEqual({
+    expect(
+      parseCliArgs(['run', '-M', '--channel', 'anthropic', '-m', 'claude-sonnet-4-5', '--title', 'Custom title', 'list', 'all', 'routes'], cwd, true),
+    ).toEqual({
       cwd,
       channel: 'anthropic',
       model: 'claude-sonnet-4-5',
+      multi: true,
       json: false,
       color: true,
       command: { kind: 'run', prompt: 'list all routes', title: 'Custom title' },
@@ -131,6 +143,7 @@ describe('CLI argument parser', () => {
 
     expect(parseCliArgs(['-C', 'packages/sub', 'list', '--json', '--no-color'], cwd, true)).toEqual({
       cwd: path.resolve(cwd, 'packages/sub'),
+      multi: false,
       json: true,
       color: false,
       command: { kind: 'list' },

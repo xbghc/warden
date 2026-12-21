@@ -2,15 +2,27 @@ import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 import { watch } from 'node:fs';
 import type { FSWatcher } from 'node:fs';
-import { readFile, rm } from 'node:fs/promises';
+import { readFile, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
-import { PerformanceLog, TaskStore, WardenError, acpDiagnosticSecrets, acpErrorDiagnostic, checkedOut, previewEdits, readEditList } from '@warden/engine';
-import type { PerformanceSpan } from '@warden/engine';
+import {
+  PerformanceLog,
+  TaskStore,
+  WardenError,
+  acpDiagnosticSecrets,
+  acpErrorDiagnostic,
+  checkedOut,
+  composeSlotPrompt,
+  previewEdits,
+  readEditList,
+  resolveMultiRunLabels,
+} from '@warden/engine';
+import type { MultiRunSlot, PerformanceSpan } from '@warden/engine';
 import { DiagnosticLog, findTodos } from '@warden/shared';
 import type { Task } from '@warden/shared';
 import { AcpConversations } from './acp/conversations.js';
-import { AcpAgentSetup } from './acp/setup.js';
+import type { CandidateRunSnapshot, TaskCandidateSpec } from './acp/conversations.js';
+import { AcpAgentSetup, readAcpProfiles, readMultiRunAgents } from './acp/setup.js';
 import { Documents } from './documents.js';
 import type { AgentChannel, AgentProcess, WorkbenchError, WorkbenchState } from './model.js';
 import { agentMenu, agentProblem, agentRemedy, processRow } from './agent-menu.js';
@@ -23,7 +35,7 @@ import { TodoLens } from './todo-lens.js';
 type TaskTarget = string | { id: string } | { task: { id: string }; path?: string } | undefined;
 
 /** Commands that stay usable while no agent is available, so the user can fix that. */
-const agentCommands = new Set(['configureAgents', 'checkAgent', 'cancelAgentCheck', 'showOutput']);
+const agentCommands = new Set(['configureAgents', 'checkAgent', 'cancelAgentCheck', 'showOutput', 'toggleMultiRun']);
 
 function targetTaskId(target: TaskTarget): string | undefined {
   if (typeof target === 'string') return target;
@@ -50,8 +62,10 @@ export class Workbench {
   private readonly sidebar: Sidebar;
   private readonly todos = new TodoLens(() => this.ready && !!this.store);
   private readonly extensionUri: vscode.Uri;
+  private readonly workspaceState: vscode.Memento;
   private readonly errors = new Map<string, WorkbenchError>();
   private readonly contexts = new Map<string, unknown>();
+  private multiRunPreference: boolean;
   private store?: TaskStore;
   private tasks: Task[] = [];
   private branch: string | null = null;
@@ -79,6 +93,8 @@ export class Workbench {
       this.log.child({ component: 'acp.workbench' }),
     );
     this.extensionUri = context.extensionUri;
+    this.workspaceState = context.workspaceState;
+    this.multiRunPreference = context.workspaceState.get<boolean>('warden.multiRunEnabled', false);
     this.documents = new Documents(context);
     void this.documents.prune().catch((error) => this.log.write('warn', 'review.snapshots.prune.failed', { diagnostic: acpErrorDiagnostic(error) }));
     this.conversations = new AcpConversations(
@@ -96,28 +112,28 @@ export class Workbench {
       (_folder, taskId) => this.elsewhere(this.tasks.find((task) => task.id === taskId)),
     );
     this.conversations.onReviewLifecycle({
-      commentsDispatched: (folder, taskId, ids) => this.reviewComments.markSent(folder, taskId, ids),
-      submissionReady: (folder, taskId) => {
-        this.reviewComments.clearSent(folder, taskId);
-        void this.refreshOpenDiffs(folder, taskId);
+      commentsDispatched: (folder, taskId, ids, runId) => this.reviewComments.markSent(folder, taskId, ids, runId),
+      submissionReady: (folder, taskId, _submission, runId) => {
+        this.reviewComments.clearSent(folder, taskId, runId);
+        void this.refreshOpenDiffs(folder, taskId, runId);
       },
-      sessionEnded: (folder, taskId) => {
-        this.reviewComments.clearTask(folder, taskId);
-        this.documents.releaseTask(folder, taskId);
+      sessionEnded: (folder, taskId, runId) => {
+        this.reviewComments.clearTask(folder, taskId, runId);
+        this.documents.releaseTask(folder, taskId, runId);
       },
     });
     this.reviewComments = new ReviewComments(
       this.documents,
-      (folder, taskId) => this.canCommentOnTask(folder, taskId),
-      (folder, taskId, comment) => this.conversations.submitReviewComment(folder, taskId, comment),
-      (folder, taskId, commentId) => this.conversations.removeQueuedComment(folder, taskId, commentId),
+      (folder, taskId, runId) => this.canCommentOnTask(folder, taskId, runId),
+      (folder, taskId, comment, runId) => this.conversations.submitReviewComment(folder, taskId, comment, runId),
+      (folder, taskId, commentId, runId) => this.conversations.removeQueuedComment(folder, taskId, commentId, runId),
     );
     this.sidebar = new Sidebar(
       this.extensionUri,
       () => this.state(),
       () => this.isAgentSetupRequired(this.state()),
       () => this.waitingElsewhere(),
-      (task) => this.previewSummary(task),
+      (task, runId) => this.previewSummary(task, runId),
       (action) => this.handleSidebarAction(action),
       (error) => this.log.write('warn', 'workbench.webview.invalid_message', { diagnostic: acpErrorDiagnostic(error) }),
     );
@@ -160,6 +176,7 @@ export class Workbench {
       copyLocation: () => this.documents.copyLocation(),
       showOutput: () => this.output.show(true),
       configureAgents: () => this.configureAgents(),
+      toggleMultiRun: () => this.toggleMultiRun(),
       checkAgent: () => (this.conversations.configuration().status === 'configured' ? this.agentSetup.check() : this.configureAgents()),
       cancelAgentCheck: () => this.agentSetup.disconnect(),
     };
@@ -237,17 +254,26 @@ export class Workbench {
     );
   }
 
+  private configuredMultiRunSlots(): MultiRunSlot[] {
+    try {
+      return readMultiRunAgents();
+    } catch {
+      return [];
+    }
+  }
+
   private state(): WorkbenchState {
     const folder = this.store?.folder;
     // A submission of another branch's task keeps waiting, but is offered for a decision only on its branch.
     const here = new Set(this.tasks.filter((task) => onBranch(task, this.branch)).map((task) => task.id));
     const reviewing = folder
-      ? this.conversations.reviews().flatMap((row) => (row.binding.folder === folder && here.has(row.binding.taskId) ? [row.binding.taskId] : []))
+      ? [...new Set(this.conversations.reviews().flatMap((row) => (row.binding.folder === folder && here.has(row.binding.taskId) ? [row.binding.taskId] : [])))]
       : [];
     const running: string[] = [];
     const activity: Record<string, string> = {};
     const details: Record<string, string> = {};
     const queuedComments: Record<string, number> = {};
+    const candidates: Record<string, CandidateRunSnapshot[]> = {};
     for (const task of this.tasks) {
       if (!folder) continue;
       if (this.conversations.isRunning(folder, task.id)) running.push(task.id);
@@ -257,7 +283,11 @@ export class Workbench {
       if (detail) details[task.id] = detail;
       const queued = this.conversations.queuedCommentCount(folder, task.id);
       if (queued > 0) queuedComments[task.id] = queued;
+      const taskCandidates = this.conversations.candidates(folder, task.id);
+      if (taskCandidates) candidates[task.id] = taskCandidates;
     }
+    const multiRunCount = this.configuredMultiRunSlots().length;
+    const multiRunEnabled = this.multiRunPreference && multiRunCount > 0;
     return {
       folder,
       branch: this.branch,
@@ -268,11 +298,14 @@ export class Workbench {
       agentConfiguration: this.conversations.configuration(),
       agentReadiness: this.agentSetup.readiness.snapshot(),
       ready: this.ready,
+      multiRunEnabled,
+      multiRunCount,
       reviewing,
       running,
       activity,
       details,
       queuedComments,
+      ...(Object.keys(candidates).length > 0 ? { candidates } : {}),
       errors: [...this.errors.values()],
     };
   }
@@ -420,11 +453,16 @@ export class Workbench {
       await this.run('agent', () => this.configureAgents());
       return;
     }
+    if (action.type === 'toggle-multi-run') {
+      await this.run('tasks', () => this.toggleMultiRun());
+      return;
+    }
     if (!this.ready) {
       if (action.type === 'create-task') this.sidebar.post({ type: 'task-create-failed', requestId: action.requestId });
       await this.run('agent', () => this.configureAgents());
       return;
     }
+    const taskScope = (taskId: string, runId?: string) => (runId ? `task:${taskId}:${runId}` : `task:${taskId}`);
     switch (action.type) {
       case 'create-task': {
         const created = await this.run('tasks', () => this.startTaskFromPrompt(action.prompt));
@@ -432,16 +470,16 @@ export class Workbench {
         return;
       }
       case 'stop-task':
-        await this.run(`task:${action.taskId}`, () => this.stopTask(action.taskId));
+        await this.run(taskScope(action.taskId, action.runId), () => this.stopTask(action.taskId, action.runId));
         return;
       case 'accept-edits':
-        await this.run(`task:${action.taskId}`, () => this.decide(action.taskId, true));
+        await this.run(taskScope(action.taskId, action.runId), () => this.decide(action.taskId, true, undefined, action.runId));
         return;
       case 'reject-edits':
-        await this.run(`task:${action.taskId}`, () => this.decide(action.taskId, false, action.comment));
+        await this.run(taskScope(action.taskId, action.runId), () => this.decide(action.taskId, false, action.comment, action.runId));
         return;
       case 'open-diff':
-        await this.run(`task:${action.taskId}`, () => this.openDiff(action.taskId, action.path));
+        await this.run(taskScope(action.taskId, action.runId), () => this.openDiff(action.taskId, action.path, action.runId));
         return;
       case 'delete-task':
         await this.run(`task:${action.taskId}`, () => this.deleteTask(action.taskId));
@@ -480,6 +518,8 @@ export class Workbench {
         return setting('warden.acpAgents');
       case 'allowedTools':
         return setting('warden.acpAllowedTools');
+      case 'multiRun':
+        return setting('warden.multiRunAgents');
       case 'channel':
         return setting('warden.agent');
       case 'model':
@@ -513,18 +553,78 @@ export class Workbench {
     return picked?.task;
   }
 
+  private async toggleMultiRun() {
+    const slots = readMultiRunAgents();
+    if (slots.length === 0) {
+      this.multiRunPreference = false;
+      await this.workspaceState.update('warden.multiRunEnabled', false);
+      this.render();
+      await vscode.commands.executeCommand('workbench.action.openSettings', 'warden.multiRunAgents');
+      void vscode.window.showInformationMessage('Warden: add entries to warden.multiRunAgents in User settings to run multiple candidate agents per task.');
+      return;
+    }
+    this.multiRunPreference = !this.multiRunPreference;
+    await this.workspaceState.update('warden.multiRunEnabled', this.multiRunPreference);
+    this.log.write('info', 'multirun.toggled', { enabled: this.multiRunPreference, count: slots.length });
+    this.render();
+  }
+
+  private buildMultiRunSpecs(prompt: string): TaskCandidateSpec[] | undefined {
+    if (!this.multiRunPreference) return undefined;
+    const slots = readMultiRunAgents();
+    if (slots.length === 0) return undefined;
+    const profiles = slots.some((slot) => slot.agent !== 'anthropic') ? readAcpProfiles() : [];
+    const profileMap = new Map(profiles.map((profile) => [profile.id, profile]));
+    const labels = resolveMultiRunLabels(slots);
+    return slots.map((slot, index) => {
+      const runId = `run-${index + 1}`;
+      const label = labels[index]!;
+      const fullPrompt = composeSlotPrompt(prompt, slot.prompt);
+      if (slot.agent === 'anthropic') {
+        const model = slot.model ?? this.model;
+        return {
+          runId,
+          label,
+          agentLabel: `Anthropic · ${model}`,
+          ...(slot.prompt ? { promptNote: slot.prompt } : {}),
+          target: { kind: 'anthropic', model },
+          fullPrompt,
+        };
+      }
+      const profile = profileMap.get(slot.agent);
+      if (!profile) {
+        throw new Error(`Multi-Run entry #${index + 1} references unknown ACP profile "${slot.agent}". Configure it in warden.acpAgents.`);
+      }
+      return {
+        runId,
+        label,
+        agentLabel: profile.label,
+        ...(slot.prompt ? { promptNote: slot.prompt } : {}),
+        target: { kind: 'acp', profileId: profile.id },
+        fullPrompt,
+      };
+    });
+  }
+
   private async startTaskFromPrompt(rawPrompt: string): Promise<Task | undefined> {
     const prompt = rawPrompt.trim();
     if (!prompt) return undefined;
     const store = this.requireStore();
+    const specs = this.buildMultiRunSpecs(prompt);
     const title = prompt.replace(/\s+/g, ' ').slice(0, 200);
+    const allAnthropic = specs?.length && specs.every((spec) => spec.target.kind === 'anthropic');
+    const agent = allAnthropic
+      ? { kind: 'anthropic' as const, model: (specs![0]!.target as { kind: 'anthropic'; model: string }).model }
+      : !specs && this.channel === 'anthropic'
+        ? { kind: 'anthropic' as const, model: this.model }
+        : { kind: 'acp' as const };
     const task = await store.create({
       title,
-      agent: this.channel === 'anthropic' ? { kind: 'anthropic', model: this.model } : { kind: 'acp' },
+      agent,
       branch: (await checkedOut(store.folder)).branch,
     });
     await this.refresh();
-    void this.conversations.start(store.folder, task.id, prompt).catch(() => {});
+    void this.conversations.start(store.folder, task.id, prompt, specs).catch(() => {});
     return task;
   }
 
@@ -551,22 +651,29 @@ export class Workbench {
     if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('This file is outside the folder Warden works in.');
     const title = (todo.text || `${todo.marker} in ${relative}`).slice(0, 120);
     const prompt = `Propose edits that implement the ${todo.marker} comment at ${relative}:${todo.line + 1} and remove the comment:\n\n${document.lineAt(todo.line).text.trim()}${document.isDirty ? '\n\n(The file has unsaved changes; read the saved file.)' : ''}`;
+    const specs = this.buildMultiRunSpecs(prompt);
+    const allAnthropic = specs?.length && specs.every((spec) => spec.target.kind === 'anthropic');
+    const agent = allAnthropic
+      ? { kind: 'anthropic' as const, model: (specs![0]!.target as { kind: 'anthropic'; model: string }).model }
+      : !specs && this.channel === 'anthropic'
+        ? { kind: 'anthropic' as const, model: this.model }
+        : { kind: 'acp' as const };
     const task = await store.create({
       title,
-      agent: this.channel === 'anthropic' ? { kind: 'anthropic', model: this.model } : { kind: 'acp' },
+      agent,
       branch: (await checkedOut(store.folder)).branch,
     });
-    this.log.write('info', 'todo.task.created', { task: task.id, path: relative, line: todo.line + 1, unsaved: document.isDirty });
+    this.log.write('info', 'todo.task.created', { task: task.id, path: relative, line: todo.line + 1, unsaved: document.isDirty, multi: Boolean(specs) });
     await this.refresh();
-    void this.conversations.start(store.folder, task.id, prompt).catch(() => {});
+    void this.conversations.start(store.folder, task.id, prompt, specs).catch(() => {});
   }
 
-  private async stopTask(target?: TaskTarget) {
+  private async stopTask(target?: TaskTarget, runId?: string) {
     const folder = this.requireStore().folder;
-    const active = this.tasks.filter((task) => this.conversations.hasActiveSession(folder, task.id));
+    const active = this.tasks.filter((task) => this.conversations.hasActiveSession(folder, task.id, runId));
     const task = await this.pickTask(target, 'Stop which running task?', active);
-    if (!task || !this.conversations.hasActiveSession(folder, task.id)) return;
-    await this.conversations.stop(folder, task.id);
+    if (!task || !this.conversations.hasActiveSession(folder, task.id, runId)) return;
+    await this.conversations.stop(folder, task.id, runId);
   }
 
   private async renameTask(target?: TaskTarget) {
@@ -591,7 +698,13 @@ export class Workbench {
     try {
       await store.remove(task.id);
       await this.conversations.forgetTask(store.folder, task.id);
-      await rm(this.editsFile(task.id), { force: true });
+      const editsDir = path.join(store.directory, 'edits');
+      const entries = await readdir(editsDir).catch(() => [] as string[]);
+      await Promise.all(
+        entries
+          .filter((name) => name === `${task.id}.json` || (name.startsWith(`${task.id}.run-`) && name.endsWith('.json')))
+          .map((name) => rm(path.join(editsDir, name), { force: true })),
+      );
     } finally {
       release();
     }
@@ -625,35 +738,36 @@ export class Workbench {
     this.log.write('info', 'task.branch.moved', { task: task.id, from: task.branch, to: branch });
   }
 
-  private editsFile(taskId: string) {
-    return path.join(this.requireStore().directory, 'edits', `${taskId}.json`);
+  private editsFile(taskId: string, runId?: string) {
+    const store = this.requireStore();
+    return this.conversations.editsFile(store.folder, taskId, runId) ?? path.join(store.directory, 'edits', `${taskId}.json`);
   }
 
-  private async preview(task: Task) {
-    const list = await readEditList(this.editsFile(task.id));
+  private async preview(task: Task, runId?: string) {
+    const list = await readEditList(this.editsFile(task.id, runId));
     return list ? previewEdits(this.requireStore().folder, list) : { files: [], failures: [] };
   }
 
-  private async previewSummary(task: Task): Promise<TaskPreviewSummary> {
+  private async previewSummary(task: Task, runId?: string): Promise<TaskPreviewSummary> {
     try {
-      const preview = await this.preview(task);
+      const preview = await this.preview(task, runId);
       return {
         notices: preview.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`),
         files: preview.files.map((file) => ({ path: file.path, create: file.original === undefined })),
       };
     } catch (error) {
-      this.log.write('error', 'edits.preview.failed', { task: task.id, diagnostic: acpErrorDiagnostic(error) });
+      this.log.write('error', 'edits.preview.failed', { task: task.id, ...(runId ? { run: runId } : {}), diagnostic: acpErrorDiagnostic(error) });
       return { notices: [error instanceof Error ? error.message : String(error)], files: [] };
     }
   }
 
-  private canCommentOnTask(folder: string, taskId: string): boolean {
+  private canCommentOnTask(folder: string, taskId: string, runId?: string): boolean {
     if (this.store?.folder !== folder) return false;
     const task = this.tasks.find((row) => row.id === taskId);
-    return !!task && onBranch(task, this.branch) && this.conversations.hasActiveSession(folder, taskId);
+    return !!task && onBranch(task, this.branch) && this.conversations.hasActiveSession(folder, taskId, runId);
   }
 
-  private async refreshOpenDiffs(folder: string, taskId: string) {
+  private async refreshOpenDiffs(folder: string, taskId: string, runId?: string) {
     if (this.store?.folder !== folder) return;
     const task = this.tasks.find((row) => row.id === taskId) ?? {
       id: taskId,
@@ -663,7 +777,7 @@ export class Workbench {
       status: 'open' as const,
       branch: this.branch,
     };
-    const preview = await this.preview(task).catch(() => undefined);
+    const preview = await this.preview(task, runId).catch(() => undefined);
     if (!preview) return;
     const proposedByPath = new Map<string, string>();
     for (const file of preview.files) {
@@ -674,10 +788,15 @@ export class Workbench {
       if (!proposedByPath.has(file.path) && file.original !== undefined) fallbackByPath.set(file.path, file.original);
     }
     // Also read disk for any open snapshot whose edits were removed altogether in the revised submission.
-    await this.documents.refreshTask(folder, taskId, (relativePath, side) => {
-      if (side === 'base') return '';
-      return proposedByPath.get(relativePath) ?? fallbackByPath.get(relativePath);
-    });
+    await this.documents.refreshTask(
+      folder,
+      taskId,
+      (relativePath, side) => {
+        if (side === 'base') return '';
+        return proposedByPath.get(relativePath) ?? fallbackByPath.get(relativePath);
+      },
+      runId,
+    );
     // If an open snapshot belonged to a file that now has zero records in the edit list, sync it to the current file on disk.
     const untouchedPaths = new Set<string>();
     for (const group of vscode.window.tabGroups.all) {
@@ -686,7 +805,13 @@ export class Workbench {
         const uris = input instanceof vscode.TabInputTextDiff ? [input.modified] : input instanceof vscode.TabInputText ? [input.uri] : [];
         for (const uri of uris) {
           const snap = uri.scheme === 'warden-review' ? this.documents.peek(uri) : undefined;
-          if (snap?.folder === folder && snap.taskId === taskId && snap.side === 'proposed' && !proposedByPath.has(snap.path)) {
+          if (
+            snap?.folder === folder &&
+            snap.taskId === taskId &&
+            (runId === undefined || (snap.runId ?? 'run-1') === runId) &&
+            snap.side === 'proposed' &&
+            !proposedByPath.has(snap.path)
+          ) {
             untouchedPaths.add(snap.path);
           }
         }
@@ -700,34 +825,58 @@ export class Workbench {
           diskContents.set(rel, text);
         }),
       );
-      await this.documents.refreshTask(folder, taskId, (relativePath, side) => (side === 'proposed' ? diskContents.get(relativePath) : undefined));
+      await this.documents.refreshTask(folder, taskId, (relativePath, side) => (side === 'proposed' ? diskContents.get(relativePath) : undefined), runId);
     }
   }
 
   /** Left is the user's file as it is now; right is a read-only snapshot of what accepting would write. */
-  private async openDiff(target?: TaskTarget, explicitPath?: string) {
+  private async openDiff(target?: TaskTarget, explicitPath?: string, runId?: string) {
     const folder = this.requireStore().folder;
     const id = targetTaskId(target);
     const filePath = explicitPath ?? (target && typeof target === 'object' && 'path' in target ? target.path : undefined);
     const task = id ? this.tasks.find((row) => row.id === id) : undefined;
     if (!task || !filePath) return;
-    const file = (await this.preview(task)).files.find((row) => row.path === filePath);
+    const effectiveRunId = runId ?? this.conversations.review(folder, task.id)?.runId ?? 'run-1';
+    const candLabel = this.conversations.candidates(folder, task.id)?.find((cand) => cand.runId === effectiveRunId)?.label;
+    const file = (await this.preview(task, effectiveRunId)).files.find((row) => row.path === filePath);
     if (!file) throw new Error('This file is no longer part of the submitted edits.');
     if (file.proposed === undefined)
       throw new Error('These edits no longer match your files. Reject them so the agent can redo them against the current content.');
     const name = path.posix.basename(file.path);
     const left =
-      file.original === undefined ? await this.documents.add(name, '', file.path, { folder, taskId: task.id, side: 'base' }) : vscode.Uri.file(file.absolute);
-    const right = await this.documents.add(name, file.proposed, file.path, { folder, taskId: task.id, side: 'proposed' });
-    await vscode.commands.executeCommand('vscode.diff', left, right, `${file.path} (${task.title})`, { preview: true });
+      file.original === undefined
+        ? await this.documents.add(name, '', file.path, { folder, taskId: task.id, runId: effectiveRunId, side: 'base' })
+        : vscode.Uri.file(file.absolute);
+    const right = await this.documents.add(name, file.proposed, file.path, { folder, taskId: task.id, runId: effectiveRunId, side: 'proposed' });
+    const diffTitle = candLabel ? `${file.path} (${task.title} · ${candLabel})` : `${file.path} (${task.title})`;
+    await vscode.commands.executeCommand('vscode.diff', left, right, diffTitle, { preview: true });
   }
 
-  private async decide(target: TaskTarget, accept: boolean, inlineComment?: string) {
+  private async decide(target: TaskTarget, accept: boolean, inlineComment?: string, runId?: string) {
     const folder = this.requireStore().folder;
-    const waiting = this.tasks.filter((task) => this.conversations.review(folder, task.id));
+    const waiting = this.tasks.filter((task) => this.conversations.review(folder, task.id, runId));
     const task = await this.pickTask(target, accept ? 'Accept the edits of which task?' : 'Reject the edits of which task?', waiting);
-    const review = task && this.conversations.review(folder, task.id);
-    if (!task || !review) throw new Error('No submitted edits are waiting for a decision.');
+    if (!task) throw new Error('No submitted edits are waiting for a decision.');
+
+    let chosenRunId = runId;
+    if (!chosenRunId) {
+      const taskReviews = this.conversations.reviews().filter((row) => row.binding.folder === folder && row.binding.taskId === task.id);
+      if (taskReviews.length > 1) {
+        const picked = await vscode.window.showQuickPick(
+          taskReviews.map((row) => ({
+            label: row.label,
+            description: row.submission.summary || undefined,
+            runId: row.runId,
+          })),
+          { placeHolder: accept ? `Accept which candidate for “${task.title}”?` : `Reject which candidate for “${task.title}”?` },
+        );
+        if (!picked) return;
+        chosenRunId = picked.runId;
+      }
+    }
+
+    const review = this.conversations.review(folder, task.id, chosenRunId);
+    if (!review) throw new Error('No submitted edits are waiting for a decision.');
     // Read the branch now: a checkout may be newer than the last refresh.
     this.observe(await checkedOut(folder));
     const blocked = this.elsewhere(task);
@@ -742,16 +891,16 @@ export class Workbench {
               ignoreFocusOut: true,
             });
       if (comment === undefined) return;
-      this.log.write('info', 'review.rejected', { task: task.id, submission: review.submission.id, commented: !!comment.trim() });
+      this.log.write('info', 'review.rejected', { task: task.id, run: review.runId, submission: review.submission.id, commented: !!comment.trim() });
       review.decide({ decision: 'reject', comment: comment.trim() });
       return;
     }
-    const preview = await this.preview(task);
+    const preview = await this.preview(task, review.runId);
     // Applying writes the saved file; an unsaved editor would then conflict with what was just reviewed.
     const targets = new Set(preview.files.map((file) => file.absolute));
     const dirty = vscode.workspace.textDocuments.filter((doc) => doc.isDirty && doc.uri.scheme === 'file' && targets.has(doc.uri.fsPath));
     if (dirty.length) throw new Error(`Save or revert ${dirty.map((doc) => path.basename(doc.uri.fsPath)).join(', ')} before accepting.`);
-    this.log.write('info', 'review.accepted', { task: task.id, submission: review.submission.id, stale: preview.failures.length });
+    this.log.write('info', 'review.accepted', { task: task.id, run: review.runId, submission: review.submission.id, stale: preview.failures.length });
     review.decide({ decision: 'accept' });
     if (preview.failures.length)
       void vscode.window.showWarningMessage(

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { parseAcpProfiles, parseAllowedTools } from '@warden/engine';
+import { composeSlotPrompt, parseAcpProfiles, parseAllowedTools, parseMultiRunAgents, resolveMultiRunLabels } from '@warden/engine';
 
 const profile = { label: 'Local agent', command: '/path/to/agent' };
 const named = (options: Record<string, unknown>) => ({ 'local-agent': options });
@@ -128,5 +128,42 @@ describe('ACP executable profiles', () => {
     ['NUL in environment value', named({ ...profile, env: { AGENT_FLAG: 'a\0b' } })],
   ])('rejects malformed profiles: %s', (_name, input) => {
     expect(() => parseAcpProfiles(input)).toThrow();
+  });
+
+  it('parses multiRunAgents entries, derives unique candidate labels and composes per-slot prompts', () => {
+    expect(parseMultiRunAgents(undefined)).toEqual([]);
+    const slots = parseMultiRunAgents([
+      { agent: 'claude', prompt: '  Keep the diff minimal.  ' },
+      { agent: 'claude', prompt: 'Add thorough edge-case handling.' },
+      { agent: 'codex', label: 'Codex Fast' },
+      { agent: 'anthropic', model: 'claude-sonnet-4-6' },
+    ]);
+    expect(slots).toEqual([
+      { agent: 'claude', prompt: 'Keep the diff minimal.' },
+      { agent: 'claude', prompt: 'Add thorough edge-case handling.' },
+      { agent: 'codex', label: 'Codex Fast' },
+      { agent: 'anthropic', model: 'claude-sonnet-4-6' },
+    ]);
+    expect(resolveMultiRunLabels(slots)).toEqual(['claude #1', 'claude #2', 'Codex Fast', 'claude-sonnet-4-6']);
+    expect(composeSlotPrompt('Fix retry bug', undefined)).toBe('Fix retry bug');
+    expect(composeSlotPrompt('Fix retry bug', '  No new dependencies.  ')).toBe(
+      'Fix retry bug\n\nAdditional instructions for this implementation:\nNo new dependencies.',
+    );
+
+    for (const invalid of [
+      null,
+      {},
+      [null],
+      [{}],
+      [{ agent: '   ' }],
+      [{ agent: 'bad\nagent' }],
+      [{ agent: 'claude', model: 'not-allowed-on-acp' }],
+      [{ agent: 'claude', extra: true }],
+      [{ agent: 'claude', label: '' }],
+      [{ agent: 'claude', prompt: 'a\0b' }],
+      Array.from({ length: 9 }, () => ({ agent: 'claude' })),
+    ]) {
+      expect(() => parseMultiRunAgents(invalid)).toThrow();
+    }
   });
 });

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 export interface SnapshotMeta {
   folder: string;
   taskId: string;
+  runId?: string;
   side: 'base' | 'proposed';
 }
 
@@ -12,6 +13,7 @@ export interface Snapshot {
   path: string;
   folder?: string;
   taskId?: string;
+  runId?: string;
   side?: 'base' | 'proposed';
 }
 
@@ -29,7 +31,7 @@ export class Documents implements vscode.TextDocumentContentProvider, vscode.Dis
   }
 
   private slotKey(meta: SnapshotMeta, relativePath: string) {
-    return JSON.stringify([meta.folder, meta.taskId, meta.side, relativePath]);
+    return JSON.stringify([meta.folder, meta.taskId, meta.runId ?? 'run-1', meta.side, relativePath]);
   }
 
   private key(uri: vscode.Uri) {
@@ -71,24 +73,26 @@ export class Documents implements vscode.TextDocumentContentProvider, vscode.Dis
   }
 
   async add(name: string, content: string, relativePath: string, meta?: SnapshotMeta) {
-    const existing = meta ? this.slots.get(this.slotKey(meta, relativePath)) : undefined;
+    const normalized = meta ? { ...meta, runId: meta.runId ?? 'run-1' } : undefined;
+    const existing = normalized ? this.slots.get(this.slotKey(normalized, relativePath)) : undefined;
     const key = existing?.key ?? randomUUID();
     const uri = existing?.uri ?? vscode.Uri.from({ scheme: 'warden-review', path: `/${key}/${name}` });
     const previous = this.contents.get(key)?.content;
-    const snapshot: Snapshot = meta ? { content, path: relativePath, ...meta } : { content, path: relativePath };
+    const snapshot: Snapshot = normalized ? { content, path: relativePath, ...normalized } : { content, path: relativePath };
     await vscode.workspace.fs.createDirectory(this.directory());
     await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(this.directory(), `${key}.json`), Buffer.from(JSON.stringify(snapshot)));
     this.contents.set(key, snapshot);
-    if (meta) this.slots.set(this.slotKey(meta, relativePath), { key, uri, meta, path: relativePath });
+    if (normalized) this.slots.set(this.slotKey(normalized, relativePath), { key, uri, meta: normalized, path: relativePath });
     if (existing && previous !== content) this.didChange.fire(uri);
     return uri;
   }
 
-  /** Refreshes open proposed-file snapshots in place when an active task submits a revised edit list. */
-  async refreshTask(folder: string, taskId: string, resolveContent: (relativePath: string, side: 'base' | 'proposed') => string | undefined) {
+  /** Refreshes open proposed-file snapshots in place when an active candidate run submits a revised edit list. */
+  async refreshTask(folder: string, taskId: string, resolveContent: (relativePath: string, side: 'base' | 'proposed') => string | undefined, runId?: string) {
     await Promise.all(
       [...this.slots.values()].map(async ({ key, uri, meta, path: relativePath }) => {
         if (meta.folder !== folder || meta.taskId !== taskId) return;
+        if (runId !== undefined && (meta.runId ?? 'run-1') !== runId) return;
         const next = resolveContent(relativePath, meta.side);
         if (next === undefined) return;
         const current = this.contents.get(key);
@@ -101,10 +105,12 @@ export class Documents implements vscode.TextDocumentContentProvider, vscode.Dis
     );
   }
 
-  /** Freezes snapshots of a finished task so later runs or edits do not mutate closed review tabs. */
-  releaseTask(folder: string, taskId: string) {
+  /** Freezes snapshots of a finished run or task so later runs or edits do not mutate closed review tabs. */
+  releaseTask(folder: string, taskId: string, runId?: string) {
     for (const [slot, entry] of this.slots) {
-      if (entry.meta.folder === folder && entry.meta.taskId === taskId) this.slots.delete(slot);
+      if (entry.meta.folder !== folder || entry.meta.taskId !== taskId) continue;
+      if (runId !== undefined && (entry.meta.runId ?? 'run-1') !== runId) continue;
+      this.slots.delete(slot);
     }
   }
 

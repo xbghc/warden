@@ -1,4 +1,73 @@
-import type { AcpProfile } from './contracts.js';
+import type { AcpProfile, MultiRunSlot } from './contracts.js';
+
+export const MAX_MULTI_RUN_AGENTS = 8;
+
+export function parseMultiRunAgents(value: unknown, field = 'warden.multiRunAgents'): MultiRunSlot[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_MULTI_RUN_AGENTS) {
+    throw new Error(`${field} must be an array of at most ${MAX_MULTI_RUN_AGENTS} entries.`);
+  }
+  const allowedKeys = new Set(['agent', 'label', 'prompt', 'model']);
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: Identifiers appear in UI labels and diagnostic logs.
+  const singleLine = (v: unknown, max: number) => typeof v === 'string' && !!v.trim() && v.length <= max && !/[\x00-\x1f\x7f]/.test(v);
+
+  return value.map((entry, index) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`${field}[${index}] must be an object with an "agent" field.`);
+    }
+    const raw = entry as Record<string, unknown>;
+    const unsupported = Object.keys(raw).filter((key) => !allowedKeys.has(key));
+    if (unsupported.length > 0) {
+      throw new Error(`Unsupported ${field}[${index}] fields: ${unsupported.join(', ')}. Use agent, label, prompt and model.`);
+    }
+    if (!singleLine(raw.agent, 100)) {
+      throw new Error(`${field}[${index}].agent must be a nonempty agent name of at most 100 characters without control characters.`);
+    }
+    const agent = (raw.agent as string).trim();
+    if (raw.label !== undefined && !singleLine(raw.label, 80)) {
+      throw new Error(`${field}[${index}].label must be a nonempty single-line string of at most 80 characters.`);
+    }
+    if (raw.prompt !== undefined && (typeof raw.prompt !== 'string' || raw.prompt.length > 20_000 || raw.prompt.includes('\0'))) {
+      throw new Error(`${field}[${index}].prompt must be a string of at most 20,000 characters without NUL bytes.`);
+    }
+    if (raw.model !== undefined) {
+      if (agent !== 'anthropic') {
+        throw new Error(`${field}[${index}].model is only supported when agent is "anthropic"; configure ACP models on the profile in warden.acpAgents.`);
+      }
+      if (!singleLine(raw.model, 200)) {
+        throw new Error(`${field}[${index}].model must be a nonempty model ID of at most 200 characters.`);
+      }
+    }
+    const label = typeof raw.label === 'string' ? raw.label.trim() : undefined;
+    const prompt = typeof raw.prompt === 'string' && raw.prompt.trim() ? raw.prompt.trim() : undefined;
+    const model = typeof raw.model === 'string' ? raw.model.trim() : undefined;
+    return {
+      agent,
+      ...(label ? { label } : {}),
+      ...(prompt ? { prompt } : {}),
+      ...(model ? { model } : {}),
+    };
+  });
+}
+
+export function resolveMultiRunLabels(slots: readonly MultiRunSlot[]): string[] {
+  const bases = slots.map((slot) => slot.label ?? (slot.agent === 'anthropic' ? (slot.model ?? 'anthropic') : slot.agent));
+  const counts = new Map<string, number>();
+  for (const base of bases) counts.set(base, (counts.get(base) ?? 0) + 1);
+  const seen = new Map<string, number>();
+  return bases.map((base) => {
+    if ((counts.get(base) ?? 0) <= 1) return base;
+    const index = (seen.get(base) ?? 0) + 1;
+    seen.set(base, index);
+    return `${base} #${index}`;
+  });
+}
+
+export function composeSlotPrompt(taskPrompt: string, slotPrompt?: string): string {
+  const extra = slotPrompt?.trim();
+  if (!extra) return taskPrompt;
+  return `${taskPrompt}\n\nAdditional instructions for this implementation:\n${extra}`;
+}
 
 export function parseAllowedTools(value: unknown, field = 'warden.acpAllowedTools'): string[] {
   if (!Array.isArray(value) || value.length > 200) throw new Error(`${field} must be an array of at most 200 tool names or kinds.`);

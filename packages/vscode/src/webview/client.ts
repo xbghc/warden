@@ -2,6 +2,7 @@ import {
   cardsForTab,
   computeWorkbenchTabCounts,
   type WorkbenchBranchGroup,
+  type WorkbenchCandidateCard,
   type WorkbenchClientMessage,
   type WorkbenchHostMessage,
   type WorkbenchTab,
@@ -30,6 +31,7 @@ const SVG = {
   chevRight: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m6 4 4 4-4 4"/></svg>`,
   trash: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3 4.5h10M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5"/></svg>`,
   edit: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M11.5 2.5a1.4 1.4 0 0 1 2 2L5.5 12.5 2.5 13.5l1-3z"/></svg>`,
+  layers: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"><path d="M8 2.2 14 5.3 8 8.4 2 5.3 8 2.2Z"/><path d="m2 8.2 6 3.1 6-3.1"/><path d="m2 11.1 6 3.1 6-3.1"/></svg>`,
 } as const;
 
 const TABS: readonly { id: WorkbenchTab; label: string; emptyText: string }[] = [
@@ -82,8 +84,9 @@ function extensionBadge(filePath: string): string {
 let currentState: WorkbenchViewModel = { mode: 'loading', branch: null, cards: [], applied: [], branches: [] };
 let activeTab: WorkbenchTab = 'active';
 let pendingCreateId: string | undefined;
-let openRejectTaskId: string | undefined;
+let openRejectKey: string | undefined;
 const rejectDrafts = new Map<string, string>();
+const userSelectedCandidate = new Map<string, string>();
 const collapsedBranches = new Set<string>();
 let nextRequest = 0;
 
@@ -100,17 +103,22 @@ setupButton.type = 'button';
 setupButton.addEventListener('click', () => post({ type: 'configure-acp' }));
 setupCard.append(setupText, setupButton);
 
-// Ready view: compact top composer + segmented status tabs + filtered panel
+// Ready view: compact top composer (with Option A Multi-Run icon toggle) + segmented status tabs + filtered panel
 const composerCard = el('div', 'composer-card hidden');
 const composerInput = el('textarea', 'composer-input');
 composerInput.rows = 1;
 composerInput.setAttribute('aria-label', 'New task description');
+const composerMultiRun = el('button', 'composer-multirun');
+composerMultiRun.type = 'button';
+const composerMultiRunCount = el('span', 'composer-multirun__count hidden');
+composerMultiRun.append(iconSpan('layers'), composerMultiRunCount);
+composerMultiRun.addEventListener('click', () => post({ type: 'toggle-multi-run' }));
 const composerSend = el('button', 'composer-send');
 composerSend.type = 'button';
 composerSend.title = 'Start Task (Enter)';
 composerSend.setAttribute('aria-label', 'Start Task');
 composerSend.append(iconSpan('send'));
-composerCard.append(composerInput, composerSend);
+composerCard.append(composerInput, composerMultiRun, composerSend);
 
 const tabStrip = el('div', 'tab-strip hidden');
 tabStrip.setAttribute('role', 'tablist');
@@ -164,6 +172,7 @@ root.replaceChildren(container);
 
 function syncComposerControls() {
   composerInput.disabled = !!pendingCreateId;
+  composerMultiRun.disabled = !!pendingCreateId;
   composerSend.disabled = !!pendingCreateId || !composerInput.value.trim();
 }
 
@@ -218,6 +227,228 @@ function hoverButtons(taskId: string): HTMLElement {
   return wrap;
 }
 
+function rejectKeyFor(taskId: string, runId?: string): string {
+  return runId ? `${taskId}:${runId}` : taskId;
+}
+
+function pickActiveCandidate(card: WorkbenchTaskCard): WorkbenchCandidateCard {
+  const candidates = card.candidates!;
+  const explicit = userSelectedCandidate.get(card.id);
+  if (explicit) {
+    const found = candidates.find((cand) => cand.runId === explicit);
+    if (found) return found;
+  }
+  return candidates.find((cand) => cand.status === 'review') ?? candidates.find((cand) => cand.status === 'running') ?? candidates[0]!;
+}
+
+function appendRejectOrActions(
+  containerNode: HTMLElement,
+  taskId: string,
+  runId: string | undefined,
+  acceptLabel: string,
+  rejectPlaceholder: string,
+  rejectHint?: string,
+  preservedRejectInput?: HTMLTextAreaElement,
+) {
+  const key = rejectKeyFor(taskId, runId);
+  if (openRejectKey === key) {
+    const box = el('div', 'reject-box');
+    const input = preservedRejectInput ?? el('textarea', 'reject-input');
+    if (!preservedRejectInput) {
+      input.placeholder = rejectPlaceholder;
+      input.value = rejectDrafts.get(key) ?? '';
+      input.addEventListener('input', () => rejectDrafts.set(key, input.value));
+      input.addEventListener('keydown', (event) => {
+        if (event.isComposing) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          openRejectKey = undefined;
+          render();
+        } else if (event.key === 'Enter' && (!event.shiftKey || event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          const comment = input.value.trim();
+          openRejectKey = undefined;
+          rejectDrafts.delete(key);
+          post({ type: 'reject-edits', taskId, comment, ...(runId ? { runId } : {}) });
+          render();
+        }
+      });
+    }
+    const footer = el('div', 'reject-box__footer');
+    if (rejectHint) {
+      footer.append(el('span', 'reject-box__hint', rejectHint));
+    }
+    const cancel = el('button', 'btn btn--secondary', 'Cancel');
+    cancel.type = 'button';
+    cancel.addEventListener('click', () => {
+      openRejectKey = undefined;
+      render();
+    });
+    const send = el('button', 'btn btn--primary', 'Send Feedback');
+    send.type = 'button';
+    send.addEventListener('click', () => {
+      const comment = input.value.trim();
+      openRejectKey = undefined;
+      rejectDrafts.delete(key);
+      post({ type: 'reject-edits', taskId, comment, ...(runId ? { runId } : {}) });
+      render();
+    });
+    footer.append(cancel, send);
+    box.append(input, footer);
+    containerNode.append(box);
+  } else {
+    const actions = el('div', 'card__actions');
+    const accept = el('button', 'btn btn--primary');
+    accept.type = 'button';
+    accept.append(iconSpan('check'), document.createTextNode(acceptLabel));
+    accept.addEventListener('click', () => post({ type: 'accept-edits', taskId, ...(runId ? { runId } : {}) }));
+
+    const reject = el('button', 'btn btn--secondary', 'Reject…');
+    reject.type = 'button';
+    if (rejectHint) reject.title = rejectHint;
+    reject.addEventListener('click', () => {
+      openRejectKey = key;
+      render();
+      cardsList.querySelector<HTMLTextAreaElement>(`[data-task-id="${CSS.escape(taskId)}"] .reject-input`)?.focus();
+    });
+    actions.append(accept, reject);
+    containerNode.append(actions);
+  }
+}
+
+function appendFileList(containerNode: HTMLElement, taskId: string, files: readonly { path: string; create: boolean }[], runId?: string) {
+  if (files.length === 0) return;
+  const filesBox = el('div', 'card__files');
+  for (const file of files) {
+    const row = el('button', 'file-row');
+    row.type = 'button';
+    row.title = `View diff: ${file.path}`;
+    const badge = el('span', 'ext-badge', extensionBadge(file.path));
+    const filePath = el('span', 'file-row__path', file.path);
+    const tag = el('span', `file-tag ${file.create ? 'file-tag--new' : 'file-tag--edited'}`, file.create ? 'New' : 'Edited');
+    row.append(badge, filePath, tag);
+    row.addEventListener('click', () => post({ type: 'open-diff', taskId, path: file.path, ...(runId ? { runId } : {}) }));
+    filesBox.append(row);
+  }
+  containerNode.append(filesBox);
+}
+
+function buildMultiRunCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLTextAreaElement): HTMLElement {
+  const article = el('article', `card card--${card.status}`);
+  article.dataset.taskId = card.id;
+  article.tabIndex = 0;
+
+  const selected = pickActiveCandidate(card);
+
+  const top = el('div', 'card__top');
+  if (card.status === 'review') {
+    const pill = el('span', 'review-pill');
+    pill.append(iconSpan('pr'), document.createTextNode(card.statusLabel));
+    top.append(pill);
+  } else if (card.status === 'running' || card.status === 'stopping') {
+    const pill = el('span', 'running-pill');
+    pill.append(iconSpan('spinner', 'icon--accent spin'), document.createTextNode(card.statusLabel));
+    top.append(pill);
+  } else {
+    const warningState = card.status === 'no_submission' || card.status === 'failed';
+    const left = el('span', 'ended-head__left');
+    left.append(iconSpan(warningState ? 'warn' : 'slash', warningState ? 'icon--warn' : ''));
+    left.append(el('strong', warningState ? 'ended-status ended-status--warn' : 'ended-status', card.statusLabel));
+    top.append(left);
+  }
+
+  const metaRight = el('span', 'card__meta-right');
+  if (card.canStop) {
+    const stopAll = el('button', 'stop-pill');
+    stopAll.type = 'button';
+    stopAll.title = 'Stop all running candidates';
+    stopAll.append(iconSpan('stop'), document.createTextNode('Stop All'));
+    stopAll.addEventListener('click', () => post({ type: 'stop-task', taskId: card.id }));
+    metaRight.append(stopAll);
+  } else if (selected.status === 'review') {
+    const countLabel = `${selected.files.length} ${selected.files.length === 1 ? 'file' : 'files'}`;
+    metaRight.append(el('span', undefined, countLabel));
+  }
+  metaRight.append(hoverButtons(card.id));
+  top.append(metaRight);
+
+  const title = el('div', 'card__title', card.title);
+  article.append(top, title);
+
+  const strip = el('div', 'candidate-strip');
+  strip.setAttribute('role', 'tablist');
+  strip.setAttribute('aria-label', 'Candidate implementations');
+  for (const cand of card.candidates!) {
+    const isActive = cand.runId === selected.runId;
+    const btn = el('button', `cand-tab${isActive ? ' cand-tab--active' : ''}`);
+    btn.type = 'button';
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', String(isActive));
+    const dotClass =
+      cand.status === 'review'
+        ? 'cand-dot cand-dot--ready'
+        : cand.status === 'running' || cand.status === 'stopping'
+          ? 'cand-dot cand-dot--running'
+          : cand.status === 'failed' || cand.status === 'no_submission'
+            ? 'cand-dot cand-dot--warn'
+            : 'cand-dot cand-dot--muted';
+    const dot = el('span', dotClass);
+    dot.setAttribute('aria-hidden', 'true');
+    const lbl = el('span', 'cand-tab__label', cand.label);
+    btn.append(dot, lbl);
+    btn.title = `${cand.label} (${cand.agentLabel}) — ${cand.statusLabel}`;
+    btn.addEventListener('click', () => {
+      userSelectedCandidate.set(card.id, cand.runId);
+      render();
+    });
+    strip.append(btn);
+  }
+  article.append(strip);
+
+  const slotMetaText = selected.promptNote ? `${selected.agentLabel} · “${selected.promptNote}”` : selected.agentLabel;
+  const slotMeta = el('div', 'slot-meta', slotMetaText);
+  slotMeta.title = selected.promptNote ? `Agent: ${selected.agentLabel}\nPrompt: ${selected.promptNote}` : `Agent: ${selected.agentLabel}`;
+  article.append(slotMeta);
+
+  if (selected.status === 'review') {
+    if (selected.summary) article.append(el('div', 'card__summary', selected.summary));
+    for (const notice of selected.notices) article.append(el('div', 'card__notice', notice));
+    appendFileList(article, card.id, selected.files, selected.runId);
+    appendRejectOrActions(
+      article,
+      card.id,
+      selected.runId,
+      `Accept ${selected.label}`,
+      `Tell ${selected.label} what to change…`,
+      `Only replies to ${selected.label}`,
+      preservedRejectInput,
+    );
+  } else if (selected.status === 'running' || selected.status === 'stopping') {
+    const runBox = el('div', 'cand-running');
+    const left = el('div', 'cand-running__left');
+    left.append(iconSpan('spinner', 'icon--accent spin'), el('span', 'cand-running__text', selected.statusLabel));
+    const stopOne = el('button', 'stop-pill');
+    stopOne.type = 'button';
+    stopOne.disabled = !selected.canStop;
+    stopOne.title = `Stop ${selected.label}`;
+    stopOne.append(iconSpan('stop'), document.createTextNode(selected.canStop ? 'Stop' : 'Stopping'));
+    stopOne.addEventListener('click', () => post({ type: 'stop-task', taskId: card.id, runId: selected.runId }));
+    runBox.append(left, stopOne);
+    article.append(runBox);
+    for (const notice of selected.notices) article.append(el('div', 'card__notice', notice));
+  } else {
+    const warningState = selected.status === 'no_submission' || selected.status === 'failed';
+    const body = el('div', 'card__summary');
+    body.append(el('strong', warningState ? 'ended-status ended-status--warn' : 'ended-status', selected.statusLabel));
+    if (selected.summary && selected.summary !== selected.statusLabel) {
+      body.append(document.createTextNode(` — ${selected.summary}`));
+    }
+    article.append(body);
+  }
+
+  return article;
+}
+
 function buildReviewCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLTextAreaElement): HTMLElement {
   const article = el('article', 'card card--review');
   article.dataset.taskId = card.id;
@@ -236,81 +467,8 @@ function buildReviewCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLTex
   if (card.summary) article.append(el('div', 'card__summary', card.summary));
   for (const notice of card.notices) article.append(el('div', 'card__notice', notice));
 
-  if (card.files.length > 0) {
-    const filesBox = el('div', 'card__files');
-    for (const file of card.files) {
-      const row = el('button', 'file-row');
-      row.type = 'button';
-      row.title = `View diff: ${file.path}`;
-      const badge = el('span', 'ext-badge', extensionBadge(file.path));
-      const filePath = el('span', 'file-row__path', file.path);
-      const tag = el('span', `file-tag ${file.create ? 'file-tag--new' : 'file-tag--edited'}`, file.create ? 'New' : 'Edited');
-      row.append(badge, filePath, tag);
-      row.addEventListener('click', () => post({ type: 'open-diff', taskId: card.id, path: file.path }));
-      filesBox.append(row);
-    }
-    article.append(filesBox);
-  }
-
-  if (openRejectTaskId === card.id) {
-    const box = el('div', 'reject-box');
-    const input = preservedRejectInput ?? el('textarea', 'reject-input');
-    if (!preservedRejectInput) {
-      input.placeholder = 'Tell the agent what to change…';
-      input.value = rejectDrafts.get(card.id) ?? '';
-      input.addEventListener('input', () => rejectDrafts.set(card.id, input.value));
-      input.addEventListener('keydown', (event) => {
-        if (event.isComposing) return;
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          openRejectTaskId = undefined;
-          render();
-        } else if (event.key === 'Enter' && (!event.shiftKey || event.metaKey || event.ctrlKey)) {
-          event.preventDefault();
-          const comment = input.value.trim();
-          openRejectTaskId = undefined;
-          rejectDrafts.delete(card.id);
-          post({ type: 'reject-edits', taskId: card.id, comment });
-          render();
-        }
-      });
-    }
-    const footer = el('div', 'reject-box__footer');
-    const cancel = el('button', 'btn btn--secondary', 'Cancel');
-    cancel.type = 'button';
-    cancel.addEventListener('click', () => {
-      openRejectTaskId = undefined;
-      render();
-    });
-    const send = el('button', 'btn btn--primary', 'Send Feedback');
-    send.type = 'button';
-    send.addEventListener('click', () => {
-      const comment = input.value.trim();
-      openRejectTaskId = undefined;
-      rejectDrafts.delete(card.id);
-      post({ type: 'reject-edits', taskId: card.id, comment });
-      render();
-    });
-    footer.append(cancel, send);
-    box.append(input, footer);
-    article.append(box);
-  } else {
-    const actions = el('div', 'card__actions');
-    const accept = el('button', 'btn btn--primary');
-    accept.type = 'button';
-    accept.append(iconSpan('check'), document.createTextNode('Accept'));
-    accept.addEventListener('click', () => post({ type: 'accept-edits', taskId: card.id }));
-
-    const reject = el('button', 'btn btn--secondary', 'Reject…');
-    reject.type = 'button';
-    reject.addEventListener('click', () => {
-      openRejectTaskId = card.id;
-      render();
-      cardsList.querySelector<HTMLTextAreaElement>(`[data-task-id="${CSS.escape(card.id)}"] .reject-input`)?.focus();
-    });
-    actions.append(accept, reject);
-    article.append(actions);
-  }
+  appendFileList(article, card.id, card.files);
+  appendRejectOrActions(article, card.id, undefined, 'Accept', 'Tell the agent what to change…', undefined, preservedRejectInput);
 
   return article;
 }
@@ -381,8 +539,9 @@ function buildEndedCard(card: WorkbenchTaskCard): HTMLElement {
 }
 
 function buildCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLTextAreaElement): HTMLElement {
-  const node =
-    card.status === 'review'
+  const node = card.candidates?.length
+    ? buildMultiRunCard(card, preservedRejectInput)
+    : card.status === 'review'
       ? buildReviewCard(card, preservedRejectInput)
       : card.status === 'running' || card.status === 'stopping'
         ? buildRunningCard(card)
@@ -474,6 +633,26 @@ function render() {
   }
 
   composerInput.placeholder = state.branch ? `New task on ${state.branch}…` : 'New task…';
+  const configuredCount = state.multiRunCount ?? 0;
+  const multiOn = Boolean(state.multiRunEnabled && configuredCount > 0);
+  composerMultiRun.classList.toggle('composer-multirun--on', multiOn);
+  composerMultiRun.setAttribute('aria-pressed', String(multiOn));
+  if (multiOn) {
+    composerMultiRunCount.textContent = `${configuredCount}×`;
+    composerMultiRunCount.classList.remove('hidden');
+    const label = `Multi-Run ON (${configuredCount} parallel candidates) — click for single agent`;
+    composerMultiRun.title = label;
+    composerMultiRun.setAttribute('aria-label', label);
+  } else {
+    composerMultiRunCount.textContent = '';
+    composerMultiRunCount.classList.add('hidden');
+    const label =
+      configuredCount > 0
+        ? `Enable Multi-Run (${configuredCount} configured candidates)`
+        : 'Configure warden.multiRunAgents to run multiple candidates per task';
+    composerMultiRun.title = label;
+    composerMultiRun.setAttribute('aria-label', label);
+  }
   syncComposerControls();
 
   const counts = computeWorkbenchTabCounts(state);
@@ -490,16 +669,23 @@ function render() {
   }
   tabPanel.setAttribute('aria-labelledby', `tab-${activeTab}`);
 
-  // If the task whose inline reject box was open is no longer waiting for review, close it.
-  if (openRejectTaskId && !state.cards.some((card) => card.id === openRejectTaskId && card.status === 'review')) {
-    openRejectTaskId = undefined;
+  // If the candidate or task whose inline reject box was open is no longer waiting for review, close it.
+  if (openRejectKey) {
+    const stillReviewing = state.cards.some((card) => {
+      if (card.candidates?.length) {
+        return card.candidates.some((cand) => cand.status === 'review' && rejectKeyFor(card.id, cand.runId) === openRejectKey);
+      }
+      return card.status === 'review' && card.id === openRejectKey;
+    });
+    if (!stillReviewing) openRejectKey = undefined;
   }
 
   // Preserve an active inline reject textarea across background updates so typing is never interrupted.
+  const activeRejectTaskId = openRejectKey?.split(':')[0];
   const activeReject =
-    openRejectTaskId && document.activeElement instanceof HTMLTextAreaElement && document.activeElement.classList.contains('reject-input')
+    openRejectKey && activeRejectTaskId && document.activeElement instanceof HTMLTextAreaElement && document.activeElement.classList.contains('reject-input')
       ? {
-          taskId: openRejectTaskId,
+          taskId: activeRejectTaskId,
           element: document.activeElement,
           start: document.activeElement.selectionStart,
           end: document.activeElement.selectionEnd,

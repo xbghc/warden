@@ -18,6 +18,7 @@ export interface ParsedCliArgs {
   channel?: CliAgentChannel;
   profileId?: string;
   model?: string;
+  multi: boolean;
   json: boolean;
   color: boolean;
   command: CliCommand;
@@ -43,6 +44,7 @@ Options:
       --channel <kind>     Agent channel for this command: acp or anthropic
   -p, --profile <name>     Named ACP agent profile from acpAgents
   -m, --model <id>         Anthropic model ID when using --channel anthropic
+  -M, --multi              Launch all candidate slots configured in multiRunAgents
       --title <text>       Explicit single-line task title (1–200 characters)
       --json               Format list, todos and check output as JSON
       --no-color           Disable ANSI colors
@@ -63,6 +65,7 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
   let profileId: string | undefined;
   let model: string | undefined;
   let title: string | undefined;
+  let multi = false;
   let json = false;
   let color = defaultColor;
   let help = false;
@@ -87,6 +90,8 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
       version = true;
     } else if (arg === '--json') {
       json = true;
+    } else if (arg === '-M' || arg === '--multi') {
+      multi = true;
     } else if (arg === '--no-color') {
       color = false;
     } else if (arg === '--color') {
@@ -151,6 +156,7 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
     ...(channel ? { channel } : {}),
     ...(profileId ? { profileId } : {}),
     ...(model ? { model } : {}),
+    multi,
     json,
     color,
   };

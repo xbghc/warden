@@ -283,4 +283,74 @@ describe('Warden CLI integration', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('runs multiple parallel candidates with --multi, supports deferring/rejecting a candidate, and stops siblings on accept', async () => {
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+
+    const unconfigured = await invokeCli(['run', '--multi', '--config', configPath, 'Multi-run greeting']);
+    expect(unconfigured.code).toBe(1);
+    expect(unconfigured.stderr).toContain('No Multi-Run agents are configured');
+
+    const multiConfigPath = path.join(tempRoot, 'multi-config.json');
+    await writeFile(
+      multiConfigPath,
+      JSON.stringify({
+        agent: 'acp',
+        acpAgents: {
+          fixture: {
+            label: 'Fixture ACP',
+            command: process.execPath,
+            args: [fixtureAgent, journalPath, 'workbench'],
+          },
+        },
+        multiRunAgents: [
+          { agent: 'fixture', label: 'Minimal', prompt: 'VARIANT_MINIMAL' },
+          { agent: 'fixture', label: 'Thorough', prompt: 'VARIANT_THOROUGH' },
+        ],
+      }),
+    );
+
+    let sawThorough = false;
+    let rejectedMinimal = false;
+    let answeredPromptLen = 0;
+
+    const multiRun = await invokeCli(['run', '--multi', '--config', multiConfigPath, 'Multi-run greeting'], {
+      onStdout: (_chunk, stdin, fullStdout) => {
+        const tail = fullStdout.slice(answeredPromptLen);
+        const match = /Accept (Minimal|Thorough) \[y\],.*reject \1: $/.exec(tail);
+        if (!match) return;
+        answeredPromptLen = fullStdout.length;
+        const candidate = match[1]!;
+        if (candidate === 'Thorough') {
+          sawThorough = true;
+          // Defer Thorough so we end up accepting the revised Minimal candidate.
+          stdin.write('s\n');
+        } else if (!rejectedMinimal) {
+          rejectedMinimal = true;
+          stdin.write('Add exclamation\n');
+        } else if (!sawThorough) {
+          // Ensure we also inspect Thorough at least once before accepting Minimal.
+          stdin.write('s\n');
+        } else {
+          stdin.write('y\n');
+          stdin.end();
+        }
+      },
+    });
+
+    expect(multiRun.code).toBe(0);
+    expect(sawThorough).toBe(true);
+    expect(rejectedMinimal).toBe(true);
+    expect(multiRun.stdout).toContain('2× Multi-Run: Minimal [acp:fixture], Thorough [acp:fixture]');
+    expect(multiRun.stdout).toContain('Accepted Minimal — applied (1 file written).');
+    expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Minimal Greeting!\n');
+    await expect(readFile(path.join(projectDir, 'notes', 'multi.txt'), 'utf8')).rejects.toThrow();
+
+    const listed = JSON.parse((await invokeCli(['list', '--json'])).stdout) as {
+      tasks: Array<{ id: string; title: string; status: string }>;
+    };
+    expect(listed.tasks).toHaveLength(1);
+    expect(listed.tasks[0]?.title).toBe('Multi-run greeting');
+    expect(listed.tasks[0]?.status).toBe('applied');
+  });
 });

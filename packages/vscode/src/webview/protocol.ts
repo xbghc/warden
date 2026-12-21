@@ -8,6 +8,19 @@ export interface WorkbenchFileItem {
 
 export type WorkbenchCardStatus = 'review' | 'running' | 'stopping' | 'stopped' | 'no_submission' | 'failed' | 'idle';
 
+export interface WorkbenchCandidateCard {
+  runId: string;
+  label: string;
+  agentLabel: string;
+  promptNote?: string;
+  status: WorkbenchCardStatus;
+  statusLabel: string;
+  summary?: string;
+  notices: string[];
+  files: WorkbenchFileItem[];
+  canStop: boolean;
+}
+
 export interface WorkbenchTaskCard {
   id: string;
   title: string;
@@ -18,6 +31,7 @@ export interface WorkbenchTaskCard {
   notices: string[];
   files: WorkbenchFileItem[];
   canStop: boolean;
+  candidates?: WorkbenchCandidateCard[];
 }
 
 export interface WorkbenchAppliedRow {
@@ -50,6 +64,8 @@ export interface WorkbenchViewModel {
   mode: 'loading' | 'setup' | 'ready';
   branch: string | null;
   bannerError?: string;
+  multiRunEnabled?: boolean;
+  multiRunCount?: number;
   cards: WorkbenchTaskCard[];
   applied: WorkbenchAppliedRow[];
   branches: WorkbenchBranchGroup[];
@@ -82,11 +98,12 @@ export type WorkbenchHostMessage =
 export type WorkbenchClientMessage =
   | { type: 'ready' }
   | { type: 'configure-acp' }
+  | { type: 'toggle-multi-run' }
   | { type: 'create-task'; requestId: string; prompt: string }
-  | { type: 'stop-task'; taskId: string }
-  | { type: 'accept-edits'; taskId: string }
-  | { type: 'reject-edits'; taskId: string; comment: string }
-  | { type: 'open-diff'; taskId: string; path: string }
+  | { type: 'stop-task'; taskId: string; runId?: string }
+  | { type: 'accept-edits'; taskId: string; runId?: string }
+  | { type: 'reject-edits'; taskId: string; comment: string; runId?: string }
+  | { type: 'open-diff'; taskId: string; path: string; runId?: string }
   | { type: 'delete-task'; taskId: string }
   | { type: 'rename-task'; taskId: string }
   | { type: 'move-task'; taskId: string; offset: -1 | 1 }
@@ -103,9 +120,16 @@ export function parseWorkbenchClientMessage(value: unknown): WorkbenchClientMess
     if (typeof item !== 'string' || !item.trim() || item.length > 500 || item.includes('\0')) throw new Error(`Invalid ${field}.`);
     return item;
   };
+  const optionalRunId = (): { runId?: string } => {
+    const item = raw.runId;
+    if (item === undefined) return {};
+    if (typeof item !== 'string' || !item.trim() || item.length > 100 || item.includes('\0')) throw new Error('Invalid runId.');
+    return { runId: item.trim() };
+  };
   switch (raw.type) {
     case 'ready':
     case 'configure-acp':
+    case 'toggle-multi-run':
       return { type: raw.type };
     case 'create-task': {
       const prompt = raw.prompt;
@@ -115,6 +139,7 @@ export function parseWorkbenchClientMessage(value: unknown): WorkbenchClientMess
     }
     case 'stop-task':
     case 'accept-edits':
+      return { type: raw.type, taskId: id('taskId'), ...optionalRunId() };
     case 'delete-task':
     case 'rename-task':
     case 'move-task-to-branch':
@@ -122,12 +147,12 @@ export function parseWorkbenchClientMessage(value: unknown): WorkbenchClientMess
     case 'reject-edits': {
       const comment = raw.comment;
       if (typeof comment !== 'string' || comment.length > 20_000 || comment.includes('\0')) throw new Error('Invalid rejection comment.');
-      return { type: 'reject-edits', taskId: id('taskId'), comment: comment.trim() };
+      return { type: 'reject-edits', taskId: id('taskId'), comment: comment.trim(), ...optionalRunId() };
     }
     case 'open-diff': {
       const filePath = raw.path;
       if (typeof filePath !== 'string' || !filePath.trim() || filePath.length > 4_000 || filePath.includes('\0')) throw new Error('Invalid file path.');
-      return { type: 'open-diff', taskId: id('taskId'), path: filePath };
+      return { type: 'open-diff', taskId: id('taskId'), path: filePath, ...optionalRunId() };
     }
     case 'move-task': {
       if (raw.offset !== -1 && raw.offset !== 1) throw new Error('Invalid task move offset.');
@@ -143,6 +168,7 @@ export function buildWorkbenchViewModel(
   options: {
     setupRequired: boolean;
     previews: ReadonlyMap<string, TaskPreviewSummary>;
+    candidatePreviews?: ReadonlyMap<string, TaskPreviewSummary>;
     waitingElsewhere?: ReadonlySet<string>;
   },
 ): WorkbenchViewModel {
@@ -171,12 +197,152 @@ export function buildWorkbenchViewModel(
       applied.push({ id: task.id, title: task.title });
       continue;
     }
+
+    const candidateSnapshots = state.candidates?.[task.id];
+    const taskErrors = state.errors.filter((error) => error.scope === `task:${task.id}`).map((error) => error.message);
+
+    if (candidateSnapshots && candidateSnapshots.length > 0) {
+      const candidateCards: WorkbenchCandidateCard[] = candidateSnapshots.map((cand) => {
+        const candErrors = [...taskErrors, ...state.errors.filter((error) => error.scope === `task:${task.id}:${cand.runId}`).map((error) => error.message)];
+        const candPreview = options.candidatePreviews?.get(`${task.id}:${cand.runId}`);
+        const baseFields = {
+          runId: cand.runId,
+          label: cand.label,
+          agentLabel: cand.agentLabel,
+          ...(cand.promptNote ? { promptNote: cand.promptNote } : {}),
+        };
+
+        if (cand.reviewing) {
+          return {
+            ...baseFields,
+            status: 'review',
+            statusLabel: 'Ready for Review',
+            ...(cand.detail ? { summary: cand.detail } : {}),
+            notices: [...(candPreview?.notices ?? []), ...candErrors],
+            files: candPreview?.files ?? [],
+            canStop: false,
+          };
+        }
+        if (cand.activity === 'Stopping') {
+          return {
+            ...baseFields,
+            status: 'stopping',
+            statusLabel: 'Stopping…',
+            notices: candErrors,
+            files: [],
+            canStop: false,
+          };
+        }
+        if (cand.running || cand.activity === 'Connecting' || cand.activity === 'Running') {
+          const baseLabel = cand.activity === 'Connecting' ? 'Connecting…' : 'Reading files & proposing edits…';
+          return {
+            ...baseFields,
+            status: 'running',
+            statusLabel:
+              cand.queuedComments > 0 ? `${baseLabel} · ${cand.queuedComments} queued ${cand.queuedComments === 1 ? 'comment' : 'comments'}` : baseLabel,
+            notices: candErrors,
+            files: [],
+            canStop: cand.canStop,
+          };
+        }
+        if (cand.activity === 'Failed' || candErrors.length > 0) {
+          const reasons = [...(cand.detail ? [cand.detail] : []), ...candErrors.filter((msg) => msg !== cand.detail)];
+          return {
+            ...baseFields,
+            status: 'failed',
+            statusLabel: 'Failed',
+            summary: reasons.join('\n') || 'The candidate failed before submitting edits.',
+            notices: [],
+            files: [],
+            canStop: false,
+          };
+        }
+        if (cand.activity === 'No Submission') {
+          return {
+            ...baseFields,
+            status: 'no_submission',
+            statusLabel: 'No Submission',
+            summary: cand.detail ?? 'The agent finished without submitting edits.',
+            notices: [],
+            files: [],
+            canStop: false,
+          };
+        }
+        if (cand.activity === 'Stopped') {
+          return {
+            ...baseFields,
+            status: 'stopped',
+            statusLabel: 'Stopped',
+            summary: 'Stopped before submitting edits.',
+            notices: [],
+            files: [],
+            canStop: false,
+          };
+        }
+        return {
+          ...baseFields,
+          status: 'idle',
+          statusLabel: 'Inactive',
+          summary: 'Session ended when the previous window closed.',
+          notices: [],
+          files: [],
+          canStop: false,
+        };
+      });
+
+      const total = candidateCards.length;
+      const readyCandidates = candidateCards.filter((cand) => cand.status === 'review');
+      const readyCount = readyCandidates.length;
+      const runningCount = candidateCards.filter((cand) => cand.status === 'running').length;
+      const stoppingCount = candidateCards.filter((cand) => cand.status === 'stopping').length;
+      const canStop = candidateCards.some((cand) => cand.canStop);
+
+      let status: WorkbenchCardStatus;
+      let statusLabel: string;
+      if (readyCount > 0) {
+        status = 'review';
+        statusLabel = `Ready for Review · ${readyCount}/${total}`;
+      } else if (runningCount > 0) {
+        status = 'running';
+        statusLabel = `0/${total} ready · Running`;
+      } else if (stoppingCount > 0) {
+        status = 'stopping';
+        statusLabel = 'Stopping…';
+      } else if (candidateCards.some((cand) => cand.status === 'failed')) {
+        status = 'failed';
+        statusLabel = `Failed · ${total}×`;
+      } else if (candidateCards.some((cand) => cand.status === 'no_submission')) {
+        status = 'no_submission';
+        statusLabel = `No Submission · ${total}×`;
+      } else if (candidateCards.some((cand) => cand.status === 'stopped')) {
+        status = 'stopped';
+        statusLabel = 'Stopped';
+      } else {
+        status = 'idle';
+        statusLabel = 'Inactive';
+      }
+
+      const primary = readyCandidates[0] ?? candidateCards[0]!;
+      cards.push({
+        id: task.id,
+        title: task.title,
+        channelLabel: `${total}× Multi-Run`,
+        status,
+        statusLabel,
+        ...(primary.summary ? { summary: primary.summary } : {}),
+        notices: taskErrors,
+        files: primary.files,
+        canStop,
+        candidates: candidateCards,
+      });
+      continue;
+    }
+
     const channelLabel = task.agent.kind === 'anthropic' ? `Anthropic · ${task.agent.model}` : 'ACP';
     const reviewing = state.reviewing.includes(task.id);
     const running = state.running.includes(task.id);
     const activity = state.activity[task.id];
     const detail = state.details[task.id];
-    const taskErrors = state.errors.filter((error) => error.scope === `task:${task.id}`).map((error) => error.message);
     const preview = options.previews.get(task.id);
 
     if (reviewing) {
@@ -300,6 +466,8 @@ export function buildWorkbenchViewModel(
     mode: 'ready',
     branch: state.branch,
     ...(bannerError ? { bannerError } : {}),
+    ...(state.multiRunEnabled !== undefined ? { multiRunEnabled: state.multiRunEnabled } : {}),
+    ...(state.multiRunCount !== undefined ? { multiRunCount: state.multiRunCount } : {}),
     cards,
     applied,
     branches,

@@ -26,6 +26,11 @@
       // "allowedTools": ["*"]
     }
   }
+  // Optional parallel candidate runs launched when Multi-Run is toggled on in the composer:
+  // "warden.multiRunAgents": [
+  //   { "agent": "my-agent", "label": "Minimal", "prompt": "Keep the diff minimal; add no new files." },
+  //   { "agent": "my-agent", "label": "Thorough", "prompt": "Cover edge cases and extract clean helpers." }
+  // ]
 }
 
 // A JavaScript adapter can use a native Node executable:

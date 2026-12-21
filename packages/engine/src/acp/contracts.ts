@@ -14,6 +14,17 @@ export interface AcpProfile {
   allowedTools?: string[];
 }
 
+export interface MultiRunSlot {
+  /** Named profile ID in `warden.acpAgents`, or `"anthropic"` for the Messages API channel. */
+  agent: string;
+  /** Optional candidate tab label; derived from `agent` with automatic numbering when omitted. */
+  label?: string;
+  /** Optional extra instructions appended to the task prompt for this candidate slot. */
+  prompt?: string;
+  /** Optional Anthropic model ID when `agent` is `"anthropic"`. */
+  model?: string;
+}
+
 /** A live agent process started by this window's Warden. */
 export interface AgentProcessInfo {
   pid: number;

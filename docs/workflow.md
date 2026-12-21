@@ -21,25 +21,30 @@ an autonomous coding agent: it runs no command and writes nothing on its own.
 
 1. **Create and start a task.** Creating a task (from the sidebar composer, **New Task**, or
    **Implement with Warden** on a `TODO` or `FIXME` comment) records the checked-out branch and
-   starts the agent immediately. There is no chat panel. The task gets no directory, clone or branch
-   of its own. Its agent reads, and accepting writes, the checked-out files; see
+   starts the agent immediately — or, when **Multi-Run** is toggled on (`--multi` in the CLI),
+   starts all candidate slots configured in `warden.multiRunAgents` in parallel inside that single
+   task. There is no chat panel. The task gets no directory, clone or branch of its own. Every
+   candidate reads, and accepting writes, the checked-out files; see
    [Branches](vscode.md#branches).
-2. **Propose.** The agent reads the user's folder as it is, including saved edits the user makes
-   meanwhile. It adds edits to the task's edit list; each edit is written against the user's file,
-   never against another edit. While the agent runs, **Stop** on the card stops it. See
+2. **Propose.** Each running agent reads the user's folder as it is, including saved edits the user
+   makes meanwhile. It adds edits to its own isolated edit list; each edit is written against the
+   user's file, never against another edit. While an agent runs, **Stop** on the card stops it. See
    [Edit lists](edits.md).
-3. **Submit.** The agent calls `submit`, which does not return until the user decides. The task card
-   shows **Ready for Review** with the agent's summary and the files it would change.
-4. **Review.** The user opens native diffs of the current file against the proposed content.
-5. **Decide.** A decision covers the whole submission.
+3. **Submit.** An agent calls `submit`, which does not return until the user decides. The task card
+   shows **Ready for Review** (with candidate tabs when Multi-Run is enabled) alongside the summary
+   and the files it would change.
+4. **Review.** The user opens native diffs of the current file against a candidate's proposed
+   content.
+5. **Decide.** A decision covers one candidate's whole submission.
    - **Comment in the diff or Reject** on the card: an inline comment in the diff editor (or a
-     rejection comment on the card) goes back to the agent as the `submit` result in the running
-     turn, the edit list is kept, and the loop returns to step 2. Comments added in the diff while
-     the agent is already revising queue on the task and are sent automatically when the agent
-     submits again.
+     rejection comment on the card) goes back to that candidate's agent as the `submit` result in
+     the running turn, its edit list is kept, and the loop returns to step 2 for that candidate.
+     Comments added in the diff while that agent is already revising queue on that candidate and are
+     sent automatically when it submits again.
    - **Accept**: Warden matches every edit again in the current files. If all match, it writes them,
-     the task is finished and its agent session is closed. If any does not, it writes nothing and
-     tells the running agent which edit cannot be applied; the loop returns to step 2.
+     the task is finished, and all candidate sessions of the task are closed automatically. If any
+     does not, it writes nothing and tells that running candidate which edit cannot be applied; the
+     loop returns to step 2 while any sibling candidates continue undisturbed.
 
 Tasks are independent, and their order is the user's own arrangement: it schedules nothing. Two
 tasks may propose changes to the same file. Whichever is accepted second is matched against the file

@@ -49,16 +49,21 @@ code --install-extension packages/vscode/warden-1.7.2.vsix
 
 1. **Start a task.** Enter what should change in the sidebar composer (or run **New Task**), or
    click **Implement with Warden** on a `TODO` or `FIXME` comment. Nothing is copied or branched,
-   and the agent starts immediately in its own card. Use **Stop** on the card to stop a running
-   task; if a run finishes without calling `submit`, delete the card and create a clearer task.
-2. **Review.** When the agent submits, the task card shows **Ready for Review** with the agent's
-   summary and the files it would change. Selecting a file opens a native diff of your current file
-   against the proposed content.
+   and the agent starts immediately in its own card. Toggle the **Multi-Run** icon in the composer
+   (or pass `-M` / `--multi` in the CLI) to launch all candidate slots configured in
+   `warden.multiRunAgents` in parallel for the same task, using different ACP profiles, Anthropic
+   models or per-slot instructions without worktrees. Use **Stop** on the card to stop a running
+   task or candidate; if a run finishes without calling `submit`, delete the card and create a
+   clearer task.
+2. **Review.** When an agent submits, the task card shows **Ready for Review** (with candidate tabs
+   when Multi-Run is enabled) alongside the summary and changed files. Selecting a file opens a
+   native diff of your current file against that candidate's proposed content.
 3. **Decide.** Leave inline comments directly in the diff editor (`+` in the gutter) or click
-   **Reject…** on the card to send feedback back to the running agent; comments added while the
+   **Reject…** on the card to send feedback back to that running agent; comments added while the
    agent is already working queue automatically and flush as soon as it returns. **Accept** matches
    every edit again in your files as they are now and writes all of them, or none if one no longer
-   matches. An accepted task moves to the **Applied** tab.
+   matches. Accepting any candidate automatically stops all sibling candidate runs and moves the
+   task to the **Applied** tab.
 
 ## Keyboard
 

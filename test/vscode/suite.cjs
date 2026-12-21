@@ -341,4 +341,77 @@ exports.run = async () => {
   await sendViewAction({ type: 'accept-edits', taskId: branchTask.id });
   await eventually(() => workbench.tasks.at(-1).status === 'applied', 'the branch task to finish');
   assert.equal(await read(branchFile), 'Branch\n');
+
+  console.log('Checking Multi-Run: Option A composer toggle, parallel candidate tabs, targeted diffs/rejection/stop, and sibling cleanup on accept');
+  assert.equal((await model()).multiRunEnabled, false);
+  assert.equal((await model()).multiRunCount, 0);
+  await vscode.workspace.getConfiguration('warden').update(
+    'multiRunAgents',
+    [
+      { agent: 'fixture', label: 'Minimal', prompt: 'VARIANT_MINIMAL' },
+      { agent: 'fixture', label: 'Thorough', prompt: 'VARIANT_THOROUGH' },
+      { agent: 'fixture', label: 'Explorer', prompt: 'VARIANT_HOLD' },
+    ],
+    vscode.ConfigurationTarget.Global,
+  );
+  await eventually(async () => (await model()).multiRunCount === 3, 'the Multi-Run slot count to update');
+  await sendViewAction({ type: 'toggle-multi-run' });
+  assert.equal((await model()).multiRunEnabled, true, 'toggling Multi-Run activates parallel candidate mode');
+
+  await sendViewAction({ type: 'create-task', requestId: 'req-multi', prompt: 'Multi-run greeting' });
+  const multiTask = workbench.tasks.at(-1);
+  assert.equal(multiTask.title, 'Multi-run greeting');
+
+  await eventually(async () => {
+    const card = (await model()).cards.find((row) => row.id === multiTask.id);
+    return (
+      card?.candidates?.length === 3 &&
+      card.candidates[0]?.status === 'review' &&
+      card.candidates[1]?.status === 'review' &&
+      card.candidates[2]?.status === 'running'
+    );
+  }, 'two Multi-Run candidates to submit while the third stays running');
+
+  const multiCard = (await model()).cards.find((row) => row.id === multiTask.id);
+  assert.equal(multiCard.status, 'review');
+  assert.equal(multiCard.statusLabel, 'Ready for Review · 2/3');
+  assert.equal(multiCard.canStop, true);
+  assert.equal(workbench.sidebar.resolvedView.badge?.value, 1, 'multiple ready candidates on one task still count as 1 task to review');
+  assert.equal(agentRows().find(([action]) => action === 'processes')?.[1], '4 running', 'all 3 candidate subprocesses run alongside the workbench connection');
+
+  await sendViewAction({ type: 'open-diff', taskId: multiTask.id, runId: 'run-1', path: 'README.md' });
+  const diffCand1 = vscode.window.tabGroups.activeTabGroup.activeTab.input;
+  assert.equal((await vscode.workspace.openTextDocument(diffCand1.modified)).getText(), 'Minimal Greeting\n');
+
+  await sendViewAction({ type: 'open-diff', taskId: multiTask.id, runId: 'run-2', path: 'README.md' });
+  const diffCand2 = vscode.window.tabGroups.activeTabGroup.activeTab.input;
+  assert.equal((await vscode.workspace.openTextDocument(diffCand2.modified)).getText(), 'Thorough Greeting\n');
+
+  // Rejecting Candidate #1 revises only Candidate #1 while Candidate #2 stays Ready for Review.
+  await sendViewAction({ type: 'reject-edits', taskId: multiTask.id, runId: 'run-1', comment: 'Add exclamation' });
+  await eventually(async () => {
+    const card = (await model()).cards.find((row) => row.id === multiTask.id);
+    return card?.candidates?.[0]?.summary === 'Revised minimal greeting' && card.candidates[1]?.status === 'review';
+  }, 'Candidate #1 to resubmit after targeted rejection');
+
+  // Stopping Candidate #3 stops only that candidate subprocess.
+  await sendViewAction({ type: 'stop-task', taskId: multiTask.id, runId: 'run-3' });
+  await eventually(async () => {
+    const card = (await model()).cards.find((row) => row.id === multiTask.id);
+    return card?.candidates?.[2]?.status === 'stopped' && agentRows().find(([action]) => action === 'processes')?.[1] === '3 running';
+  }, 'Candidate #3 to stop independently');
+
+  // Accepting Candidate #1 writes its edits, automatically terminates sibling Candidate #2, and marks the task Applied.
+  const multiNote = path.join(fixture.root, 'notes', 'multi.txt');
+  await sendViewAction({ type: 'accept-edits', taskId: multiTask.id, runId: 'run-1' });
+  await eventually(() => workbench.tasks.find((row) => row.id === multiTask.id)?.status === 'applied', 'the Multi-Run task to apply');
+  await eventually(
+    () => agentRows().find(([action]) => action === 'processes')?.[1] === '1 running',
+    'all sibling candidate subprocesses to exit automatically upon acceptance',
+  );
+  assert.equal(await read(readme), 'Minimal Greeting!\n');
+  assert.equal(await exists(multiNote), false, 'unaccepted sibling candidate files are never written');
+
+  await sendViewAction({ type: 'toggle-multi-run' });
+  assert.equal((await model()).multiRunEnabled, false);
 };

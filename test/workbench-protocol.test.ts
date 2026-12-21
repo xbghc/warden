@@ -42,12 +42,17 @@ describe('workbench webview client message validation', () => {
   const valid: WorkbenchClientMessage[] = [
     { type: 'ready' },
     { type: 'configure-acp' },
+    { type: 'toggle-multi-run' },
     { type: 'create-task', requestId: 'req-1', prompt: 'Validate session tokens' },
     { type: 'stop-task', taskId: 't-1' },
+    { type: 'stop-task', taskId: 't-1', runId: 'run-2' },
     { type: 'accept-edits', taskId: 't-1' },
+    { type: 'accept-edits', taskId: 't-1', runId: 'run-1' },
     { type: 'reject-edits', taskId: 't-1', comment: 'Handle missing exp claim' },
+    { type: 'reject-edits', taskId: 't-1', comment: 'Handle missing exp claim', runId: 'run-2' },
     { type: 'reject-edits', taskId: 't-1', comment: '' },
     { type: 'open-diff', taskId: 't-1', path: 'src/auth/token.ts' },
+    { type: 'open-diff', taskId: 't-1', path: 'src/auth/token.ts', runId: 'run-1' },
     { type: 'delete-task', taskId: 't-1' },
     { type: 'rename-task', taskId: 't-1' },
     { type: 'move-task', taskId: 't-1', offset: -1 },
@@ -76,6 +81,8 @@ describe('workbench webview client message validation', () => {
     { type: 'create-task', requestId: 'r', prompt: 'a\0b' },
     { type: 'create-task', requestId: 'r', prompt: 'x'.repeat(100_001) },
     { type: 'stop-task', taskId: '' },
+    { type: 'stop-task', taskId: 't-1', runId: '' },
+    { type: 'accept-edits', taskId: 't-1', runId: 'a\0b' },
     { type: 'open-diff', taskId: 't-1', path: '' },
     { type: 'open-diff', taskId: 't-1', path: 'a\0b' },
     { type: 'reject-edits', taskId: 't-1', comment: 'x'.repeat(20_001) },
@@ -263,6 +270,93 @@ describe('workbench card view-model builder', () => {
     expect(queuedModel.cards.map((card) => card.statusLabel)).toEqual([
       'Reading files & proposing edits… · 1 queued comment',
       'Reading files & proposing edits… · 3 queued comments',
+    ]);
+  });
+
+  it('builds a single Multi-Run card with candidate tabs, live ready ratios and candidate-scoped errors', () => {
+    const model = buildWorkbenchViewModel(
+      baseState({
+        multiRunEnabled: true,
+        multiRunCount: 2,
+        tasks: [task('m1', 'Fix session leak')],
+        reviewing: ['m1'],
+        running: ['m1'],
+        candidates: {
+          m1: [
+            {
+              runId: 'run-1',
+              label: 'Minimal',
+              agentLabel: 'Claude ACP',
+              promptNote: 'Keep diff minimal',
+              editsFile: '/tmp/m1.run-1.json',
+              reviewing: true,
+              running: false,
+              canStop: false,
+              activity: 'Running',
+              detail: 'Guard missing token',
+              queuedComments: 0,
+            },
+            {
+              runId: 'run-2',
+              label: 'Thorough',
+              agentLabel: 'Codex ACP',
+              editsFile: '/tmp/m1.run-2.json',
+              reviewing: false,
+              running: true,
+              canStop: true,
+              activity: 'Running',
+              queuedComments: 1,
+            },
+          ],
+        },
+        errors: [{ scope: 'task:m1:run-1', message: 'Save or revert auth.ts before accepting.' }],
+      }),
+      {
+        setupRequired: false,
+        previews: new Map(),
+        candidatePreviews: new Map([
+          [
+            'm1:run-1',
+            {
+              notices: [],
+              files: [{ path: 'src/auth.ts', create: false }],
+            },
+          ],
+        ]),
+      },
+    );
+
+    expect(model.multiRunEnabled).toBe(true);
+    expect(model.multiRunCount).toBe(2);
+    expect(computeWorkbenchTabCounts(model)).toEqual({ active: 1, review: 1, applied: 0, branches: 0 });
+    expect(model.cards).toHaveLength(1);
+    const card = model.cards[0]!;
+    expect(card.status).toBe('review');
+    expect(card.statusLabel).toBe('Ready for Review · 1/2');
+    expect(card.canStop).toBe(true);
+    expect(card.candidates).toEqual([
+      {
+        runId: 'run-1',
+        label: 'Minimal',
+        agentLabel: 'Claude ACP',
+        promptNote: 'Keep diff minimal',
+        status: 'review',
+        statusLabel: 'Ready for Review',
+        summary: 'Guard missing token',
+        notices: ['Save or revert auth.ts before accepting.'],
+        files: [{ path: 'src/auth.ts', create: false }],
+        canStop: false,
+      },
+      {
+        runId: 'run-2',
+        label: 'Thorough',
+        agentLabel: 'Codex ACP',
+        status: 'running',
+        statusLabel: 'Reading files & proposing edits… · 1 queued comment',
+        notices: [],
+        files: [],
+        canStop: true,
+      },
     ]);
   });
 });

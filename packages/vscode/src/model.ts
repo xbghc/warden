@@ -1,5 +1,6 @@
-import type { AcpBinding, AcpStatus, AgentConfiguration, AgentReadiness, Task } from '@warden/shared';
 import type { AgentProcessInfo } from '@warden/engine';
+import type { AcpBinding, AcpStatus, AgentConfiguration, AgentReadiness, Task } from '@warden/shared';
+import type { CandidateRunSnapshot } from './acp/conversations.js';
 
 export type AgentChannel = 'acp' | 'anthropic';
 
@@ -21,17 +22,23 @@ export interface WorkbenchState {
   agentConfiguration: AgentConfiguration;
   agentReadiness: AgentReadiness;
   ready: boolean;
-  /** Tasks whose agent submitted edits and is waiting for the user. */
+  /** Whether the Option A Multi-Run icon toggle in the composer is active. */
+  multiRunEnabled?: boolean;
+  /** Number of candidate slots configured in `warden.multiRunAgents`. */
+  multiRunCount?: number;
+  /** Tasks whose agent submitted edits and is waiting for the user (deduplicated task IDs). */
   reviewing: string[];
-  /** Tasks currently connecting or running, excluding those waiting for review. */
+  /** Tasks currently connecting or running without a waiting submission. */
   running: string[];
   activity: Record<string, string>;
   details: Record<string, string>;
   /** Number of inline diff comments queued per task while its agent is busy working. */
   queuedComments?: Record<string, number>;
+  /** Per-task candidate snapshots when a task was started in Multi-Run mode. */
+  candidates?: Record<string, CandidateRunSnapshot[]>;
   errors: WorkbenchError[];
 }
 
 export type AgentProcess =
   | (AgentProcessInfo & { kind: 'workbench'; status: AgentReadiness['status'] })
-  | (AgentProcessInfo & { kind: 'task'; binding: AcpBinding; status: AcpStatus });
+  | (AgentProcessInfo & { kind: 'task'; binding: AcpBinding; runId?: string; runLabel?: string; status: AcpStatus });

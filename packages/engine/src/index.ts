@@ -20,8 +20,8 @@ export type { EditAgentOptions, EditAgentOutcome } from './edits/agent.js';
 export { ApiSession } from './edits/api-session.js';
 export type { ApiSessionOptions } from './edits/api-session.js';
 export { MAX_ACP_MESSAGE_BYTES } from './acp/contracts.js';
-export type { AcpProfile, AcpSessionOptions, AgentProcessInfo } from './acp/contracts.js';
-export { parseAcpProfiles, parseAllowedTools } from './acp/profiles.js';
+export type { AcpProfile, AcpSessionOptions, AgentProcessInfo, MultiRunSlot } from './acp/contracts.js';
+export { MAX_MULTI_RUN_AGENTS, composeSlotPrompt, parseAcpProfiles, parseAllowedTools, parseMultiRunAgents, resolveMultiRunLabels } from './acp/profiles.js';
 export { decidePermission, declineMutation, toolMatchesAllowlist } from './acp/read-permissions.js';
 export type { PermissionDecision, PermissionOutcome } from './acp/read-permissions.js';
 export {

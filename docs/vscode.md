@@ -20,7 +20,11 @@ tokens. It shows no connection state and no settings once an agent is available.
 
 An inline composer card sits at the top (`New task on <branch>…`): **Enter** (**Ctrl+Enter** /
 **Cmd+Enter**) saves the task and starts its agent run immediately, and **Shift+Enter** adds a
-new line. **Warden: New Task** in the Command Palette starts a task from a native input box.
+new line. Beside the send button sits the **Multi-Run** icon toggle (**Warden: Toggle Multi-Run** in
+the Command Palette): when toggled on (`N×`), creating a task from the composer, **Warden: New
+Task** or **Implement with Warden** launches all candidate slots configured in
+`warden.multiRunAgents` in parallel inside a single task card. Clicking the toggle before
+`warden.multiRunAgents` is configured opens that setting in User settings.
 With a task card focused, **Alt+Up** and **Alt+Down** reorder tasks; order has no other meaning.
 **Rename Task** and **Delete** are on each card and in the Command Palette. Deleting stops any
 running agent, discards its edit list, and changes no file in the user's folder.
@@ -52,12 +56,45 @@ the Command Palette reads it again on request.
 **Warden: Configure ACP**, in the Command Palette and the view's `…` menu, opens a native picker with
 the actions the current state can use: **Connect ACP**, **Reconnect ACP**, **Cancel Connection** or
 **Authenticate Agent** with the agent and its connection state beside it, **Disconnect ACP**,
-**Agent Profiles**, **Allowed Tools**, **Custom Agent Example**, **Agent Processes** while any run,
-**Agent Channel**, **Model** on the `anthropic` channel, and **Show Output**.
+**Agent Profiles**, **Allowed Tools**, **Multi-Run Agents**, **Custom Agent Example**, **Agent
+Processes** while any run, **Agent Channel**, **Model** on the `anthropic` channel, and **Show
+Output**.
 
 A connection that fails, needs authentication or has invalid configuration is announced once by a
 notification carrying the reason, the action that answers it and **Show Output**. The same failure is
 not announced again until a new attempt has started. Nothing else in the window shows connection state.
+
+### Multi-Run candidate tabs
+
+When a task is started with Multi-Run enabled, all configured candidates share one task card instead
+of duplicating task rows:
+
+- Single-run tasks render no candidate tab bar.
+- Multi-Run cards show a candidate tab strip under the task title (`label`, or derived `agent` /
+  `agent #1`, `agent #2`) with live status dots (ready, running, warning or stopped) and a one-line
+  slot summary (`agent` and optional per-slot `prompt`).
+- Selecting a candidate tab switches the card's summary, changed file list, native diffs, inline
+  diff comments, **Accept `<label>`**, **Reject…** (sending feedback only to that candidate) and
+  individual **Stop** button (**Stop All** sits in the card header while any candidate is running).
+- Accepting any candidate writes its edit list atomically to disk, immediately stops and disposes
+  all sibling candidate sessions, cleans up their edit lists and moves the task to **Applied**.
+
+Configure up to 8 candidate slots in `warden.multiRunAgents` in User or Remote User settings:
+
+```json
+{
+  "warden.multiRunAgents": [
+    { "agent": "local-agent", "label": "Minimal", "prompt": "Keep the diff minimal; add no new files." },
+    { "agent": "local-agent", "label": "Thorough", "prompt": "Cover edge cases and extract clean helpers." },
+    { "agent": "anthropic", "model": "claude-sonnet-4-6", "label": "Sonnet" }
+  ]
+}
+```
+
+Each entry names an `agent` (a profile key from `warden.acpAgents`, or `"anthropic"`), an optional
+`label`, an optional `prompt` appended to the task instructions for that candidate only, and an
+optional `model` when `agent` is `"anthropic"`. Repeating the same `agent` runs independent
+implementations in parallel against the same working tree without worktrees.
 
 ### Branches
 
@@ -256,3 +293,4 @@ outside VS Code.
 | `warden.anthropicModel` | User, Remote User | Model ID for tasks created on the `anthropic` channel |
 | `warden.acpAgents` | User, Remote User | Named ACP agents: command, arguments, environment, session options and optional tool allowlist |
 | `warden.acpAllowedTools` | User, Remote User | ACP tool names or kinds (`*` wildcards supported, `["*"]` by default) approved automatically without prompts |
+| `warden.multiRunAgents` | User, Remote User | Candidate slots (`agent`, optional `label`, `prompt`, and `model` for `"anthropic"`) launched in parallel when Multi-Run is toggled on |

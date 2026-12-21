@@ -13,13 +13,15 @@ import {
   TaskStore,
   acpErrorMessage,
   checkedOut,
+  composeSlotPrompt,
   fileEditStore,
   previewEdits,
   resolveAcpBinding,
   resolveInRoot,
+  resolveMultiRunLabels,
   validateAcpBinding,
 } from '@warden/engine';
-import type { EditVerdict } from '@warden/engine';
+import type { EditSubmission, EditVerdict } from '@warden/engine';
 import { DiagnosticLog, findTodos } from '@warden/shared';
 import type { Task, TodoComment } from '@warden/shared';
 import { formatUsage, parseCliArgs, type ParsedCliArgs } from './args.js';
@@ -243,7 +245,13 @@ async function runDeleteCommand(args: ParsedCliArgs, taskIdQuery: string, io: Cl
   const store = new TaskStore(args.cwd);
   const { tasks } = await store.load();
   const target = resolveTaskByIdOrPrefix(tasks, taskIdQuery);
-  await rm(path.join(store.directory, 'edits', `${target.id}.json`), { force: true });
+  const editsDir = path.join(store.directory, 'edits');
+  const entries = await readdir(editsDir).catch(() => [] as string[]);
+  await Promise.all(
+    entries
+      .filter((name) => name === `${target.id}.json` || (name.startsWith(`${target.id}.run-`) && name.endsWith('.json')))
+      .map((name) => rm(path.join(editsDir, name), { force: true })),
+  );
   await store.remove(target.id);
   io.stdout.write(`Deleted task ${target.id.slice(0, 8)} (${target.title}).\n`);
   return 0;
@@ -287,6 +295,369 @@ async function runTodosCommand(args: ParsedCliArgs, subpath: string | undefined,
   return 0;
 }
 
+async function runMultiTaskPrompt(
+  args: ParsedCliArgs,
+  configOpts: LoadCliConfigOptions,
+  prompt: string,
+  explicitTitle: string | undefined,
+  io: CliIo,
+): Promise<number> {
+  await ensureFolder(args.cwd);
+  const config = await loadCliConfig(configOpts);
+  if (config.multiRunAgents.length === 0) {
+    const hint = config.source === 'defaults' ? '~/.config/warden/config.json (or warden.multiRunAgents in VS Code User settings)' : config.source;
+    throw new Error(`No Multi-Run agents are configured. Add a "multiRunAgents" array to ${hint}.`);
+  }
+
+  const labels = resolveMultiRunLabels(config.multiRunAgents);
+  const resolvedSlots = config.multiRunAgents.map((slot, index) => {
+    const runId = `run-${index + 1}`;
+    const label = labels[index]!;
+    const fullPrompt = composeSlotPrompt(prompt, slot.prompt);
+    if (slot.agent === 'anthropic') {
+      const model = slot.model ?? args.model ?? config.anthropicModel;
+      return {
+        index,
+        runId,
+        label,
+        promptNote: slot.prompt,
+        fullPrompt,
+        agentDisplay: `anthropic:${model}`,
+        target: { kind: 'anthropic' as const, model },
+      };
+    }
+    const profile = resolveAcpProfile(config, slot.agent);
+    return {
+      index,
+      runId,
+      label,
+      promptNote: slot.prompt,
+      fullPrompt,
+      agentDisplay: `acp:${profile.id}`,
+      target: { kind: 'acp' as const, profile },
+    };
+  });
+
+  const store = new TaskStore(args.cwd);
+  const current = await checkedOut(args.cwd);
+  const title = deriveTitle(prompt, explicitTitle);
+  const allAnthropic = resolvedSlots.every((slot) => slot.target.kind === 'anthropic');
+  const task = await store.create({
+    title,
+    agent: allAnthropic ? { kind: 'anthropic', model: (resolvedSlots[0]!.target as { kind: 'anthropic'; model: string }).model } : { kind: 'acp' },
+    branch: current.branch,
+  });
+  const binding = await resolveAcpBinding(store, task.id);
+  const log = new DiagnosticLog();
+  const reader = new PromptReader(io.stdin, io.stdout, Boolean(io.isTTY));
+
+  type RuntimeSlot = (typeof resolvedSlots)[number] & {
+    state: 'running' | 'waiting_review' | 'ended';
+    editsFile: string;
+    edits?: EditSession;
+    tools?: EditToolServer;
+    session?: AcpSession | ApiSession;
+    applySettled?: () => void;
+    failure?: string;
+    noSubmissionReply?: string;
+  };
+
+  interface PendingCliReview {
+    slot: RuntimeSlot;
+    submission: EditSubmission;
+    signal: AbortSignal;
+    resolve: (verdict: EditVerdict) => void;
+    reject: (reason: Error) => void;
+  }
+
+  const runtimeSlots: RuntimeSlot[] = resolvedSlots.map((slot) => ({
+    ...slot,
+    state: 'running',
+    editsFile: path.join(store.directory, 'edits', `${task.id}.${slot.runId}.json`),
+  }));
+
+  const readyQueue: PendingCliReview[] = [];
+  const deferredQueue: PendingCliReview[] = [];
+  let wakeCoordinator: (() => void) | undefined;
+  const notifyCoordinator = () => {
+    const fn = wakeCoordinator;
+    wakeCoordinator = undefined;
+    fn?.();
+  };
+  const waitForWake = () =>
+    new Promise<void>((resolve) => {
+      wakeCoordinator = resolve;
+    });
+
+  let stopped = false;
+  let interruptedBySignal = false;
+  let acceptedSlot: RuntimeSlot | undefined;
+  let appliedFiles = 0;
+
+  const stopSiblings = (exceptRunId?: string) => {
+    for (const slot of runtimeSlots) {
+      if (slot.runId === exceptRunId) continue;
+      void slot.session?.disconnect().catch(() => undefined);
+    }
+  };
+
+  const requestStopAll = () => {
+    if (stopped) return;
+    stopped = true;
+    stopSiblings();
+    notifyCoordinator();
+  };
+
+  const onSigint = () => {
+    interruptedBySignal = true;
+    requestStopAll();
+  };
+  process.once('SIGINT', onSigint);
+  process.once('SIGTERM', onSigint);
+
+  const validate = async () => {
+    if (stopped || acceptedSlot) throw new Error('Task stopped.');
+    const now = await checkedOut(args.cwd);
+    if (task.branch !== null && now.branch !== task.branch) {
+      throw new Error(`Task belongs to branch "${task.branch}", but "${now.branch ?? 'detached HEAD'}" is checked out.`);
+    }
+    await validateAcpBinding(store, binding);
+  };
+
+  const launchSlot = async (slot: RuntimeSlot): Promise<void> => {
+    slot.edits = new EditSession({
+      root: args.cwd,
+      store: fileEditStore(slot.editsFile),
+      log,
+      review: (submission, signal) =>
+        new Promise<EditVerdict>((resolve, reject) => {
+          if (signal.aborted || stopped || acceptedSlot) {
+            reject(new Error('Stopped before deciding.'));
+            return;
+          }
+          slot.state = 'waiting_review';
+          const item: PendingCliReview = {
+            slot,
+            submission,
+            signal,
+            resolve: (verdict) => {
+              slot.state = 'running';
+              resolve(verdict);
+              notifyCoordinator();
+            },
+            reject,
+          };
+          signal.addEventListener(
+            'abort',
+            () => {
+              const rIdx = readyQueue.indexOf(item);
+              if (rIdx >= 0) readyQueue.splice(rIdx, 1);
+              const dIdx = deferredQueue.indexOf(item);
+              if (dIdx >= 0) deferredQueue.splice(dIdx, 1);
+              reject(new Error('The submission was withdrawn.'));
+              notifyCoordinator();
+            },
+            { once: true },
+          );
+          readyQueue.push(item);
+          notifyCoordinator();
+        }),
+      applied: (submission) => {
+        acceptedSlot = slot;
+        appliedFiles = new Set(submission.records.map((record) => record.path)).size;
+        stopSiblings(slot.runId);
+        slot.applySettled?.();
+        slot.applySettled = undefined;
+        notifyCoordinator();
+      },
+      stale: (failures) => {
+        const lines = failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`).join('; ');
+        io.stderr.write(`Nothing was applied for ${slot.label} (${lines}). Asking ${slot.label} to update against your current files…\n`);
+        slot.applySettled?.();
+        slot.applySettled = undefined;
+        notifyCoordinator();
+      },
+    });
+
+    try {
+      if (slot.target.kind === 'anthropic') {
+        const apiSession = new ApiSession({
+          binding,
+          model: slot.target.model,
+          edits: slot.edits,
+          client: io.client ?? (() => new Anthropic()),
+          validate,
+          changed: () => {},
+          log,
+        });
+        slot.session = apiSession;
+        await apiSession.connect();
+        if (!stopped && !acceptedSlot) await apiSession.send(slot.fullPrompt);
+      } else {
+        const tools = await EditToolServer.start(slot.edits, log);
+        slot.tools = tools;
+        let warnedUnconnected = false;
+        const acpSession = new AcpSession({
+          binding,
+          validate,
+          tools: {
+            instructions: EDIT_INSTRUCTIONS,
+            mcpServers: [tools.descriptor()],
+            turnStarted: () => {
+              slot.edits!.turnStarted();
+              if (!tools.connected && !warnedUnconnected) {
+                warnedUnconnected = true;
+                io.stderr.write(`Warning: candidate "${slot.label}" has not connected to Warden's MCP edit tools, so it may be unable to propose edits.\n`);
+              }
+            },
+          },
+          allowedTools: () => config.allowedTools,
+          changed: () => {},
+          log,
+        });
+        slot.session = acpSession;
+        await acpSession.connect(slot.target.profile);
+        if (!stopped && !acceptedSlot) await acpSession.send(slot.fullPrompt);
+      }
+
+      if (!stopped && !acceptedSlot && !slot.edits.snapshot().finished) {
+        slot.noSubmissionReply = slot.session.lastReply().trim();
+      }
+    } catch (error) {
+      if (!stopped && !acceptedSlot) {
+        slot.failure = slot.session?.lastError() ?? acpErrorMessage(error);
+      }
+    } finally {
+      slot.state = 'ended';
+      slot.applySettled?.();
+      slot.applySettled = undefined;
+      await slot.session?.close().catch(() => undefined);
+      await slot.tools?.close().catch(() => undefined);
+      notifyCoordinator();
+    }
+  };
+
+  try {
+    io.stdout.write(
+      `Task ${task.id.slice(0, 8)}: ${task.title} (${runtimeSlots.length}× Multi-Run: ${runtimeSlots.map((s) => `${s.label} [${s.agentDisplay}]`).join(', ')})\n`,
+    );
+
+    const slotPromises = runtimeSlots.map((slot) => launchSlot(slot));
+
+    const pruneAborted = (queue: PendingCliReview[]) => {
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (queue[i]!.signal.aborted) queue.splice(i, 1);
+      }
+    };
+
+    while (!stopped && !acceptedSlot) {
+      pruneAborted(readyQueue);
+      pruneAborted(deferredQueue);
+
+      let current = readyQueue.shift();
+      if (!current) {
+        const anyRunning = runtimeSlots.some((slot) => slot.state === 'running');
+        if (!anyRunning && deferredQueue.length > 0) {
+          current = deferredQueue.shift();
+        } else if (!anyRunning && deferredQueue.length === 0) {
+          break;
+        } else {
+          await waitForWake();
+          continue;
+        }
+      }
+
+      if (!current) continue;
+      const activeReview = current;
+      const { slot, submission, signal } = activeReview;
+      const preview = await previewEdits(args.cwd, slot.edits!.snapshot().list);
+      const headerLine = `[Candidate ${slot.index + 1}/${runtimeSlots.length}: ${slot.label} (${slot.agentDisplay})]${slot.promptNote ? ` — "${slot.promptNote}"` : ''}`;
+      io.stdout.write(`\n${headerLine}\n${formatSubmissionReview(preview, submission, { color: args.color })}\n\n`);
+
+      while (!signal.aborted && !stopped && !acceptedSlot) {
+        const hasOtherCandidates =
+          readyQueue.length > 0 || deferredQueue.length > 0 || runtimeSlots.some((other) => other !== slot && other.state === 'running');
+        const promptText = hasOtherCandidates
+          ? `Accept ${slot.label} [y], next candidate [s], stop all [q], or type feedback to reject ${slot.label}: `
+          : `Accept ${slot.label} [y], stop all [q], or type feedback to reject ${slot.label}: `;
+        const answer = await reader.ask(promptText, signal);
+        if (answer === undefined || signal.aborted || stopped || acceptedSlot) {
+          if (!signal.aborted && !acceptedSlot) {
+            requestStopAll();
+            activeReview.reject(new Error('Stopped before deciding.'));
+          }
+          break;
+        }
+        const trimmed = answer.trim();
+        if (!trimmed) continue;
+        const lower = trimmed.toLowerCase();
+        if (lower === 'q' || lower === 'quit' || lower === 'stop') {
+          requestStopAll();
+          activeReview.reject(new Error('Stopped by user.'));
+          break;
+        }
+        if ((lower === 's' || lower === 'skip' || lower === 'next') && hasOtherCandidates) {
+          deferredQueue.push(activeReview);
+          if (readyQueue.length === 0 && runtimeSlots.some((other) => other !== slot && other.state === 'running')) {
+            io.stdout.write(`Deferred ${slot.label}; waiting for other candidates…\n`);
+          }
+          break;
+        }
+        if (lower === 'y' || lower === 'yes' || lower === 'a' || lower === 'accept') {
+          const settled = new Promise<void>((resolve) => {
+            slot.applySettled = resolve;
+          });
+          activeReview.resolve({ decision: 'accept' });
+          await settled;
+          break;
+        }
+        const feedback = parseRejectFeedback(trimmed);
+        if (!feedback) continue;
+        io.stdout.write(`Sending feedback to ${slot.label}…\n`);
+        activeReview.resolve({ decision: 'reject', comment: feedback });
+        break;
+      }
+    }
+
+    await Promise.allSettled(slotPromises);
+    await Promise.allSettled(runtimeSlots.map((slot) => rm(slot.editsFile, { force: true })));
+
+    if (acceptedSlot) {
+      await store.markApplied(task.id);
+      io.stdout.write(`Accepted ${acceptedSlot.label} — applied (${appliedFiles} ${appliedFiles === 1 ? 'file' : 'files'} written).\n`);
+      return 0;
+    }
+
+    if (stopped) {
+      io.stderr.write('Stopped. Nothing was written to your files.\n');
+      return interruptedBySignal ? 130 : 1;
+    }
+
+    for (const slot of runtimeSlots) {
+      if (slot.failure) {
+        io.stderr.write(`[${slot.label}] Task failed: ${slot.failure}\n`);
+      } else if (slot.noSubmissionReply !== undefined) {
+        io.stderr.write(
+          slot.noSubmissionReply
+            ? `[${slot.label}] No submission: finished without calling submit.\n${slot.noSubmissionReply.slice(0, 500)}\n`
+            : `[${slot.label}] No submission: finished without calling submit.\n`,
+        );
+      }
+    }
+    return 1;
+  } finally {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigint);
+    reader.close();
+    await Promise.allSettled(
+      runtimeSlots.map(async (slot) => {
+        await slot.session?.close().catch(() => undefined);
+        await slot.tools?.close().catch(() => undefined);
+      }),
+    );
+  }
+}
+
 async function runTaskPrompt(
   args: ParsedCliArgs,
   configOpts: LoadCliConfigOptions,
@@ -294,6 +665,7 @@ async function runTaskPrompt(
   explicitTitle: string | undefined,
   io: CliIo,
 ): Promise<number> {
+  if (args.multi) return runMultiTaskPrompt(args, configOpts, prompt, explicitTitle, io);
   await ensureFolder(args.cwd);
   const config = await loadCliConfig(configOpts);
   const channel = args.channel ?? config.channel;

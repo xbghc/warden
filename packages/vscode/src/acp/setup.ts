@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
-import { AcpReadinessCheck, acpErrorDiagnostic, parseAcpProfiles, parseAllowedTools } from '@warden/engine';
-import type { AcpProfile, PerformanceLog } from '@warden/engine';
+import { AcpReadinessCheck, acpErrorDiagnostic, parseAcpProfiles, parseAllowedTools, parseMultiRunAgents } from '@warden/engine';
+import type { AcpProfile, MultiRunSlot, PerformanceLog } from '@warden/engine';
 import { DiagnosticLog, diagnosticError } from '@warden/shared';
 
 function profileValue() {
@@ -18,6 +18,13 @@ export function readAllowedTools(): string[] {
   // A folder's own settings cannot expand tool approvals configured in User or Remote User settings.
   const value = inspected?.globalValue === undefined ? inspected?.defaultValue : inspected.globalValue;
   return value === undefined ? ['*'] : parseAllowedTools(value);
+}
+
+export function readMultiRunAgents(): MultiRunSlot[] {
+  const inspected = vscode.workspace.getConfiguration('warden').inspect<unknown>('multiRunAgents');
+  // Multi-run agent selection and prompts come only from User or Remote User settings.
+  const value = inspected?.globalValue === undefined ? inspected?.defaultValue : inspected.globalValue;
+  return value === undefined ? [] : parseMultiRunAgents(value);
 }
 
 /** Connects to the profile the user configured. Warden writes no profile itself: executable configuration is the user's. */
