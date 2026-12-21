@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { once } from 'node:events';
+import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import {
   client,
@@ -509,8 +510,29 @@ export class AcpSession {
     const turn = this.turn?.runtime === runtime ? this.turn : undefined;
     if (turn && ++turn.updates === 1) runtime.log.write('debug', 'acp.turn.first_update', { turn: turn.id, type: update.sessionUpdate });
     runtime.log.write('trace', 'acp.update', { turn: turn?.id, type: update.sessionUpdate });
-    if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+    if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
       runtime.log.write('debug', 'acp.tool', { turn: turn?.id, type: update.sessionUpdate, status: update.status, kind: update.kind });
+      if (this.options.fileActivity && Array.isArray(update.locations)) {
+        for (const loc of update.locations) {
+          if (!loc || typeof loc.path !== 'string' || !loc.path) continue;
+          const abs = path.isAbsolute(loc.path) ? loc.path : path.resolve(this.options.binding.folder, loc.path);
+          const rel = path.relative(this.options.binding.folder, abs);
+          const parts = rel.split(path.sep);
+          if (rel && parts[0] !== '..' && !path.isAbsolute(rel) && !parts.includes('.git')) {
+            this.options.fileActivity(parts.join('/'));
+            break;
+          }
+        }
+      }
+    }
+    if ((update as { sessionUpdate?: string }).sessionUpdate === 'session_info_update') {
+      const rawTitle = (update as { title?: unknown }).title;
+      if (typeof rawTitle === 'string') {
+        const cleanTitle = rawTitle.replace(/\s+/g, ' ').trim().slice(0, 120);
+        if (cleanTitle) this.options.sessionTitle?.(cleanTitle);
+      }
+      return;
+    }
     if (update.sessionUpdate === 'config_option_update' || update.sessionUpdate === 'current_mode_update') {
       applySessionControlUpdate(runtime.controls, notification);
       return;

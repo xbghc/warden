@@ -148,6 +148,38 @@ async function handleWorkbenchPrompt(id, text) {
   }
   const mcp = await openMcp();
   try {
+    if (text.startsWith('Long verbose prompt:')) {
+      writeFileSync(`${journal}.naming-wait`, '1');
+      const d1 = Date.now() + 15_000;
+      while (!existsSync(`${journal}.do-name`) && Date.now() < d1) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      try {
+        unlinkSync(`${journal}.do-name`);
+      } catch {}
+      try {
+        unlinkSync(`${journal}.naming-wait`);
+      } catch {}
+      await mcp.call('set_title', { title: '  Agent-named greeting update  ' });
+      const current = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trim();
+      await mcp.call('add_edit', { path: 'README.md', old_text: current, new_text: 'Named Greeting' });
+      writeFileSync(`${journal}.named-progress`, '1');
+      const d2 = Date.now() + 15_000;
+      while (!existsSync(`${journal}.do-submit`) && Date.now() < d2) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      try {
+        unlinkSync(`${journal}.do-submit`);
+      } catch {}
+      try {
+        unlinkSync(`${journal}.named-progress`);
+      } catch {}
+      // A second set_title tests that a user rename locks the title against later agent overrides.
+      await mcp.call('set_title', { title: 'Late ignored agent title' });
+      await mcp.call('submit', { summary: 'Named and proposed greeting' });
+      answer(id, 'Completed named task');
+      return;
+    }
     if (text.startsWith('Multi-run greeting')) {
       const minimal = text.includes('VARIANT_MINIMAL');
       const current = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trim();

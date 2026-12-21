@@ -42,6 +42,8 @@ export interface AcpSessionOptions {
   tools: { instructions: string; mcpServers: McpServer[]; turnStarted(): void };
   allowedTools?(): readonly string[];
   changed(): void;
+  sessionTitle?(title: string): void;
+  fileActivity?(relativePath: string): void;
   report?(diagnostic: string): void;
   log?: DiagnosticLog;
   connectionFailed?(profile: AcpProfile, message: string): void;

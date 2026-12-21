@@ -1,8 +1,8 @@
 import type { RequestPermissionRequest, ToolCallUpdate } from '@agentclientprotocol/sdk';
 
 const mutating = new Set(['edit', 'delete', 'move', 'execute']);
-const ownToolName = /^(?:(?:mcp__)?warden(?:__|\/|:|\.))?(?:add_edit|add_file|remove_edit|submit)$/;
-const ownToolTitle = /(?:^|[^a-zA-Z0-9_])(?:add_edit|add_file|remove_edit|submit)(?:$|[^a-zA-Z0-9_])/;
+const ownToolName = /^(?:(?:mcp__)?warden(?:__|\/|:|\.))?(?:add_edit|add_file|remove_edit|submit|set_title)$/;
+const ownToolTitle = /(?:^|[^a-zA-Z0-9_])(?:add_edit|add_file|remove_edit|submit|set_title)(?:$|[^a-zA-Z0-9_])/;
 
 export type PermissionOutcome = { outcome: 'cancelled' } | { outcome: 'selected'; optionId: string };
 export type PermissionDecision = {

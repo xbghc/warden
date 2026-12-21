@@ -26,7 +26,9 @@ describe('ACP deterministic tool permissions', () => {
       { kind: 'edit' as const, name: 'mcp__warden__add_file' },
       { kind: 'other' as const, name: 'warden/remove_edit' },
       { kind: 'other' as const, name: 'warden:submit' },
+      { kind: 'other' as const, name: 'mcp__warden__set_title' },
       { kind: 'edit' as const, title: 'warden: add_edit' },
+      { kind: 'other' as const, title: 'warden: set_title' },
     ]) {
       expect(decidePermission(request(toolCall), [])).toEqual({
         decision: 'own_tool',

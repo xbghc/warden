@@ -19,11 +19,13 @@ export interface WorkbenchCandidateCard {
   notices: string[];
   files: WorkbenchFileItem[];
   canStop: boolean;
+  editCount?: number;
 }
 
 export interface WorkbenchTaskCard {
   id: string;
   title: string;
+  naming?: boolean;
   channelLabel: string;
   status: WorkbenchCardStatus;
   statusLabel: string;
@@ -31,6 +33,7 @@ export interface WorkbenchTaskCard {
   notices: string[];
   files: WorkbenchFileItem[];
   canStop: boolean;
+  editCount?: number;
   candidates?: WorkbenchCandidateCard[];
 }
 
@@ -164,6 +167,25 @@ export function parseWorkbenchClientMessage(value: unknown): WorkbenchClientMess
   }
 }
 
+function compactRunningPath(relativePath: string): string {
+  if (relativePath.length <= 32) return relativePath;
+  const parts = relativePath.split('/');
+  return parts.length >= 2 ? parts.slice(-2).join('/') : relativePath.slice(-32);
+}
+
+function formatRunningStep(activity: string | undefined, live?: { activeAction?: 'inspecting' | 'editing'; activeFile?: string }, queuedComments = 0): string {
+  let baseLabel: string;
+  if (activity === 'Connecting') {
+    baseLabel = 'Connecting…';
+  } else if (live?.activeFile) {
+    const short = compactRunningPath(live.activeFile);
+    baseLabel = live.activeAction === 'editing' ? `Editing ${short}` : `Inspecting ${short}`;
+  } else {
+    baseLabel = 'Reading files & proposing edits…';
+  }
+  return queuedComments > 0 ? `${baseLabel} · ${queuedComments} queued ${queuedComments === 1 ? 'comment' : 'comments'}` : baseLabel;
+}
+
 export function buildWorkbenchViewModel(
   state: WorkbenchState,
   options: {
@@ -235,15 +257,14 @@ export function buildWorkbenchViewModel(
           };
         }
         if (cand.running || cand.activity === 'Connecting' || cand.activity === 'Running') {
-          const baseLabel = cand.activity === 'Connecting' ? 'Connecting…' : 'Reading files & proposing edits…';
           return {
             ...baseFields,
             status: 'running',
-            statusLabel:
-              cand.queuedComments > 0 ? `${baseLabel} · ${cand.queuedComments} queued ${cand.queuedComments === 1 ? 'comment' : 'comments'}` : baseLabel,
+            statusLabel: formatRunningStep(cand.activity, cand, cand.queuedComments),
             notices: candErrors,
             files: [],
             canStop: cand.canStop,
+            ...(cand.editCount && cand.editCount > 0 ? { editCount: cand.editCount } : {}),
           };
         }
         if (cand.activity === 'Failed' || candErrors.length > 0) {
@@ -305,7 +326,7 @@ export function buildWorkbenchViewModel(
         statusLabel = `Ready for Review · ${readyCount}/${total}`;
       } else if (runningCount > 0) {
         status = 'running';
-        statusLabel = `0/${total} ready · Running`;
+        statusLabel = `0/${total} ready`;
       } else if (stoppingCount > 0) {
         status = 'stopping';
         statusLabel = 'Stopping…';
@@ -324,9 +345,11 @@ export function buildWorkbenchViewModel(
       }
 
       const primary = readyCandidates[0] ?? candidateCards[0]!;
+      const isNaming = Boolean(state.naming?.includes(task.id) && status === 'running');
       cards.push({
         id: task.id,
         title: task.title,
+        ...(isNaming ? { naming: true } : {}),
         channelLabel: `${total}× Multi-Run`,
         status,
         statusLabel,
@@ -375,16 +398,19 @@ export function buildWorkbenchViewModel(
     }
     if (running || activity === 'Connecting' || activity === 'Running') {
       const queued = state.queuedComments?.[task.id] ?? 0;
-      const baseLabel = activity === 'Connecting' ? 'Connecting…' : 'Reading files & proposing edits…';
+      const live = state.progress?.[task.id];
+      const isNaming = Boolean(state.naming?.includes(task.id));
       cards.push({
         id: task.id,
         title: task.title,
+        ...(isNaming ? { naming: true } : {}),
         channelLabel,
         status: 'running',
-        statusLabel: queued > 0 ? `${baseLabel} · ${queued} queued ${queued === 1 ? 'comment' : 'comments'}` : baseLabel,
+        statusLabel: formatRunningStep(activity, live, queued),
         notices: taskErrors,
         files: [],
         canStop: true,
+        ...(live?.editCount && live.editCount > 0 ? { editCount: live.editCount } : {}),
       });
       continue;
     }

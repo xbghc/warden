@@ -142,6 +142,9 @@ interface RpcTaskGroup {
   multi: boolean;
   runs: Map<string, RpcCandidateRun>;
   acceptedRunId?: string;
+  namedByRunId?: string;
+  userRenamed?: boolean;
+  titleQueue: Promise<void>;
 }
 
 interface JsonRpcRequest {
@@ -602,8 +605,29 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       binding,
       multi: useMulti,
       runs: new Map(),
+      titleQueue: Promise.resolve(),
     };
     groups.set(task.id, group);
+
+    const applyRpcTitle = (runId: string, newTitle: string, fromSessionInfo = false) => {
+      if (closed || deleting.has(task.id) || group.userRenamed) return;
+      if (fromSessionInfo && group.namedByRunId) return;
+      if (group.namedByRunId && group.namedByRunId !== runId) return;
+      group.namedByRunId = runId;
+      group.titleQueue = group.titleQueue
+        .then(async () => {
+          if (closed || deleting.has(task.id) || group.userRenamed) return;
+          const renamed = await store.rename(task.id, newTitle);
+          group.binding = { ...group.binding, title: renamed.title };
+          for (const run of group.runs.values()) {
+            run.binding = group.binding;
+            run.session?.retitle(renamed.title);
+          }
+          scheduleBroadcast();
+        })
+        .catch(() => undefined);
+      return group.titleQueue;
+    };
 
     for (const spec of slotSpecs) {
       const editsFile =
@@ -629,6 +653,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         root: args.cwd,
         store: fileEditStore(editsFile),
         log,
+        titled: (newTitle) => applyRpcTitle(spec.runId, newTitle),
         review: (submission, signal) =>
           new Promise<EditVerdict>((resolve, reject) => {
             if (signal.aborted || closed || group.acceptedRunId) {
@@ -746,6 +771,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
               },
               allowedTools: () => config.allowedTools,
               changed: () => scheduleBroadcast(),
+              sessionTitle: (newTitle) => void applyRpcTitle(candidate.runId, newTitle, true),
               log,
             });
             candidate.session = acpSession;
@@ -1081,6 +1107,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         const renamed = await store.rename(taskId, title);
         const group = groups.get(taskId);
         if (group) {
+          group.userRenamed = true;
           group.binding = { ...group.binding, title: renamed.title };
           for (const run of group.runs.values()) {
             run.binding = group.binding;

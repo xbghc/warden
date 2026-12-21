@@ -425,11 +425,27 @@ async function runMultiTaskPrompt(
     await validateAcpBinding(store, binding);
   };
 
+  let namedBySlot: string | undefined;
+  let titleQueue: Promise<void> = Promise.resolve();
+  const applySlotTitle = (slotId: string, newTitle: string) => {
+    if (stopped || (namedBySlot && namedBySlot !== slotId)) return;
+    namedBySlot = slotId;
+    titleQueue = titleQueue
+      .then(async () => {
+        const renamed = await store.rename(task.id, newTitle);
+        binding.title = renamed.title;
+        for (const s of runtimeSlots) s.session?.retitle(renamed.title);
+      })
+      .catch(() => undefined);
+    return titleQueue;
+  };
+
   const launchSlot = async (slot: RuntimeSlot): Promise<void> => {
     slot.edits = new EditSession({
       root: args.cwd,
       store: fileEditStore(slot.editsFile),
       log,
+      titled: (newTitle) => applySlotTitle(slot.runId, newTitle),
       review: (submission, signal) =>
         new Promise<EditVerdict>((resolve, reject) => {
           if (signal.aborted || stopped || acceptedSlot) {
@@ -704,10 +720,26 @@ async function runTaskPrompt(
   process.once('SIGINT', onSigint);
   process.once('SIGTERM', onSigint);
 
+  let session: AcpSession | ApiSession | undefined;
+  let singleTitleQueue: Promise<void> = Promise.resolve();
+  let agentTitled = false;
+  const applyAgentTitle = (newTitle: string, explicit: boolean) => {
+    if (stopped || (!explicit && agentTitled)) return;
+    if (explicit) agentTitled = true;
+    singleTitleQueue = singleTitleQueue
+      .then(async () => {
+        const renamed = await store.rename(task.id, newTitle);
+        binding.title = renamed.title;
+        session?.retitle(renamed.title);
+      })
+      .catch(() => undefined);
+    return singleTitleQueue;
+  };
   const edits = new EditSession({
     root: args.cwd,
     store: fileEditStore(editsFile),
     log,
+    titled: (newTitle) => applyAgentTitle(newTitle, true),
     review: async (submission, signal): Promise<EditVerdict> => {
       const preview = await previewEdits(args.cwd, edits.snapshot().list);
       io.stdout.write(`\n${formatSubmissionReview(preview, submission, { color: args.color })}\n\n`);
@@ -750,7 +782,6 @@ async function runTaskPrompt(
   };
 
   let tools: EditToolServer | undefined;
-  let session: AcpSession | ApiSession | undefined;
 
   try {
     io.stdout.write(`Task ${task.id.slice(0, 8)}: ${task.title} (${channel === 'anthropic' ? `anthropic:${model}` : `acp:${profile!.id}`})\n`);
@@ -787,6 +818,9 @@ async function runTaskPrompt(
           },
         },
         allowedTools: () => config.allowedTools,
+        sessionTitle: (newTitle) => {
+          void applyAgentTitle(newTitle, false);
+        },
         changed: () => {},
         log,
       });

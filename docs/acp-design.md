@@ -17,11 +17,11 @@ It offers the agent no filesystem and no terminal. There are no `fs/read_text_fi
 `fs/write_text_file` or `terminal/*` handlers, no shell runner and no sandbox, and an agent that
 needs them does not fit.
 
-The agent reads the user's folder with its own tools and changes nothing there. It proposes through
-four tools that Warden serves (`add_edit`, `add_file`, `remove_edit`, `submit`), and files are
-written only when the user accepts a submission. Each task run starts one local MCP server for
-those tools (`packages/engine/src/edits/mcp.ts`) and names it as the only stdio entry in
-`mcpServers` of `session/new`.
+The agent reads the user's folder with its own tools and changes nothing there. It names the task
+and proposes through five tools that Warden serves (`set_title`, `add_edit`, `add_file`,
+`remove_edit`, `submit`), and files are written only when the user accepts a submission. Each task
+run starts one local MCP server for those tools (`packages/engine/src/edits/mcp.ts`) and names it as
+the only stdio entry in `mcpServers` of `session/new`.
 
 A task session runs with the user's folder, the first VS Code workspace folder, as the working
 directory of its process and session. That gives the agent its project; it does not confine what a
@@ -32,8 +32,9 @@ local process can read, write or run. An agent's own permissions remain the agen
 Every `session/request_permission` is answered immediately (`decidePermission` in
 `packages/engine/src/acp/read-permissions.ts`):
 
-- Warden's own four MCP edit tools (`add_edit`, `add_file`, `remove_edit`, `submit`), without diff
-  or terminal content and not of kind `execute`, receive the unique `allow_once` option.
+- Warden's own five MCP edit tools (`set_title`, `add_edit`, `add_file`, `remove_edit`, `submit`),
+  without diff or terminal content and not of kind `execute`, receive the unique `allow_once`
+  option.
 - Requests of kind `edit`, `delete`, `move` or `execute`, and any request whose tool call carries
   diff or terminal content, receive `reject_once`, or the cancelled outcome when none is offered.
 - All other requests are tested against the profile's `allowedTools` or `warden.acpAllowedTools`

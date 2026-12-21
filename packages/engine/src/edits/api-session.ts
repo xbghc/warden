@@ -11,6 +11,7 @@ export interface ApiSessionOptions {
   client(): Anthropic;
   validate(): Promise<void>;
   changed(): void;
+  fileActivity?(relativePath: string): void;
   log?: DiagnosticLog;
 }
 
@@ -61,6 +62,12 @@ export class ApiSession {
       log: this.options.log,
       onText: (delta) => {
         if (this.reply.length < MAX_REPLY) this.reply = (this.reply + delta).slice(0, MAX_REPLY);
+      },
+      onTool: ({ name, input }) => {
+        if (name === 'read_file' && input && typeof input === 'object' && typeof (input as { path?: unknown }).path === 'string') {
+          const clean = (input as { path: string }).path.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+          if (clean && !clean.startsWith('..')) this.options.fileActivity?.(clean);
+        }
       },
     });
     this.status = 'connected';

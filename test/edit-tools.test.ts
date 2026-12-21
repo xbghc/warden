@@ -240,7 +240,7 @@ describe('edit tool relay', () => {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-  it('reports whether the agent has connected and serves the four tools through the relay', async () => {
+  it('reports whether the agent has connected and serves the five tools through the relay', async () => {
     const tools = await EditToolServer.start(edits().session);
     try {
       expect(tools.connected).toBe(false);
@@ -254,7 +254,13 @@ describe('edit tool relay', () => {
       await vi.waitFor(() => expect(lines.length).toBe(2));
       expect(tools.connected).toBe(true);
       expect(JSON.parse(lines[0]!).result).toMatchObject({ protocolVersion: '2025-06-18', serverInfo: { name: 'warden' } });
-      expect(JSON.parse(lines[1]!).result.tools.map((tool: { name: string }) => tool.name)).toEqual(['add_edit', 'add_file', 'remove_edit', 'submit']);
+      expect(JSON.parse(lines[1]!).result.tools.map((tool: { name: string }) => tool.name)).toEqual([
+        'add_edit',
+        'add_file',
+        'remove_edit',
+        'submit',
+        'set_title',
+      ]);
       relay.kill();
       await vi.waitFor(() => expect(tools.connected).toBe(false));
     } finally {
@@ -330,6 +336,7 @@ describe('edit agent', () => {
       'add_file',
       'remove_edit',
       'submit',
+      'set_title',
     ]);
     expect(results(m.requests[1]!)).toEqual(['const a = 1;\nconst b = 2;\n', 'src/', 'src/a.ts:2: const b = 2;\nsrc/b.ts:1: export const b = 1;']);
     expect(results(m.requests[2]!)).toEqual([
@@ -519,5 +526,41 @@ describe('edit session', () => {
     expect((await f.call('add_edit', { path: 'src', old_text: 'a', new_text: 'b' })).text).toContain('not a regular file');
     expect((await f.call('submit', { summary: 's' })).text).toContain('nothing_to_submit');
     expect(await readFile(path.join(outside, 'secret.txt'), 'utf8')).toBe('secret');
+  });
+
+  it('normalizes agent-assigned titles from set_title and submit and reports edit activity', async () => {
+    const titles: string[] = [];
+    const activity: unknown[] = [];
+    const user = reviewer();
+    const session = new EditSession({
+      root: primary,
+      store: fileEditStore(path.join(directory, 'state', 'titled-edits.json')),
+      review: user.review,
+      applied: () => {},
+      titled: (title) => {
+        titles.push(title);
+      },
+      editActivity: (event) => {
+        activity.push(event);
+      },
+    });
+    const signal = new AbortController().signal;
+    expect((await session.call('set_title', { title: '   ' }, signal)).text).toContain('invalid_input');
+    expect(await session.call('set_title', { title: '  Extract   auth\n middleware  ' }, signal)).toEqual({
+      text: 'Task title set to "Extract auth middleware".',
+      isError: false,
+    });
+    await session.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 2;' }, signal);
+    await session.call('add_file', { path: 'src/c.ts', content: 'export const c = 3;\n' }, signal);
+    await session.call('remove_edit', { id: 2 }, signal);
+    const submitted = session.call('submit', { summary: 'Update a.', title: '  Raise constant a  ' }, signal);
+    (await user.next()).decide({ decision: 'accept' });
+    expect((await submitted).isError).toBe(false);
+    expect(titles).toEqual(['Extract auth middleware', 'Raise constant a']);
+    expect(activity).toEqual([
+      { action: 'editing', path: 'src/a.ts', count: 1 },
+      { action: 'editing', path: 'src/c.ts', count: 2 },
+      { action: 'removed', count: 1 },
+    ]);
   });
 });

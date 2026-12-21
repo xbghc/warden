@@ -31,6 +31,12 @@ export interface TaskCandidateSpec {
   fullPrompt: string;
 }
 
+export interface TaskLiveProgress {
+  activeAction?: 'inspecting' | 'editing';
+  activeFile?: string;
+  editCount: number;
+}
+
 export interface CandidateRunSnapshot {
   runId: string;
   label: string;
@@ -43,6 +49,9 @@ export interface CandidateRunSnapshot {
   activity?: string;
   detail?: string;
   queuedComments: number;
+  activeAction?: 'inspecting' | 'editing';
+  activeFile?: string;
+  editCount?: number;
 }
 
 export interface ReviewLifecycleHandlers {
@@ -78,6 +87,9 @@ interface CandidateRun {
   stopped: boolean;
   outcome?: TaskRunOutcome;
   error?: string;
+  activeAction?: 'inspecting' | 'editing';
+  activeFile?: string;
+  editCount: number;
 }
 
 interface TaskGroup {
@@ -88,6 +100,10 @@ interface TaskGroup {
   multi: boolean;
   runs: Map<string, CandidateRun>;
   acceptedRunId?: string;
+  named: boolean;
+  namedByRunId?: string;
+  userRenamed: boolean;
+  titleQueue: Promise<void>;
 }
 
 /** A submission one candidate agent is waiting on. */
@@ -204,11 +220,39 @@ export class AcpConversations {
       queuedComments: [],
       active: true,
       stopped: false,
+      editCount: 0,
     } as unknown as CandidateRun;
+
+    const key = this.key(folder, taskId);
+    const applyAgentTitle = (newTitle: string, fromSessionInfo = false) => {
+      if (this.closed || this.deleting.has(key) || group.userRenamed || group.acceptedRunId) return;
+      if (fromSessionInfo && group.named) return;
+      if (group.namedByRunId && group.namedByRunId !== candidate.runId) return;
+      group.named = true;
+      group.namedByRunId = candidate.runId;
+      group.titleQueue = group.titleQueue
+        .then(async () => {
+          if (this.closed || this.deleting.has(key) || group.userRenamed) return;
+          const renamed = await store.rename(taskId, newTitle);
+          this.retitle(folder, taskId, renamed.title);
+          this.taskChanged();
+        })
+        .catch(this.report);
+      return group.titleQueue;
+    };
 
     candidate.edits = new EditSession({
       root: folder,
       store: fileEditStore(editsFile),
+      titled: (newTitle) => applyAgentTitle(newTitle),
+      editActivity: (event) => {
+        candidate.editCount = event.count;
+        if (event.action === 'editing') {
+          candidate.activeAction = 'editing';
+          candidate.activeFile = event.path;
+        }
+        this.changed();
+      },
       review: (submission, signal) =>
         new Promise<EditVerdict>((resolve, reject) => {
           if (signal.aborted || group.acceptedRunId) {
@@ -294,6 +338,13 @@ export class AcpConversations {
       await validateAcpBinding(store, group.binding);
     };
     const changed = () => this.changed();
+    const onFileInspect = (relativePath: string) => {
+      if (candidate.activeAction !== 'editing' || candidate.editCount === 0) {
+        candidate.activeAction = 'inspecting';
+      }
+      candidate.activeFile = relativePath;
+      this.changed();
+    };
 
     if (spec.target.kind === 'anthropic') {
       candidate.session = new ApiSession({
@@ -303,6 +354,7 @@ export class AcpConversations {
         client: this.client,
         validate,
         changed,
+        fileActivity: onFileInspect,
         log: this.log,
       });
     } else {
@@ -327,6 +379,8 @@ export class AcpConversations {
         tools: { instructions: EDIT_INSTRUCTIONS, mcpServers: [tools.descriptor()], turnStarted },
         allowedTools: () => readAllowedTools(),
         changed,
+        sessionTitle: (newTitle) => void applyAgentTitle(newTitle, true),
+        fileActivity: onFileInspect,
         connectionFailed: this.connectionFailed,
         log: this.log,
         report: (diagnostic) => console.error(diagnostic),
@@ -370,6 +424,9 @@ export class AcpConversations {
       store,
       multi,
       runs: new Map(),
+      named: false,
+      userRenamed: false,
+      titleQueue: Promise.resolve(),
     };
 
     for (const spec of specs) {
@@ -612,7 +669,30 @@ export class AcpConversations {
       activity: this.candidateActivity(run),
       detail: run.review?.submission.summary || run.error,
       queuedComments: run.queuedComments.length,
+      ...(run.activeAction ? { activeAction: run.activeAction } : {}),
+      ...(run.activeFile ? { activeFile: run.activeFile } : {}),
+      ...(run.editCount > 0 ? { editCount: run.editCount } : {}),
     }));
+  }
+
+  isNaming(folder: string, taskId: string): boolean {
+    const key = this.key(folder, taskId);
+    if (this.opening.has(key)) return true;
+    const group = this.entries.get(key);
+    if (!group || group.named || group.userRenamed) return false;
+    return this.isRunning(folder, taskId) && !this.review(folder, taskId);
+  }
+
+  progress(folder: string, taskId: string): TaskLiveProgress | undefined {
+    const group = this.entries.get(this.key(folder, taskId));
+    if (!group || group.multi) return undefined;
+    const run = [...group.runs.values()][0];
+    if (!run || (!run.activeFile && run.editCount === 0)) return undefined;
+    return {
+      ...(run.activeAction ? { activeAction: run.activeAction } : {}),
+      ...(run.activeFile ? { activeFile: run.activeFile } : {}),
+      editCount: run.editCount,
+    };
   }
 
   queuedCommentCount(folder: string, taskId: string, runId?: string): number {
@@ -691,9 +771,14 @@ export class AcpConversations {
     return flushed;
   }
 
-  retitle(folder: string, taskId: string, title: string) {
+  retitle(folder: string, taskId: string, title: string, userInitiated = false) {
     const group = this.entries.get(this.key(folder, taskId));
-    if (!group || group.binding.title === title) return;
+    if (!group) return;
+    if (userInitiated) {
+      group.userRenamed = true;
+      group.named = true;
+    }
+    if (group.binding.title === title) return;
     group.binding = { ...group.binding, title };
     for (const run of group.runs.values()) {
       run.binding = group.binding;

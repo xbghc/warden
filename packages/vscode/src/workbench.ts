@@ -270,17 +270,22 @@ export class Workbench {
       ? [...new Set(this.conversations.reviews().flatMap((row) => (row.binding.folder === folder && here.has(row.binding.taskId) ? [row.binding.taskId] : [])))]
       : [];
     const running: string[] = [];
+    const naming: string[] = [];
     const activity: Record<string, string> = {};
     const details: Record<string, string> = {};
+    const progress: Record<string, { activeAction?: 'inspecting' | 'editing'; activeFile?: string; editCount: number }> = {};
     const queuedComments: Record<string, number> = {};
     const candidates: Record<string, CandidateRunSnapshot[]> = {};
     for (const task of this.tasks) {
       if (!folder) continue;
       if (this.conversations.isRunning(folder, task.id)) running.push(task.id);
+      if (this.conversations.isNaming(folder, task.id)) naming.push(task.id);
       const label = this.conversations.activity(folder, task.id);
       if (label) activity[task.id] = label;
       const detail = this.conversations.detail(folder, task.id);
       if (detail) details[task.id] = detail;
+      const live = this.conversations.progress(folder, task.id);
+      if (live) progress[task.id] = live;
       const queued = this.conversations.queuedCommentCount(folder, task.id);
       if (queued > 0) queuedComments[task.id] = queued;
       const taskCandidates = this.conversations.candidates(folder, task.id);
@@ -302,8 +307,10 @@ export class Workbench {
       multiRunCount,
       reviewing,
       running,
+      ...(naming.length > 0 ? { naming } : {}),
       activity,
       details,
+      ...(Object.keys(progress).length > 0 ? { progress } : {}),
       queuedComments,
       ...(Object.keys(candidates).length > 0 ? { candidates } : {}),
       errors: [...this.errors.values()],
@@ -675,7 +682,7 @@ export class Workbench {
     const title = await this.ask({ title: 'Rename Task', value: task.title, ignoreFocusOut: true });
     if (!title?.trim() || title.trim() === task.title) return;
     const renamed = await store.rename(task.id, title);
-    this.conversations.retitle(store.folder, task.id, renamed.title);
+    this.conversations.retitle(store.folder, task.id, renamed.title, true);
   }
 
   private async deleteTask(target?: TaskTarget) {

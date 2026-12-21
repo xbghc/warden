@@ -26,6 +26,10 @@ export interface EditSessionOptions {
   applied(submission: EditSubmission): void;
   /** An accepted submission no longer matched the files on disk; nothing was written and the agent was asked to redo them. */
   stale?(failures: readonly { id: number; reason: string }[]): void;
+  /** The agent assigned or refined a concise title for this task. */
+  titled?(title: string): void | Promise<void>;
+  /** Reports live edit-list mutations so the host can display the active target file and edit count. */
+  editActivity?(event: { action: 'editing'; path: string; count: number } | { action: 'removed'; count: number }): void;
   changed?(): void;
   log?: DiagnosticLog;
   maxFailures?: number;
@@ -35,7 +39,7 @@ export interface EditToolResult {
   isError: boolean;
 }
 const string = { type: 'string' };
-/** The four edit tools, independent of how they reach the model. */
+/** The five edit tools, independent of how they reach the model. */
 export const EDIT_TOOL_SPECS: { name: string; description: string; properties: Record<string, object>; required: string[] }[] = [
   {
     name: 'add_edit',
@@ -58,8 +62,14 @@ export const EDIT_TOOL_SPECS: { name: string; description: string; properties: R
   {
     name: 'submit',
     description: 'Submit all current edits for the user to review. Returns only after the user has decided.',
-    properties: { summary: string },
+    properties: { summary: string, title: string },
     required: ['summary'],
+  },
+  {
+    name: 'set_title',
+    description: 'Set a short, specific title for this task (3-8 words, in the same language as the request). Call this early once you understand the change.',
+    properties: { title: string },
+    required: ['title'],
   },
 ];
 
@@ -102,7 +112,7 @@ export async function resolveInRoot(root: string, input: unknown, allowRoot = fa
 }
 
 /**
- * One task's edit list and its four agent tools. The agent keeps reading the user's files as
+ * One task's edit list and its five agent tools. The agent keeps reading the user's files as
  * they are; only an accepted submission writes to them.
  */
 export class EditSession {
@@ -152,10 +162,18 @@ export class EditSession {
       if (this.finished) throw new EditError('task_finished', 'The edits were applied and this task is finished.');
       if (this.pending) throw new EditError('pending_review', 'A submission is waiting for the user. Wait for submit to return.');
       const args = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+      if (name === 'set_title') {
+        const cleanTitle = typeof args.title === 'string' ? args.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+        if (!cleanTitle) throw new EditError('invalid_input', 'title must be a non-empty string.');
+        await this.options.titled?.(cleanTitle);
+        this.log.write('info', 'edits.title.set', { length: cleanTitle.length });
+        return { result: { text: `Task title set to "${cleanTitle}".`, isError: false } };
+      }
       if (name === 'submit') return { result: this.submit(args, signal).catch(fail) };
       if (name === 'remove_edit') {
         if (!Number.isSafeInteger(args.id)) throw new EditError('invalid_input', 'id must be an edit number.');
         await this.replace(removeEdit(this.list, args.id as number));
+        this.options.editActivity?.({ action: 'removed', count: this.list.records.length });
       } else if (name === 'add_edit' || name === 'add_file') await this.add(name, args);
       else throw new EditError('invalid_input', `Unknown tool ${name}.`);
       this.log.write('info', 'edits.tool.ok', { tool: name, records: this.list.records.length });
@@ -191,6 +209,7 @@ export class EditSession {
         const original = await this.read(file.absolute);
         await this.replace(addEdit(this.list, original, { path: file.relative, oldText: args.old_text, newText: args.new_text }).list);
       }
+      this.options.editActivity?.({ action: 'editing', path: file.relative, count: this.list.records.length });
       this.failures = 0;
     } catch (error) {
       if (error instanceof EditError) this.failures++;
@@ -200,6 +219,10 @@ export class EditSession {
 
   private async submit(args: Record<string, unknown>, signal: AbortSignal): Promise<EditToolResult> {
     if (!this.list.records.length) throw new EditError('nothing_to_submit', 'There are no edits to submit.');
+    if (typeof args.title === 'string') {
+      const cleanTitle = args.title.replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (cleanTitle) await this.options.titled?.(cleanTitle);
+    }
     const submission: EditSubmission = {
       id: randomUUID(),
       summary: typeof args.summary === 'string' ? args.summary.slice(0, 4_000) : '',

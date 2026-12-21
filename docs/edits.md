@@ -20,10 +20,11 @@ feedback from a submission decision arrives.
 
 | Tool | Input | Result |
 | --- | --- | --- |
+| `set_title` | `title` | Sets a concise task title (3 to 8 words, in the language of the request) |
 | `add_edit` | `path`, `old_text`, `new_text` | Current edits, one line each: number, path, first line of the original text |
 | `add_file` | `path`, `content` | Current edits; fails if the path exists |
 | `remove_edit` | `id` | Current edits; removes either kind of record |
-| `submit` | `summary` | Returns only after the user decides |
+| `submit` | `summary`, optional `title` | Returns only after the user decides |
 
 `submit` stays pending while the user reviews. A rejection returns the user's comment to the
 running turn and keeps the list. An acceptance matches every record again in the files as they are
@@ -39,7 +40,7 @@ The edit list does not depend on how the model is reached. `EditSession` takes t
 either of two transports.
 
 **Messages API.** `EditAgent` calls the Anthropic Messages API and runs the loop itself. The model
-has seven tools and nothing else: `read_file`, `list_files`, `search_files` and the four above.
+has eight tools and nothing else: `read_file`, `list_files`, `search_files` and the five above.
 It cannot write a file or run a command, because no such tool exists. `submit` is an ordinary
 awaited call with no timeout. Accepting a submission ends the loop without another request.
 `ApiSession` runs one task turn for the workbench, and `scripts/edit-agent.ts` runs the agent from
@@ -50,7 +51,7 @@ named in `session/new`. `EditToolServer` listens on a local socket inside a dire
 the user (a randomly named pipe on Windows) and offers the agent a stdio MCP entry that relays
 bytes to that socket. `AcpSessionOptions.tools` passes the entry and the instructions to a session.
 
-Warden approves its own four MCP edit tools and any non-mutating tools matched by
+Warden approves its own five MCP edit tools and any non-mutating tools matched by
 `warden.acpAllowedTools` (or the profile's `allowedTools`), and answers permission requests for
 edits, deletions, moves and commands with the one-time rejection the agent offers, or cancels them
 when it offers none. That stops an agent that asks before writing. It does not stop one configured

@@ -41,8 +41,9 @@ Each open task on the checked-out branch renders as its own card under segmented
 - **Ready for Review** (accented left border, shown in **Active** and **Review**) when a submission
   is waiting, showing the agent's summary, changed files (`Edited` / `New`), and full-width
   **Accept** and **Reject…** actions;
-- **Running** with a spinner, channel label and **Stop** button while the agent connects or
-  proposes edits;
+- **Running** with a single card-level spinner (`Naming task…` until the agent calls `set_title`),
+  channel and active file step, live proposed edit count chip and **Stop** button while the agent
+  connects or proposes edits;
 - **No Submission** or **Failed** (warning border) showing the agent's message or failure reason
   directly in the card with a **Delete** button;
 - **Stopped** when stopped by the user.
@@ -73,8 +74,9 @@ of duplicating task rows:
 
 - Single-run tasks render no candidate tab bar.
 - Multi-Run cards show a candidate tab strip under the task title (`label`, or derived `agent` /
-  `agent #1`, `agent #2`) with live status dots (ready, running, warning or stopped) and a one-line
-  slot summary (`agent` and optional per-slot `prompt`).
+  `agent #1`, `agent #2`) with static status dots (ready green, selected running blue, unselected
+  running hollow, warning or muted) and a one-line slot summary (`agent` and optional per-slot
+  `prompt`), keeping only one spinner in the card header pill while work is in progress.
 - Selecting a candidate tab switches the card's summary, changed file list, native diffs, inline
   diff comments, **Accept `<label>`**, **Reject…** (sending feedback only to that candidate) and
   individual **Stop** button (**Stop All** sits in the card header while any candidate is running).

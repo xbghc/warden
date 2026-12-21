@@ -32,6 +32,10 @@ export interface WorkbenchState {
   running: string[];
   activity: Record<string, string>;
   details: Record<string, string>;
+  /** Tasks currently awaiting an agent-assigned `set_title` name while actively running. */
+  naming?: string[];
+  /** Live active file and proposed edit count for running single-run tasks. */
+  progress?: Record<string, { activeAction?: 'inspecting' | 'editing'; activeFile?: string; editCount: number }>;
   /** Number of inline diff comments queued per task while its agent is busy working. */
   queuedComments?: Record<string, number>;
   /** Per-task candidate snapshots when a task was started in Multi-Run mode. */

@@ -458,4 +458,41 @@ exports.run = async () => {
   await eventually(() => workbench.tasks.find((row) => row.id === multiTodoTask.id)?.status === 'applied', 'the Multi-Run TODO task to apply');
   await eventually(() => agentRows().find(([action]) => action === 'processes')?.[1] === '1 running', 'sibling TODO candidate subprocesses to exit');
   assert.match(await read(source), /export const greet/);
+
+  await sendViewAction({ type: 'toggle-multi-run' });
+  assert.equal((await model()).multiRunEnabled, false);
+
+  console.log('Checking Agent Task Naming (set_title), live Editing file + editCount progress, and manual Rename locking');
+  await sendViewAction({
+    type: 'create-task',
+    requestId: 'req-named',
+    prompt: 'Long verbose prompt: please update the greeting line in README.md with a clean title',
+  });
+  const namedTaskId = workbench.tasks.at(-1).id;
+  await eventually(() => exists(`${fixture.journal}.naming-wait`), 'the running task to pause before calling set_title');
+  const beforeNamingCard = (await model()).cards.find((row) => row.id === namedTaskId);
+  assert.equal(beforeNamingCard?.naming, true, 'a running task awaits set_title in the Naming task… state');
+
+  await fs.writeFile(`${fixture.journal}.do-name`, 'go');
+  await eventually(() => exists(`${fixture.journal}.named-progress`), 'the agent to call set_title and add_edit');
+  await eventually(async () => {
+    const card = (await model()).cards.find((row) => row.id === namedTaskId);
+    return card?.naming === undefined && card?.title === 'Agent-named greeting update' && card?.statusLabel === 'Editing README.md' && card?.editCount === 1;
+  }, 'the running card to update live with the agent-assigned title, active file and proposed edit count');
+
+  // Manually renaming the task locks the title so a later set_title call from the agent cannot overwrite it.
+  workbench.ask = async () => 'User-locked greeting title';
+  await vscode.commands.executeCommand('warden.renameTask', namedTaskId);
+  assert.equal(workbench.tasks.find((row) => row.id === namedTaskId)?.title, 'User-locked greeting title');
+
+  await fs.writeFile(`${fixture.journal}.do-submit`, 'go');
+  await eventually(() => workbench.state().reviewing.includes(namedTaskId), 'the named task to reach review');
+  assert.equal(
+    workbench.tasks.find((row) => row.id === namedTaskId)?.title,
+    'User-locked greeting title',
+    'user rename stays locked against subsequent agent set_title calls',
+  );
+  await sendViewAction({ type: 'accept-edits', taskId: namedTaskId });
+  await eventually(() => workbench.tasks.find((row) => row.id === namedTaskId)?.status === 'applied', 'the named task to apply');
+  assert.equal(await read(readme), 'Named Greeting\n');
 };

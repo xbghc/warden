@@ -362,9 +362,19 @@ function buildMultiRunCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLT
   article.tabIndex = 0;
 
   const selected = pickActiveCandidate(card);
+  const totalCandidates = card.candidates!.length;
+  const readyCandidates = card.candidates!.filter((cand) => cand.status === 'review').length;
 
   const top = el('div', 'card__top');
-  if (card.status === 'review') {
+  // Option A: at most 1 spinner per card (in the card header pill while any candidate is active).
+  if (card.canStop) {
+    const pill = el('span', card.status === 'review' ? 'review-pill' : 'running-pill');
+    pill.append(
+      iconSpan('spinner', card.status === 'review' ? 'spin' : 'icon--accent spin'),
+      document.createTextNode(`${readyCandidates}/${totalCandidates} ready`),
+    );
+    top.append(pill);
+  } else if (card.status === 'review') {
     const pill = el('span', 'review-pill');
     pill.append(iconSpan('pr'), document.createTextNode(card.statusLabel));
     top.append(pill);
@@ -395,7 +405,8 @@ function buildMultiRunCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLT
   metaRight.append(hoverButtons(card.id));
   top.append(metaRight);
 
-  const title = el('div', 'card__title', card.title);
+  const title = el('div', card.naming ? 'card__title card__title--naming' : 'card__title', card.naming ? 'Naming task…' : card.title);
+  title.title = card.title;
   article.append(top, title);
 
   const strip = el('div', 'candidate-strip');
@@ -407,11 +418,14 @@ function buildMultiRunCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLT
     btn.type = 'button';
     btn.setAttribute('role', 'tab');
     btn.setAttribute('aria-selected', String(isActive));
+    // Option A: static status dots on candidate tabs (ready green, selected running blue, unselected running hollow).
     const dotClass =
       cand.status === 'review'
         ? 'cand-dot cand-dot--ready'
         : cand.status === 'running' || cand.status === 'stopping'
-          ? 'cand-dot cand-dot--running'
+          ? isActive
+            ? 'cand-dot cand-dot--active'
+            : 'cand-dot cand-dot--waiting'
           : cand.status === 'failed' || cand.status === 'no_submission'
             ? 'cand-dot cand-dot--warn'
             : 'cand-dot cand-dot--muted';
@@ -449,7 +463,11 @@ function buildMultiRunCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLT
   } else if (selected.status === 'running' || selected.status === 'stopping') {
     const runBox = el('div', 'cand-running');
     const left = el('div', 'cand-running__left');
-    left.append(iconSpan('spinner', 'icon--accent spin'), el('span', 'cand-running__text', selected.statusLabel));
+    // Option A: omit the duplicate body spinner; surface live file step and proposed edit count pill instead.
+    left.append(el('span', 'cand-running__text', selected.statusLabel));
+    if (selected.editCount && selected.editCount > 0) {
+      left.append(el('span', 'edit-count-chip', `${selected.editCount} ${selected.editCount === 1 ? 'edit' : 'edits'}`));
+    }
     const stopOne = el('button', 'stop-pill');
     stopOne.type = 'button';
     stopOne.disabled = !selected.canStop;
@@ -505,9 +523,14 @@ function buildRunningCard(card: WorkbenchTaskCard): HTMLElement {
   row.append(iconSpan('spinner', 'icon--accent spin'));
 
   const body = el('div', 'running-row__body');
-  const title = el('div', 'running-row__title', card.title);
+  const title = el('div', card.naming ? 'running-row__title running-row__title--naming' : 'running-row__title', card.naming ? 'Naming task…' : card.title);
   title.title = card.title;
-  const sub = el('div', 'running-row__sub', `${card.channelLabel} · ${card.statusLabel}`);
+  const sub = el('div', 'running-row__sub');
+  const subText = card.naming ? `“${card.title}”` : `${card.channelLabel} · ${card.statusLabel}`;
+  sub.append(el('span', 'running-row__sub-text', subText));
+  if (card.editCount && card.editCount > 0) {
+    sub.append(el('span', 'edit-count-chip', `${card.editCount} ${card.editCount === 1 ? 'edit' : 'edits'}`));
+  }
   body.append(title, sub);
   row.append(body);
 

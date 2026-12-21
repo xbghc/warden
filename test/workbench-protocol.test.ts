@@ -262,14 +262,18 @@ describe('workbench card view-model builder', () => {
       baseState({
         tasks: [task('r1', 'One'), task('r2', 'Two')],
         running: ['r1', 'r2'],
+        naming: ['r1'],
         activity: { r1: 'Running', r2: 'Running' },
+        progress: {
+          r2: { activeAction: 'editing', activeFile: 'src/auth/token.ts', editCount: 2 },
+        },
         queuedComments: { r1: 1, r2: 3 },
       }),
       { setupRequired: false, previews: new Map() },
     );
-    expect(queuedModel.cards.map((card) => card.statusLabel)).toEqual([
-      'Reading files & proposing edits… · 1 queued comment',
-      'Reading files & proposing edits… · 3 queued comments',
+    expect(queuedModel.cards.map((card) => ({ id: card.id, naming: card.naming, statusLabel: card.statusLabel, editCount: card.editCount }))).toEqual([
+      { id: 'r1', naming: true, statusLabel: 'Reading files & proposing edits… · 1 queued comment', editCount: undefined },
+      { id: 'r2', naming: undefined, statusLabel: 'Editing src/auth/token.ts · 3 queued comments', editCount: 2 },
     ]);
   });
 
