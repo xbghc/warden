@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -60,7 +61,7 @@ function startRpcSession() {
 
   let nextId = 0;
   const pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
-  let latestState: RpcWorkbenchSnapshot | undefined;
+  const notifications: RpcWorkbenchSnapshot[] = [];
   const rl = readline.createInterface({ input: stdout, terminal: false });
 
   rl.on('line', (line) => {
@@ -80,7 +81,7 @@ function startRpcSession() {
         else waiter.resolve(msg.result);
       }
     } else if (msg.method === 'stateChanged' && msg.params) {
-      latestState = msg.params;
+      notifications.push(msg.params);
     }
   });
 
@@ -105,9 +106,7 @@ function startRpcSession() {
   const waitForState = async (predicate: (state: RpcWorkbenchSnapshot) => boolean, timeoutMs = 15_000): Promise<RpcWorkbenchSnapshot> => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (latestState && predicate(latestState)) return latestState;
       const polled = await call<RpcWorkbenchSnapshot>('getState');
-      latestState = polled;
       if (predicate(polled)) return polled;
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -158,6 +157,10 @@ describe('Warden stdio JSON-RPC server (warden rpc)', () => {
       expect(sent.status).toBe('sent');
 
       await rpc.waitForState((s) => s.tasks.some((t) => t.id === created.taskId && t.status === 'running'));
+      const workDeadline = Date.now() + 10_000;
+      while (!existsSync(`${journalPath}.working`) && Date.now() < workDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
       const q1 = await rpc.call<{ status: string; commentId: string }>('submitComment', {
         taskId: created.taskId,
         path: 'notes/new.txt',

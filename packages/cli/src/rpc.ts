@@ -184,6 +184,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
   let broadcastTimer: ReturnType<typeof setTimeout> | undefined;
   let broadcasting = false;
   let broadcastQueued = false;
+  let stateVersion = 0;
 
   const emitStateNow = async () => {
     if (closed) return;
@@ -193,21 +194,32 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     }
     broadcasting = true;
     try {
+      const versionAtStart = stateVersion;
       const snapshot = await buildSnapshot();
-      sendJson({ method: 'stateChanged', params: snapshot });
+      if (versionAtStart === stateVersion) {
+        sendJson({ method: 'stateChanged', params: snapshot });
+      } else {
+        broadcastQueued = true;
+      }
     } catch (error) {
       log.write('warn', 'rpc.broadcast.failed', { message: acpErrorMessage(error) });
     } finally {
       broadcasting = false;
       if (broadcastQueued && !closed) {
         broadcastQueued = false;
-        scheduleBroadcast();
+        scheduleBroadcast(false);
       }
     }
   };
 
-  const scheduleBroadcast = () => {
-    if (closed || broadcastTimer) return;
+  const scheduleBroadcast = (bumpVersion = true) => {
+    if (bumpVersion) stateVersion++;
+    if (closed) return;
+    if (broadcasting) {
+      broadcastQueued = true;
+      return;
+    }
+    if (broadcastTimer) return;
     broadcastTimer = setTimeout(() => {
       broadcastTimer = undefined;
       void emitStateNow();
