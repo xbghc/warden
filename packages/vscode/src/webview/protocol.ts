@@ -6,6 +6,97 @@ export interface WorkbenchFileItem {
   create: boolean;
 }
 
+export interface WorkbenchFileTreeFolder {
+  kind: 'folder';
+  name: string;
+  folderPath: string;
+  fileCount: number;
+  children: WorkbenchFileTreeNode[];
+}
+
+export interface WorkbenchFileTreeFile {
+  kind: 'file';
+  name: string;
+  path: string;
+  create: boolean;
+}
+
+export type WorkbenchFileTreeNode = WorkbenchFileTreeFolder | WorkbenchFileTreeFile;
+
+function compareTreeNames(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }) || (a < b ? -1 : a > b ? 1 : 0);
+}
+
+/**
+ * Group a flat list of changed files into a sorted directory tree, compacting single-child
+ * directory chains (e.g. `packages/vscode/src/webview`) so narrow sidebars show full filenames.
+ */
+export function buildFileTree(files: readonly WorkbenchFileItem[]): WorkbenchFileTreeNode[] {
+  interface DirBuilder {
+    name: string;
+    folderPath: string;
+    dirs: Map<string, DirBuilder>;
+    files: WorkbenchFileTreeFile[];
+  }
+
+  const root: DirBuilder = { name: '', folderPath: '', dirs: new Map(), files: [] };
+
+  for (const item of files) {
+    const normalized = item.path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!normalized) continue;
+    const segments = normalized.split('/').filter(Boolean);
+    const fileName = segments.pop()!;
+    let current = root;
+    for (const seg of segments) {
+      let next = current.dirs.get(seg);
+      if (!next) {
+        const folderPath = current.folderPath ? `${current.folderPath}/${seg}` : seg;
+        next = { name: seg, folderPath, dirs: new Map(), files: [] };
+        current.dirs.set(seg, next);
+      }
+      current = next;
+    }
+    current.files.push({
+      kind: 'file',
+      name: fileName,
+      path: item.path,
+      create: item.create,
+    });
+  }
+
+  const finalize = (dir: DirBuilder): { nodes: WorkbenchFileTreeNode[]; fileCount: number } => {
+    const folderNodes: WorkbenchFileTreeFolder[] = [];
+    let totalFiles = 0;
+
+    const sortedDirs = [...dir.dirs.values()].sort((a, b) => compareTreeNames(a.name, b.name));
+    for (const childDir of sortedDirs) {
+      let compactedName = childDir.name;
+      let cursor = childDir;
+      while (cursor.files.length === 0 && cursor.dirs.size === 1) {
+        const onlySubdir = [...cursor.dirs.values()][0]!;
+        compactedName = `${compactedName}/${onlySubdir.name}`;
+        cursor = onlySubdir;
+      }
+      const built = finalize(cursor);
+      totalFiles += built.fileCount;
+      folderNodes.push({
+        kind: 'folder',
+        name: compactedName,
+        folderPath: cursor.folderPath,
+        fileCount: built.fileCount,
+        children: built.nodes,
+      });
+    }
+
+    const sortedFiles = [...dir.files].sort((a, b) => compareTreeNames(a.name, b.name));
+    totalFiles += sortedFiles.length;
+
+    return { nodes: [...folderNodes, ...sortedFiles], fileCount: totalFiles };
+  };
+
+  return finalize(root).nodes;
+}
+
 export type WorkbenchCardStatus = 'review' | 'running' | 'stopping' | 'stopped' | 'no_submission' | 'failed' | 'idle';
 
 export interface WorkbenchCandidateCard {

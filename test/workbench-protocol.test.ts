@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Task } from '@warden/shared';
 import type { WorkbenchState } from '../packages/vscode/src/model.js';
 import {
+  buildFileTree,
   buildWorkbenchViewModel,
   cardsForTab,
   computeWorkbenchTabCounts,
@@ -361,6 +362,65 @@ describe('workbench card view-model builder', () => {
         files: [],
         canStop: true,
       },
+    ]);
+  });
+
+  it('groups changed diff files into a sorted folder tree and compacts single-child folder chains', () => {
+    expect(buildFileTree([{ path: 'README.md', create: false }])).toEqual([{ kind: 'file', name: 'README.md', path: 'README.md', create: false }]);
+
+    const tree = buildFileTree([
+      { path: 'README.md', create: false },
+      { path: 'packages/vscode/src/webview/styles.css', create: false },
+      { path: 'packages/vscode/src/webview/client.ts', create: false },
+      { path: 'packages/vscode/src/webview/file-tree.ts', create: true },
+      { path: 'packages/vscode/src/workbench.ts', create: false },
+      { path: 'packages\\engine\\src\\edits\\session.ts', create: false },
+    ]);
+
+    expect(tree).toEqual([
+      {
+        kind: 'folder',
+        name: 'packages',
+        folderPath: 'packages',
+        fileCount: 5,
+        children: [
+          {
+            kind: 'folder',
+            name: 'engine/src/edits',
+            folderPath: 'packages/engine/src/edits',
+            fileCount: 1,
+            children: [
+              {
+                kind: 'file',
+                name: 'session.ts',
+                path: 'packages\\engine\\src\\edits\\session.ts',
+                create: false,
+              },
+            ],
+          },
+          {
+            kind: 'folder',
+            name: 'vscode/src',
+            folderPath: 'packages/vscode/src',
+            fileCount: 4,
+            children: [
+              {
+                kind: 'folder',
+                name: 'webview',
+                folderPath: 'packages/vscode/src/webview',
+                fileCount: 3,
+                children: [
+                  { kind: 'file', name: 'client.ts', path: 'packages/vscode/src/webview/client.ts', create: false },
+                  { kind: 'file', name: 'file-tree.ts', path: 'packages/vscode/src/webview/file-tree.ts', create: true },
+                  { kind: 'file', name: 'styles.css', path: 'packages/vscode/src/webview/styles.css', create: false },
+                ],
+              },
+              { kind: 'file', name: 'workbench.ts', path: 'packages/vscode/src/workbench.ts', create: false },
+            ],
+          },
+        ],
+      },
+      { kind: 'file', name: 'README.md', path: 'README.md', create: false },
     ]);
   });
 });

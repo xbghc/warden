@@ -593,13 +593,79 @@ textarea:focus-visible,
   word-break: break-word;
 }
 
-/* File list in Review Card */
+/* File tree in Review Card */
 .card__files {
   margin-top: 3px;
   background: var(--w-file-box-bg);
   border: 1px solid var(--w-card-border);
   border-radius: 5px;
   padding: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.tree-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.tree-folder {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3.5px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--w-fg-muted);
+  text-align: left;
+}
+
+.tree-folder:hover {
+  background: var(--w-subtle-hover);
+  color: var(--w-fg-strong);
+}
+
+.tree-folder__chev {
+  width: 12px;
+  height: 12px;
+  opacity: 0.85;
+}
+
+.tree-folder__icon {
+  color: var(--w-fg-muted);
+  opacity: 0.9;
+}
+
+.tree-folder:hover .tree-folder__icon {
+  color: var(--w-fg-strong);
+}
+
+.tree-folder__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-folder__count {
+  font-size: 11px;
+  color: var(--w-fg-muted);
+  background: var(--w-subtle-bg);
+  padding: 0 5px;
+  border-radius: 99px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.tree-children {
+  margin-left: 11.5px;
+  padding-left: 7px;
+  border-left: 1px solid var(--w-card-border);
   display: flex;
   flex-direction: column;
   gap: 1px;

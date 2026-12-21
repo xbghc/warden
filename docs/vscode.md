@@ -39,8 +39,9 @@ Each open task on the checked-out branch renders as its own card under segmented
 (**Active**, **Review**, **Applied** and **Branches**):
 
 - **Ready for Review** (accented left border, shown in **Active** and **Review**) when a submission
-  is waiting, showing the agent's summary, changed files (`Edited` / `New`), and full-width
-  **Accept** and **Reject…** actions;
+  is waiting, showing the agent's summary, a collapsible changed-files folder tree (with compacted
+  single-child folder paths and `Edited` / `New` file leaves), and full-width **Accept** and
+  **Reject…** actions;
 - **Running** with a single card-level spinner (`Naming task…` until the agent calls `set_title`),
   channel and active file step, live proposed edit count chip and **Stop** button while the agent
   connects or proposes edits;

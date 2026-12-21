@@ -67,7 +67,8 @@ Opens a centered dual-pane floating panel:
   `-` Stopped), and indented Multi-Run candidate rows (`[1:Minimal *]`, `[2:Thorough *]`) under the
   selected task.
 - **Right pane**: live `diff`-highlighted preview showing the candidate's status, branch, optional
-  per-slot prompt, submission summary, unmatched-edit notices, changed file list and unified diff.
+  per-slot prompt, submission summary, unmatched-edit notices, changed-files folder tree and
+  unified diff.
 
 | Key | Action in Cockpit |
 | --- | --- |

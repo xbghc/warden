@@ -1,9 +1,11 @@
 import {
+  buildFileTree,
   cardsForTab,
   computeWorkbenchTabCounts,
   type WorkbenchBranchGroup,
   type WorkbenchCandidateCard,
   type WorkbenchClientMessage,
+  type WorkbenchFileTreeNode,
   type WorkbenchHostMessage,
   type WorkbenchTab,
   type WorkbenchTaskCard,
@@ -29,6 +31,7 @@ const SVG = {
   branch: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><circle cx="11.5" cy="5.5" r="1.6"/><path d="M4.5 5.1v5.8M11.5 7.1c0 2.5-7 1.5-7 3.8"/></svg>`,
   chevDown: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m4 6 4 4 4-4"/></svg>`,
   chevRight: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m6 4 4 4-4 4"/></svg>`,
+  folder: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.4 1.6h5.2A1.2 1.2 0 0 1 14 5.8v6A1.2 1.2 0 0 1 12.8 13H3.2A1.2 1.2 0 0 1 2 11.8V4.2Z"/></svg>`,
   trash: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3 4.5h10M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5"/></svg>`,
   edit: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M11.5 2.5a1.4 1.4 0 0 1 2 2L5.5 12.5 2.5 13.5l1-3z"/></svg>`,
   layers: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"><path d="M8 2.2 14 5.3 8 8.4 2 5.3 8 2.2Z"/><path d="m2 8.2 6 3.1 6-3.1"/><path d="m2 11.1 6 3.1 6-3.1"/></svg>`,
@@ -88,6 +91,7 @@ let openRejectKey: string | undefined;
 const rejectDrafts = new Map<string, string>();
 const userSelectedCandidate = new Map<string, string>();
 const collapsedBranches = new Set<string>();
+const collapsedFolders = new Set<string>();
 let nextRequest = 0;
 
 // Persistent root elements so typing in the composer is never interrupted by background card updates.
@@ -339,20 +343,75 @@ function appendRejectOrActions(
   }
 }
 
+function renderFileTreeNodes(parent: HTMLElement, nodes: readonly WorkbenchFileTreeNode[], taskId: string, runId?: string) {
+  const scopeKey = rejectKeyFor(taskId, runId);
+  for (const node of nodes) {
+    if (node.kind === 'folder') {
+      const folderKey = `${scopeKey}:${node.folderPath}`;
+      const expanded = !collapsedFolders.has(folderKey);
+      const group = el('div', 'tree-group');
+      const folderBtn = el('button', 'tree-folder');
+      folderBtn.type = 'button';
+      folderBtn.dataset.folderPath = node.folderPath;
+      folderBtn.title = node.folderPath;
+      folderBtn.setAttribute('role', 'treeitem');
+      folderBtn.setAttribute('aria-expanded', String(expanded));
+      folderBtn.append(
+        iconSpan(expanded ? 'chevDown' : 'chevRight', 'tree-folder__chev'),
+        iconSpan('folder', 'tree-folder__icon'),
+        el('span', 'tree-folder__name', node.name),
+      );
+      if (!expanded) {
+        folderBtn.append(el('span', 'tree-folder__count', String(node.fileCount)));
+      }
+      const toggleFolder = (nextExpanded: boolean) => {
+        if (nextExpanded) collapsedFolders.delete(folderKey);
+        else collapsedFolders.add(folderKey);
+        render();
+        cardsList.querySelector<HTMLButtonElement>(`[data-task-id="${CSS.escape(taskId)}"] [data-folder-path="${CSS.escape(node.folderPath)}"]`)?.focus();
+      };
+      folderBtn.addEventListener('click', () => toggleFolder(!expanded));
+      folderBtn.addEventListener('keydown', (event) => {
+        if (event.key === 'ArrowLeft' && expanded) {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleFolder(false);
+        } else if (event.key === 'ArrowRight' && !expanded) {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleFolder(true);
+        }
+      });
+      group.append(folderBtn);
+      if (expanded) {
+        const childrenBox = el('div', 'tree-children');
+        childrenBox.setAttribute('role', 'group');
+        renderFileTreeNodes(childrenBox, node.children, taskId, runId);
+        group.append(childrenBox);
+      }
+      parent.append(group);
+    } else {
+      const row = el('button', 'file-row');
+      row.type = 'button';
+      row.dataset.path = node.path;
+      row.title = `View diff: ${node.path}`;
+      row.setAttribute('role', 'treeitem');
+      const badge = el('span', 'ext-badge', extensionBadge(node.path));
+      const filePath = el('span', 'file-row__path', node.name);
+      const tag = el('span', `file-tag ${node.create ? 'file-tag--new' : 'file-tag--edited'}`, node.create ? 'New' : 'Edited');
+      row.append(badge, filePath, tag);
+      row.addEventListener('click', () => post({ type: 'open-diff', taskId, path: node.path, ...(runId ? { runId } : {}) }));
+      parent.append(row);
+    }
+  }
+}
+
 function appendFileList(containerNode: HTMLElement, taskId: string, files: readonly { path: string; create: boolean }[], runId?: string) {
   if (files.length === 0) return;
   const filesBox = el('div', 'card__files');
-  for (const file of files) {
-    const row = el('button', 'file-row');
-    row.type = 'button';
-    row.title = `View diff: ${file.path}`;
-    const badge = el('span', 'ext-badge', extensionBadge(file.path));
-    const filePath = el('span', 'file-row__path', file.path);
-    const tag = el('span', `file-tag ${file.create ? 'file-tag--new' : 'file-tag--edited'}`, file.create ? 'New' : 'Edited');
-    row.append(badge, filePath, tag);
-    row.addEventListener('click', () => post({ type: 'open-diff', taskId, path: file.path, ...(runId ? { runId } : {}) }));
-    filesBox.append(row);
-  }
+  filesBox.setAttribute('role', 'tree');
+  filesBox.setAttribute('aria-label', 'Changed files');
+  renderFileTreeNodes(filesBox, buildFileTree(files), taskId, runId);
   containerNode.append(filesBox);
 }
 
