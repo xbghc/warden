@@ -22,7 +22,28 @@ warden "Extract duplicate retry logic into a helper"
 
 The CLI (`@xbghc/warden`) runs on Node.js 20+, reads `~/.config/warden/config.json` (or falls back
 to `warden.*` entries in your global VS Code User `settings.json`), renders submissions as unified
-diffs in the terminal, and shares the folder's saved task list with the VS Code extension.
+diffs in the terminal, and shares the folder's saved task list with the VS Code extension and
+Neovim plugin.
+
+### Neovim plugin (`warden.nvim`)
+
+Requires Neovim 0.10+ and `@xbghc/warden` on `PATH` (`npm install -g @xbghc/warden`). Add
+`xbghc/warden` in `lazy.nvim`:
+
+```lua
+{
+  "xbghc/warden",
+  config = function(plugin)
+    vim.opt.rtp:append(plugin.dir .. "/packages/nvim")
+    require("warden").setup({})
+  end,
+}
+```
+
+Use `<leader>wn` (`:WardenNew`) to launch a task from a centered mini prompt, `<leader>ww`
+(`:Warden`) to open the zero-sidebar **Floating Cockpit** with live unified diffs and Multi-Run
+candidate switching, and `<CR>` (`:WardenReview`) to open a fullscreen native dual-pane `:diffthis`
+review tabpage with inline `gc` comments. See [Neovim](docs/nvim.md).
 
 Choose how tasks reach a model in the `warden.agent` setting:
 
@@ -79,6 +100,7 @@ macOS) copies the file location or selected line range. With a task card focused
 | [Workflow](docs/workflow.md) | Responsibilities, the task loop and its boundaries |
 | [Edit lists](docs/edits.md) | Edits, the four agent tools, matching and applying |
 | [VS Code](docs/vscode.md) | Workbench, review, settings and agent configuration |
+| [Neovim](docs/nvim.md) | Floating Cockpit, native `:diffthis` review tabpage, commands and keymaps |
 | [Working with agents](docs/agent.md) | Channels, configuring an ACP agent, permissions |
 | [ACP design](docs/acp-design.md) | Protocol ownership, sessions and permissions |
 | [Terminology](docs/terminology.md) | Canonical names |

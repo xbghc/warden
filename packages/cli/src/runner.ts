@@ -27,6 +27,7 @@ import type { Task, TodoComment } from '@warden/shared';
 import { formatUsage, parseCliArgs, type ParsedCliArgs } from './args.js';
 import { loadCliConfig, resolveAcpProfile, type LoadCliConfigOptions } from './config.js';
 import { formatSubmissionReview } from './diff.js';
+import { runRpcCommand } from './rpc.js';
 
 declare const __WARDEN_VERSION__: string | undefined;
 export const CLI_VERSION = typeof __WARDEN_VERSION__ === 'string' ? __WARDEN_VERSION__ : 'development';
@@ -122,7 +123,7 @@ function parseRejectFeedback(raw: string): string {
   return match ? match[1]!.trim() : trimmed;
 }
 
-function deriveTitle(prompt: string, explicitTitle?: string): string {
+export function deriveTitle(prompt: string, explicitTitle?: string): string {
   if (explicitTitle !== undefined) return explicitTitle.trim();
   const firstLine =
     prompt
@@ -132,7 +133,7 @@ function deriveTitle(prompt: string, explicitTitle?: string): string {
   return firstLine.replace(/\s+/g, ' ').slice(0, 200);
 }
 
-async function scanTodosInFolder(root: string, subpath?: string): Promise<Array<{ path: string; item: TodoComment }>> {
+export async function scanTodosInFolder(root: string, subpath?: string): Promise<Array<{ path: string; item: TodoComment }>> {
   const start = subpath ? await resolveInRoot(root, subpath, true) : { absolute: root, relative: '' };
   const info = await stat(start.absolute);
   const files: string[] = [];
@@ -859,6 +860,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         return 0;
       case 'check':
         return await runCheckCommand(args, configOpts, io);
+      case 'rpc':
+        return await runRpcCommand(args, configOpts, io);
       case 'list':
         return await runListCommand(args, io);
       case 'delete':

@@ -6,3 +6,5 @@ export { formatSubmissionReview, formatUnifiedDiff } from './diff.js';
 export type { DiffFormatOptions } from './diff.js';
 export { CLI_VERSION, runCli } from './runner.js';
 export type { CliIo } from './runner.js';
+export { runRpcCommand } from './rpc.js';
+export type { RpcCandidateSnapshot, RpcCardStatus, RpcFilePreview, RpcQueuedCommentView, RpcTaskCard, RpcWorkbenchSnapshot } from './rpc.js';

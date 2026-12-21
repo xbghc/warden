@@ -10,7 +10,8 @@ export type CliCommand =
   | { kind: 'list' }
   | { kind: 'delete'; taskId: string }
   | { kind: 'move-branch'; taskId: string }
-  | { kind: 'check' };
+  | { kind: 'check' }
+  | { kind: 'rpc' };
 
 export interface ParsedCliArgs {
   cwd: string;
@@ -36,6 +37,7 @@ Usage:
   warden list [options]
   warden move-branch [options] <task-id>
   warden delete [options] <task-id>
+  warden rpc [options]
 
 Options:
   -C, --cwd <dir>          Project folder to work in (default: current directory)
@@ -174,6 +176,9 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
     case 'agents':
       if (rest.length > 0) throw new Error(`Unexpected arguments for "${first}": ${rest.join(' ')}`);
       return { ...base, command: { kind: 'check' } };
+    case 'rpc':
+      if (rest.length > 0) throw new Error(`Unexpected arguments for "rpc": ${rest.join(' ')}`);
+      return { ...base, command: { kind: 'rpc' } };
     case 'list':
     case 'ls':
       if (rest.length > 0) throw new Error(`Unexpected arguments for "${first}": ${rest.join(' ')}`);

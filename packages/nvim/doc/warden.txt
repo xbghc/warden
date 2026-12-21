@@ -1,0 +1,87 @@
+*warden.txt*  Review agent-proposed edits in Neovim before anything touches your files
+
+==============================================================================
+INTRODUCTION                                                          *warden*
+
+Warden keeps you in control of what an agent changes. An agent reads your
+workspace and proposes edits into an isolated edit list; nothing touches your
+files until you accept.
+
+`warden.nvim` uses a zero-sidebar Floating Cockpit (`<leader>ww` / `:Warden`)
+paired with an on-demand fullscreen native `:diffthis` Review Tabpage (`<CR>`
+or `:WardenReview`), backed by `@xbghc/warden` (`warden rpc`). It shares your
+`~/.config/warden/config.json` and saved task list with the `warden` CLI and
+the VS Code extension.
+
+==============================================================================
+SETUP                                                           *warden-setup*
+
+Requires Neovim 0.10+ and `@xbghc/warden` (`npm install -g @xbghc/warden`).
+
+With `lazy.nvim`: >lua
+  {
+    "xbghc/warden",
+    config = function(plugin)
+      vim.opt.rtp:append(plugin.dir .. "/packages/nvim")
+      require("warden").setup({})
+    end,
+  }
+<
+Statusline / `lualine.nvim`: >lua
+  -- Native statusline:
+  require("warden").statusline()
+
+  -- lualine_x:
+  table.insert(opts.sections.lualine_x, require("warden").lualine_component())
+<
+==============================================================================
+COMMANDS                                                     *warden-commands*
+
+`:Warden [prompt]`         Toggle the Floating Cockpit, or start `[prompt]`.
+`:Warden! <prompt>`        Start `<prompt>` in Multi-Run mode.
+`:WardenNew [prompt]`      Open the mini task prompt float (or run `[prompt]`).
+`:WardenReview`            Open the fullscreen native dual-pane diff tabpage.
+`:WardenAccept`            Accept the active review submission.
+`:WardenReject [comment]`  Reject the active review submission with feedback.
+`:WardenTodo`              Implement the `TODO` / `FIXME` on the cursor line.
+`:WardenTodos`             Pick a workspace `TODO` / `FIXME` via `vim.ui.select`.
+`:WardenToggleMulti`       Toggle Multi-Run (`multiRunAgents`) on or off.
+
+==============================================================================
+KEYMAPS                                                       *warden-keymaps*
+
+Global defaults (disable with `keymaps = false`):
+  `<leader>ww`   Toggle Floating Cockpit
+  `<leader>wn`   Open mini New Task prompt float (`<M-m>` toggles Multi-Run)
+  `<leader>wr`   Open fullscreen native dual-pane Review Diff
+  `<leader>wt`   Implement `TODO` / `FIXME` under cursor
+  `<leader>wT`   Pick workspace `TODO` / `FIXME`
+  `<leader>wm`   Toggle Multi-Run mode
+
+Inside the Floating Cockpit:
+  `j` / `k`      Select task or candidate row
+  `1`..`4`       Filter by `Active`, `Review`, `Applied`, `Branches`
+  `<Tab>`        Cycle Multi-Run candidate slots (`]a` / `[a`)
+  `<CR>`         Open fullscreen native dual-pane Review Diff tabpage
+  `a`            Accept selected candidate (checks unsaved buffers first)
+  `r`            Reject selected candidate with feedback
+  `x` / `X`      Stop selected candidate / Stop all candidates of the task
+  `d` / `R`      Delete / Rename task
+  `b`            Move task from another branch to the checked-out branch
+  `<M-k>/<M-j>`  Reorder task up / down
+  `n` / `M`      New task / Toggle Multi-Run
+  `<C-d>/<C-u>`  Scroll unified diff preview pane
+  `q` / `<Esc>`  Hide Cockpit
+
+Inside the Review Diff Tabpage:
+  `]c` / `[c`    Jump between native diff hunks
+  `]f` / `[f`    Next / previous changed file
+  `]a` / `[a`    Next / previous Multi-Run candidate (`<Tab>` / `<S-Tab>`)
+  `ga`           Accept current candidate, reload buffers, and close tabpage
+  `gr`           Reject current candidate with overall feedback
+  `gc`           Add inline diff comment on cursor line or Visual selection
+                 (sends immediately if waiting, or queues while agent works)
+  `gC`           Cancel queued inline diff comment on current line
+  `q`            Close review tabpage and return to editing window
+
+vim:tw=78:ts=8:ft=help:norl:

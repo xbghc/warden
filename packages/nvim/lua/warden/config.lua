@@ -1,0 +1,58 @@
+local M = {}
+
+M.defaults = {
+  -- Command to launch the Warden stdio JSON-RPC host. Defaults to `{"warden", "rpc"}` on PATH,
+  -- falling back automatically to the local monorepo build `packages/cli/dist/cli.cjs` if present.
+  cmd = nil,
+  -- Optional explicit user configuration path (`--config`).
+  config_path = nil,
+  -- Optional workspace folder override; defaults to the current working directory.
+  cwd = nil,
+  -- Initial Multi-Run preference when `multiRunAgents` is configured.
+  multi_run = false,
+  -- Show a one-time `vim.notify` alert when a background submission reaches Ready for Review.
+  notify_on_review = true,
+  -- Floating Cockpit geometry (fractions of editor columns/lines).
+  float = {
+    width = 0.86,
+    height = 0.78,
+    border = "rounded",
+  },
+  -- Set `keymaps = false` to disable global mappings and bind `:Warden*` commands yourself.
+  keymaps = {
+    cockpit = "<leader>ww",
+    new_task = "<leader>wn",
+    review = "<leader>wr",
+    implement_todo = "<leader>wt",
+    list_todos = "<leader>wT",
+    toggle_multi = "<leader>wm",
+  },
+}
+
+M.options = vim.deepcopy(M.defaults)
+
+function M.apply_highlights()
+  local set = function(name, spec)
+    spec.default = true
+    vim.api.nvim_set_hl(0, name, spec)
+  end
+  set("WardenAccent", { link = "Title" })
+  set("WardenReady", { link = "DiagnosticOk" })
+  set("WardenRunning", { link = "DiagnosticWarn" })
+  set("WardenError", { link = "DiagnosticError" })
+  set("WardenMuted", { link = "Comment" })
+  set("WardenTabActive", { link = "PmenuSel" })
+  set("WardenTabIdle", { link = "StatusLineNC" })
+  set("WardenCandActive", { link = "Search" })
+  set("WardenCandIdle", { link = "Visual" })
+  set("WardenCommentQueued", { link = "DiagnosticInfo" })
+  set("WardenCommentSent", { link = "Comment" })
+end
+
+function M.setup(opts)
+  M.options = vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), opts or {})
+  M.apply_highlights()
+  return M.options
+end
+
+return M

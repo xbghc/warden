@@ -153,6 +153,9 @@ describe('CLI argument parser', () => {
       kind: 'todo',
       target: 'src/index.ts:18',
     });
+    expect(parseCliArgs(['rpc'], cwd, false).command).toEqual({
+      kind: 'rpc',
+    });
     expect(() => parseCliArgs(['--unknown'], cwd, false)).toThrow(/Unknown option/);
     expect(() => parseCliArgs(['--channel', 'invalid', 'task'], cwd, false)).toThrow(/Invalid --channel/);
   });

@@ -59,13 +59,16 @@ warden todo src/client.ts:42
 # Verify configuration and test connecting to the configured ACP agent
 warden check
 
-# List, move or delete saved tasks (shared with the VS Code extension)
+# List, move or delete saved tasks (shared with the VS Code extension and Neovim plugin)
 warden list
 warden move-branch <task-id>
 warden delete <task-id>
 
 # List TODO and FIXME comments in the folder
 warden todos
+
+# Start the stdio JSON-RPC server used by warden.nvim
+warden rpc
 ```
 
 When a submission arrives, type `y` (or `accept`) to apply all edits atomically, `s` (in `--multi`

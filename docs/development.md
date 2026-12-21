@@ -1,10 +1,10 @@
 # Development
 
 Warden is a pnpm workspace containing a VS Code extension (with a framework-free `--vscode-*`
-themed workbench card webview), a standalone command-line package (`@xbghc/warden`), a shared
-headless engine package, and shared domain contracts. Use Node 22+ for development. `pnpm test`
-also runs on Node 20 and 24 in CI. Both the published CLI tarball and the packaged VS Code
-extension ship self-contained bundled JavaScript.
+themed workbench card webview), a Neovim 0.10+ Lua plugin (`packages/nvim`), a standalone
+command-line package (`@xbghc/warden`), a shared headless engine package, and shared domain
+contracts. Use Node 22+ for development. `pnpm test` also runs on Node 20 and 24 in CI. Both the
+published CLI tarball and the packaged VS Code extension ship self-contained bundled JavaScript.
 
 ## Building and testing
 
@@ -15,6 +15,7 @@ pnpm typecheck
 pnpm build
 pnpm check:cli
 pnpm test
+pnpm test:nvim
 pnpm package:vscode
 pnpm check:vscode
 pnpm test:vscode
@@ -33,9 +34,10 @@ and the custom-agent example, and no sources or native addons. `packages/cli/pac
 | --- | --- |
 | `packages/engine` | `TaskStore` and `dataDirectory` (`tasks.ts`), `withFileLock` (`lock.ts`), branch detection, error codes, process liveness, edit sessions and MCP edit tools (`edits/`), and headless ACP client/permissions (`acp/`) |
 | `packages/shared` | Domain types, edit-list records and matching, `TODO` parsing, task ordering and diagnostic logging |
-| `packages/cli` | Published npm CLI (`@xbghc/warden`): user-level config loader (`config.ts`), Myers unified diff formatter (`diff.ts`), argument parser (`args.ts`) and interactive terminal task runner (`runner.ts`) |
+| `packages/cli` | Published npm CLI (`@xbghc/warden`): user-level config loader (`config.ts`), Myers unified diff formatter (`diff.ts`), argument parser (`args.ts`), interactive terminal task runner (`runner.ts`) and stdio JSON-RPC host (`rpc.ts`) |
+| `packages/nvim` | Zero-dependency Neovim 0.10+ plugin (`warden.nvim`): Floating Cockpit (`cockpit.lua`), fullscreen native `:diffthis` review tabpage and inline comments (`diff.lua`), async JSON-RPC client (`rpc.lua`) and statusline component (`statusline.lua`) |
 | `packages/vscode` | Workbench card view (`webview/`), sidebar provider, agent menu, review documents, inline diff comments and VS Code settings/conversation host (`acp/`) |
-| `test` | Integration tests (`acp*.test.ts`, `edit-tools.test.ts`, `cli.test.ts`), the ACP fixture agent (`fixtures/acp-agent.mjs`) and the packaged-host suite (`vscode/suite.cjs`) |
+| `test` | Integration tests (`acp*.test.ts`, `edit-tools.test.ts`, `cli.test.ts`, `rpc.test.ts`), the ACP fixture agent (`fixtures/acp-agent.mjs`), the headless Neovim suite (`nvim/suite.lua`) and the packaged-host suite (`vscode/suite.cjs`) |
 
 `pnpm typecheck` checks engine, shared, cli and tests, then the extension and webview. `pnpm test` runs vitest in
 two projects. The unit project holds the colocated tests in `packages/shared/src`,
@@ -51,11 +53,13 @@ are described in [State and security](internals.md#state). The packaged-host lau
 `XDG_DATA_HOME` and the store tests pass a directory, so tests never read a developer's own
 records. Engine errors keep their lower_snake_case codes through the host.
 
-CI (`.github/workflows/ci.yml`) has four jobs:
+CI (`.github/workflows/ci.yml`) has five jobs:
 
 - `quality`: release metadata, lint, typecheck, build and packed CLI smoke checks (including the publishing `npm@12.2.1` version), on Linux with Node 22.
 - `test`: `pnpm test` on Linux (Node 20, 22 and 24, x64; Node 22, arm64), macOS (arm64 and Intel)
   and Windows.
+- `neovim`: runs `pnpm test:nvim` in headless Neovim (`test/nvim/suite.lua` over `warden rpc`) on
+  Linux, macOS and Windows.
 - `vscode`: packages the VSIX after `quality`, checks it and uploads it as an artifact.
 - `extension-host`: runs `pnpm test:vscode` against that VSIX on Linux, Windows and macOS, in VS Code
   1.106.0 and stable.

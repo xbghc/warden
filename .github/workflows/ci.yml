@@ -72,6 +72,29 @@ jobs:
           path: test-results/vitest.xml
           if-no-files-found: ignore
 
+  neovim:
+    name: Neovim (${{ matrix.os }})
+    needs: quality
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:nvim
+
   vscode:
     name: Package and test VS Code extension
     # UI checks can run alongside the engine matrix; publication still needs the entire workflow.

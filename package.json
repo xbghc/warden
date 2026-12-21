@@ -31,7 +31,8 @@
     "check:vscode": "node scripts/check-vscode-package.mjs",
     "build:vscode": "node scripts/check-release.mjs && node scripts/build-vscode.mjs",
     "package:vscode": "pnpm build:vscode && cd packages/vscode && vsce package --no-dependencies",
-    "test:vscode": "node --import tsx scripts/test-vscode.mjs"
+    "test:vscode": "node --import tsx scripts/test-vscode.mjs",
+    "test:nvim": "pnpm build:cli && node scripts/test-nvim.mjs"
   },
   "devDependencies": {
     "@agentclientprotocol/sdk": "2.0.2",

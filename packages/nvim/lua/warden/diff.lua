@@ -1,0 +1,826 @@
+local config = require("warden.config")
+local rpc = require("warden.rpc")
+
+local M = {
+  session = nil, -- { tabpage, origin_tab, task_id, run_id, file_idx, left_win, right_win, left_buf, right_buf, left_is_scratch, sent_comments = {} }
+  ns = vim.api.nvim_create_namespace("warden_review_diff"),
+}
+
+local function text_to_lines(text)
+  if not text or text == "" then
+    return {}
+  end
+  local normalized = text:gsub("\r\n", "\n")
+  if normalized:sub(-1) == "\n" then
+    normalized = normalized:sub(1, -2)
+  end
+  return vim.split(normalized, "\n", { plain = true })
+end
+
+local function find_task(state, task_id)
+  if not state or not state.tasks then
+    return nil
+  end
+  if task_id then
+    for _, task in ipairs(state.tasks) do
+      if task.id == task_id then
+        return task
+      end
+    end
+  end
+  for _, task in ipairs(state.tasks) do
+    if task.onCurrentBranch and task.status == "review" then
+      return task
+    end
+  end
+  return nil
+end
+
+local function pick_candidate(task, run_id)
+  local cands = task.candidates or {}
+  if #cands == 0 then
+    return nil, 0
+  end
+  if run_id then
+    for idx, cand in ipairs(cands) do
+      if cand.runId == run_id then
+        return cand, idx
+      end
+    end
+  end
+  for idx, cand in ipairs(cands) do
+    if cand.status == "review" then
+      return cand, idx
+    end
+  end
+  return cands[1], 1
+end
+
+local function norm_path(p)
+  local n = vim.fs.normalize(vim.fn.fnamemodify(p, ":p")):gsub("/+$", "")
+  if vim.fn.has("win32") == 1 then
+    n = n:lower()
+  end
+  return n
+end
+
+function M.dirty_target_buffers(cwd, files)
+  local dirty = {}
+  local targets = {}
+  for _, file in ipairs(files or {}) do
+    targets[norm_path(cwd .. "/" .. file.path)] = file.path
+  end
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" and vim.bo[buf].modified then
+      local buf_name = vim.api.nvim_buf_get_name(buf)
+      if buf_name ~= "" then
+        local key = norm_path(buf_name)
+        if targets[key] then
+          table.insert(dirty, targets[key])
+        end
+      end
+    end
+  end
+  return dirty
+end
+
+function M.reload_applied_buffers(cwd, written_files)
+  local targets = {}
+  for _, rel in ipairs(written_files or {}) do
+    targets[norm_path(cwd .. "/" .. rel)] = true
+  end
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" and not vim.bo[buf].modified then
+      local buf_name = vim.api.nvim_buf_get_name(buf)
+      if buf_name ~= "" and targets[norm_path(buf_name)] then
+        pcall(vim.api.nvim_buf_call, buf, function()
+          vim.cmd("silent! edit!")
+        end)
+      end
+    end
+  end
+  pcall(vim.cmd, "checktime")
+end
+
+function M.open_mini_input(opts, on_submit)
+  local width = math.min(opts.width or 68, math.max(36, vim.o.columns - 8))
+  local height = opts.height or 3
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "markdown"
+
+  local win_opts = {
+    style = "minimal",
+    border = config.options.float.border or "rounded",
+    width = width,
+    height = height,
+    title = " " .. (opts.title or "Warden") .. " ",
+    title_pos = "left",
+    footer = " " .. (opts.footer or "<CR>:Submit  <C-j>:Newline  <Esc>:Cancel") .. " ",
+    footer_pos = "right",
+    zindex = 90,
+  }
+  if opts.relative == "cursor" then
+    win_opts.relative = "cursor"
+    win_opts.row = 1
+    win_opts.col = 0
+  else
+    win_opts.relative = "editor"
+    win_opts.row = math.max(1, math.floor((vim.o.lines - height) / 2) - 2)
+    win_opts.col = math.max(1, math.floor((vim.o.columns - width) / 2))
+  end
+
+  local prev_win = vim.api.nvim_get_current_win()
+  local win = vim.api.nvim_open_win(buf, true, win_opts)
+  vim.wo[win].wrap = true
+
+  local closed = false
+  local function close_input()
+    if closed then
+      return
+    end
+    closed = true
+    pcall(vim.cmd, "stopinsert")
+    if vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_close, win, true)
+    end
+    if vim.api.nvim_win_is_valid(prev_win) then
+      pcall(vim.api.nvim_set_current_win, prev_win)
+    end
+  end
+
+  local function submit()
+    if closed then
+      return
+    end
+    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local text = vim.trim(table.concat(lines, "\n"))
+    close_input()
+    on_submit(text)
+  end
+
+  vim.keymap.set({ "i", "n" }, "<CR>", submit, { buffer = buf, nowait = true, silent = true })
+  vim.keymap.set("i", "<C-j>", function()
+    local row, col = unpack(vim.api.nvim_win_get_cursor(win))
+    local line = vim.api.nvim_get_current_line()
+    local before = line:sub(1, col)
+    local after = line:sub(col + 1)
+    vim.api.nvim_buf_set_lines(buf, row - 1, row, false, { before, after })
+    vim.api.nvim_win_set_cursor(win, { row + 1, 0 })
+  end, { buffer = buf, nowait = true, silent = true })
+  vim.keymap.set("n", "<Esc>", close_input, { buffer = buf, nowait = true, silent = true })
+  vim.keymap.set("n", "q", close_input, { buffer = buf, nowait = true, silent = true })
+  vim.keymap.set("i", "<C-c>", close_input, { buffer = buf, nowait = true, silent = true })
+
+  if opts.on_open then
+    opts.on_open(buf, win, win_opts)
+  end
+  if opts.start_insert ~= false then
+    vim.cmd("startinsert")
+  end
+  return buf, win
+end
+
+function M.is_open()
+  return M.session ~= nil and vim.api.nvim_tabpage_is_valid(M.session.tabpage)
+end
+
+local function render_comment_extmarks()
+  local sess = M.session
+  if not sess or not rpc.state then
+    return
+  end
+  local task = find_task(rpc.state, sess.task_id)
+  if not task then
+    return
+  end
+  local cand = pick_candidate(task, sess.run_id)
+  if not cand then
+    return
+  end
+  local file = (cand.files or {})[sess.file_idx]
+  local active_path = (file and file.path) or sess.file_path
+  if not active_path then
+    return
+  end
+
+  if sess.left_buf and vim.api.nvim_buf_is_valid(sess.left_buf) then
+    vim.api.nvim_buf_clear_namespace(sess.left_buf, M.ns, 0, -1)
+  end
+  if sess.right_buf and vim.api.nvim_buf_is_valid(sess.right_buf) then
+    vim.api.nvim_buf_clear_namespace(sess.right_buf, M.ns, 0, -1)
+  end
+
+  local function place(target_buf, line_1based, prefix, body, hl)
+    if not target_buf or not vim.api.nvim_buf_is_valid(target_buf) then
+      return
+    end
+    local count = math.max(1, vim.api.nvim_buf_line_count(target_buf))
+    local row = math.min(math.max(0, line_1based - 1), count - 1)
+    local single = body:gsub("\r?\n", " ")
+    pcall(vim.api.nvim_buf_set_extmark, target_buf, M.ns, row, 0, {
+      virt_lines = {
+        { { "  " .. prefix .. " " .. single, hl } },
+      },
+      virt_lines_above = false,
+    })
+  end
+
+  for _, item in ipairs(cand.queuedCommentItems or {}) do
+    if item.path == active_path then
+      local buf = item.side == "current" and sess.left_buf or sess.right_buf
+      local range_label = item.endLine > item.startLine and string.format("L%d-%d", item.startLine, item.endLine)
+        or string.format("L%d", item.startLine)
+      place(buf, item.endLine, string.format("[Queued %s · gC:cancel]", range_label), item.body, "WardenCommentQueued")
+    end
+  end
+
+  for _, item in ipairs(sess.sent_comments or {}) do
+    if item.run_id == cand.runId and item.path == active_path then
+      local buf = item.side == "current" and sess.left_buf or sess.right_buf
+      place(buf, item.end_line, "[Sent to agent]", item.body, "WardenCommentSent")
+    end
+  end
+end
+
+local function update_winbars(task, cand, file, file_idx, total_files)
+  local sess = M.session
+  if not sess then
+    return
+  end
+  local cand_parts = {}
+  if task.multi then
+    for idx, c in ipairs(task.candidates or {}) do
+      local dot = c.status == "review" and "*" or (c.status == "running" and "~" or "-")
+      if c.runId == cand.runId then
+        table.insert(cand_parts, string.format("%%#WardenCandActive# [%d:%s%s] %%*", idx, c.label, dot))
+      else
+        table.insert(cand_parts, string.format("%%#WardenMuted# %d:%s%s %%*", idx, c.label, dot))
+      end
+    end
+  end
+  local cand_str = #cand_parts > 0 and (" │" .. table.concat(cand_parts, "")) or ""
+  local left_bar = string.format(
+    " %%#WardenAccent#Warden Review:%%* %s │ File %d/%d: %s (working tree)%s",
+    task.title:gsub("%%", "%%%%"),
+    file_idx,
+    total_files,
+    file.path:gsub("%%", "%%%%"),
+    file.create and " [new file]" or ""
+  )
+  local right_bar = string.format(
+    " %%#WardenReady#Proposed (%s)%%*%s │ ]f/[f:File  ]a/[a:Cand  ga:Accept  gr:Reject  gc:Comment  q:Close",
+    cand.label:gsub("%%", "%%%%"),
+    cand_str
+  )
+  if sess.left_win and vim.api.nvim_win_is_valid(sess.left_win) then
+    pcall(vim.api.nvim_set_option_value, "winbar", left_bar, { win = sess.left_win })
+  end
+  if sess.right_win and vim.api.nvim_win_is_valid(sess.right_win) then
+    pcall(vim.api.nvim_set_option_value, "winbar", right_bar, { win = sess.right_win })
+  end
+end
+
+local ReviewKeys = { "ga", "gr", "gc", "gC", "]f", "[f", "]a", "[a", "<Tab>", "<S-Tab>", "q" }
+
+local function clear_real_buffer_Cleanup(buf)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(buf, M.ns, 0, -1)
+  for _, lhs in ipairs(ReviewKeys) do
+    pcall(vim.keymap.del, "n", lhs, { buffer = buf })
+  end
+  pcall(vim.keymap.del, "x", "gc", { buffer = buf })
+end
+
+function M.close()
+  local sess = M.session
+  M.session = nil
+  if not sess then
+    return
+  end
+
+  if sess.left_win and vim.api.nvim_win_is_valid(sess.left_win) then
+    pcall(vim.api.nvim_set_option_value, "winbar", "", { win = sess.left_win })
+    pcall(vim.api.nvim_win_call, sess.left_win, function()
+      vim.cmd("diffoff")
+    end)
+  end
+  if sess.right_win and vim.api.nvim_win_is_valid(sess.right_win) then
+    pcall(vim.api.nvim_set_option_value, "winbar", "", { win = sess.right_win })
+    pcall(vim.api.nvim_win_call, sess.right_win, function()
+      vim.cmd("diffoff")
+    end)
+  end
+
+  if sess.left_buf and not sess.left_is_scratch then
+    clear_real_buffer_Cleanup(sess.left_buf)
+  end
+
+  if vim.api.nvim_tabpage_is_valid(sess.tabpage) and #vim.api.nvim_list_tabpages() > 1 then
+    if sess.origin_tab and vim.api.nvim_tabpage_is_valid(sess.origin_tab) and sess.origin_tab ~= sess.tabpage then
+      pcall(vim.api.nvim_set_current_tabpage, sess.origin_tab)
+    end
+    local tab_nr = vim.api.nvim_tabpage_get_number(sess.tabpage)
+    pcall(vim.cmd, "tabclose " .. tab_nr)
+  end
+
+  if sess.left_is_scratch and sess.left_buf and vim.api.nvim_buf_is_valid(sess.left_buf) then
+    pcall(vim.api.nvim_buf_delete, sess.left_buf, { force = true })
+  end
+  if sess.right_buf and vim.api.nvim_buf_is_valid(sess.right_buf) then
+    pcall(vim.api.nvim_buf_delete, sess.right_buf, { force = true })
+  end
+end
+
+function M.submit_comment(body, opts)
+  local sess = M.session
+  if not sess or not rpc.state then
+    return
+  end
+  local trimmed = vim.trim(body or "")
+  if trimmed == "" then
+    return
+  end
+  local task = find_task(rpc.state, sess.task_id)
+  if not task then
+    return
+  end
+  local cand = pick_candidate(task, sess.run_id)
+  if not cand then
+    return
+  end
+  local file = (cand.files or {})[sess.file_idx]
+  local active_path = (file and file.path) or sess.file_path
+  if not active_path then
+    return
+  end
+
+  local start_line = (opts and opts.start_line) or vim.api.nvim_win_get_cursor(0)[1]
+  local end_line = (opts and opts.end_line) or start_line
+  if end_line < start_line then
+    start_line, end_line = end_line, start_line
+  end
+  local side = (opts and opts.side) or (vim.api.nvim_get_current_win() == sess.left_win and "current" or "proposed")
+
+  rpc.request("submitComment", {
+    taskId = task.id,
+    runId = cand.runId,
+    path = active_path,
+    startLine = start_line,
+    endLine = end_line,
+    side = side,
+    body = trimmed,
+  }, function(err, res)
+    if err then
+      vim.notify("Warden: " .. err, vim.log.levels.ERROR)
+      return
+    end
+    if res and res.status == "sent" and M.session then
+      table.insert(M.session.sent_comments, {
+        run_id = cand.runId,
+        path = active_path,
+        end_line = end_line,
+        side = side,
+        body = trimmed,
+      })
+      vim.notify(string.format("Warden: comment sent to %s", cand.label), vim.log.levels.INFO)
+    elseif res and res.status == "queued" then
+      vim.notify(string.format("Warden: comment queued for %s (flushes on next submit)", cand.label), vim.log.levels.INFO)
+    end
+    render_comment_extmarks()
+  end)
+end
+
+function M.accept_current()
+  local sess = M.session
+  if not sess or not rpc.state then
+    return
+  end
+  local task = find_task(rpc.state, sess.task_id)
+  if not task then
+    return
+  end
+  local cand = pick_candidate(task, sess.run_id)
+  if not cand or cand.status ~= "review" then
+    vim.notify("Warden: no submission is waiting for review on this candidate.", vim.log.levels.WARN)
+    return
+  end
+  local dirty = M.dirty_target_buffers(rpc.state.cwd, cand.files)
+  if #dirty > 0 then
+    vim.notify("Warden: save or revert " .. table.concat(dirty, ", ") .. " before accepting.", vim.log.levels.ERROR)
+    return
+  end
+  rpc.request("acceptEdits", { taskId = task.id, runId = cand.runId }, function(err, res)
+    if err then
+      vim.notify("Warden: " .. err, vim.log.levels.ERROR)
+      return
+    end
+    if res and res.applied then
+      local cwd = rpc.state.cwd
+      M.close()
+      M.reload_applied_buffers(cwd, res.files)
+      vim.notify(string.format("Warden: applied %s (%d file(s) written).", cand.label, #(res.files or {})), vim.log.levels.INFO)
+    elseif res and res.stale then
+      local reasons = {}
+      for _, f in ipairs(res.stale) do
+        table.insert(reasons, string.format("Edit #%d: %s", f.id, f.reason))
+      end
+      vim.notify("Warden: nothing applied (" .. table.concat(reasons, "; ") .. "). Asking agent to repair.", vim.log.levels.WARN)
+    end
+  end)
+end
+
+function M.reject_current(explicit_comment)
+  local sess = M.session
+  if not sess or not rpc.state then
+    return
+  end
+  local task = find_task(rpc.state, sess.task_id)
+  if not task then
+    return
+  end
+  local cand = pick_candidate(task, sess.run_id)
+  if not cand or cand.status ~= "review" then
+    vim.notify("Warden: no submission is waiting for review on this candidate.", vim.log.levels.WARN)
+    return
+  end
+  local send_reject = function(comment)
+    rpc.request("rejectEdits", { taskId = task.id, runId = cand.runId, comment = comment or "" }, function(err)
+      if err then
+        vim.notify("Warden: " .. err, vim.log.levels.ERROR)
+        return
+      end
+      vim.notify(string.format("Warden: sent rejection feedback to %s.", cand.label), vim.log.levels.INFO)
+    end)
+  end
+  if explicit_comment ~= nil then
+    send_reject(explicit_comment)
+    return
+  end
+  M.open_mini_input({
+    title = string.format("Reject %s — %s", cand.label, task.title),
+    footer = "<CR>:Send Feedback  <C-j>:Newline  <Esc>:Cancel",
+  }, function(text)
+    send_reject(text)
+  end)
+end
+
+local function attach_review_keymaps(buf)
+  local map = function(mode, lhs, rhs, desc)
+    vim.keymap.set(mode, lhs, rhs, { buffer = buf, nowait = true, silent = true, desc = desc })
+  end
+
+  map("n", "q", function()
+    M.close()
+  end, "Close Warden review diff")
+
+  map("n", "ga", function()
+    M.accept_current()
+  end, "Accept Warden candidate edits")
+
+  map("n", "gr", function()
+    M.reject_current()
+  end, "Reject Warden candidate edits")
+
+  map("n", "]f", function()
+    M.step_file(1)
+  end, "Next Warden changed file")
+
+  map("n", "[f", function()
+    M.step_file(-1)
+  end, "Previous Warden changed file")
+
+  map("n", "]a", function()
+    M.step_candidate(1)
+  end, "Next Warden candidate")
+
+  map("n", "[a", function()
+    M.step_candidate(-1)
+  end, "Previous Warden candidate")
+
+  map("n", "<Tab>", function()
+    M.step_candidate(1)
+  end, "Next Warden candidate")
+
+  map("n", "<S-Tab>", function()
+    M.step_candidate(-1)
+  end, "Previous Warden candidate")
+
+  map("n", "gc", function()
+    local sess = M.session
+    if not sess or not rpc.state then
+      return
+    end
+    local line = vim.api.nvim_win_get_cursor(0)[1]
+    local side = vim.api.nvim_get_current_win() == sess.left_win and "current" or "proposed"
+    local task = find_task(rpc.state, sess.task_id)
+    local cand = task and pick_candidate(task, sess.run_id) or nil
+    local file = cand and (cand.files or {})[sess.file_idx] or nil
+    if not file then
+      return
+    end
+    M.open_mini_input({
+      relative = "cursor",
+      title = string.format("Comment (%s:%d · %s)", file.path, line, side),
+      footer = "<CR>:Send/Queue  <C-j>:Newline  <Esc>:Cancel",
+    }, function(text)
+      if text ~= "" then
+        M.submit_comment(text, { start_line = line, end_line = line, side = side })
+      end
+    end)
+  end, "Add Warden inline review comment")
+
+  map("x", "gc", function()
+    local sess = M.session
+    if not sess or not rpc.state then
+      return
+    end
+    local l1 = vim.fn.line("v")
+    local l2 = vim.fn.line(".")
+    local start_line = math.min(l1, l2)
+    local end_line = math.max(l1, l2)
+    local side = vim.api.nvim_get_current_win() == sess.left_win and "current" or "proposed"
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
+    local task = find_task(rpc.state, sess.task_id)
+    local cand = task and pick_candidate(task, sess.run_id) or nil
+    local file = cand and (cand.files or {})[sess.file_idx] or nil
+    if not file then
+      return
+    end
+    M.open_mini_input({
+      relative = "cursor",
+      title = string.format("Comment (%s:%d-%d · %s)", file.path, start_line, end_line, side),
+      footer = "<CR>:Send/Queue  <C-j>:Newline  <Esc>:Cancel",
+    }, function(text)
+      if text ~= "" then
+        M.submit_comment(text, { start_line = start_line, end_line = end_line, side = side })
+      end
+    end)
+  end, "Add Warden range review comment")
+
+  map("n", "gC", function()
+    local sess = M.session
+    if not sess or not rpc.state then
+      return
+    end
+    local task = find_task(rpc.state, sess.task_id)
+    local cand = task and pick_candidate(task, sess.run_id) or nil
+    local file = cand and (cand.files or {})[sess.file_idx] or nil
+    if not cand or not file then
+      return
+    end
+    local line = vim.api.nvim_win_get_cursor(0)[1]
+    local target_id
+    for _, item in ipairs(cand.queuedCommentItems or {}) do
+      if item.path == file.path and line >= item.startLine and line <= item.endLine then
+        target_id = item.id
+        break
+      end
+    end
+    if not target_id and #(cand.queuedCommentItems or {}) > 0 then
+      target_id = cand.queuedCommentItems[#cand.queuedCommentItems].id
+    end
+    if not target_id then
+      vim.notify("Warden: no queued inline comment on this line.", vim.log.levels.INFO)
+      return
+    end
+    rpc.request("deleteQueuedComment", { taskId = task.id, runId = cand.runId, commentId = target_id }, function(err, res)
+      if err then
+        vim.notify("Warden: " .. err, vim.log.levels.ERROR)
+      elseif res and res.removed then
+        vim.notify("Warden: cancelled queued inline comment.", vim.log.levels.INFO)
+        render_comment_extmarks()
+      end
+    end)
+  end, "Cancel queued Warden inline comment")
+end
+
+local function render_session()
+  local sess = M.session
+  if not sess or not vim.api.nvim_tabpage_is_valid(sess.tabpage) or not rpc.state then
+    return
+  end
+  local task = find_task(rpc.state, sess.task_id)
+  if not task or task.status == "applied" then
+    M.close()
+    return
+  end
+  local cand = pick_candidate(task, sess.run_id)
+  if not cand then
+    return
+  end
+  sess.run_id = cand.runId
+
+  local files = cand.files or {}
+  if #files == 0 then
+    -- Candidate is running/revising right now; keep right buffer waiting for next submission.
+    if sess.right_win and vim.api.nvim_win_is_valid(sess.right_win) then
+      pcall(
+        vim.api.nvim_set_option_value,
+        "winbar",
+        string.format(" %%#WardenRunning#%s — %s%%* │ q:Close", cand.label:gsub("%%", "%%%%"), cand.statusLabel:gsub("%%", "%%%%")),
+        { win = sess.right_win }
+      )
+    end
+    render_comment_extmarks()
+    return
+  end
+
+  -- Clear sent comment placeholders once a revised submission is live.
+  if cand.status == "review" and #sess.sent_comments > 0 then
+    local kept = {}
+    for _, c in ipairs(sess.sent_comments) do
+      if c.run_id ~= cand.runId then
+        table.insert(kept, c)
+      end
+    end
+    sess.sent_comments = kept
+  end
+
+  if sess.file_path then
+    for idx, f in ipairs(files) do
+      if f.path == sess.file_path then
+        sess.file_idx = idx
+        break
+      end
+    end
+  end
+  if sess.file_idx < 1 or sess.file_idx > #files then
+    sess.file_idx = 1
+  end
+  local file = files[sess.file_idx]
+  sess.file_path = file.path
+  local ft = vim.filetype.match({ filename = file.path }) or ""
+
+  vim.api.nvim_set_current_tabpage(sess.tabpage)
+
+  -- Clean previous real-buffer mappings if switching files
+  if sess.left_buf and not sess.left_is_scratch then
+    clear_real_buffer_Cleanup(sess.left_buf)
+  end
+
+  if sess.left_win and vim.api.nvim_win_is_valid(sess.left_win) then
+    vim.api.nvim_win_call(sess.left_win, function()
+      vim.cmd("diffoff")
+    end)
+  end
+  if sess.right_win and vim.api.nvim_win_is_valid(sess.right_win) then
+    vim.api.nvim_win_call(sess.right_win, function()
+      vim.cmd("diffoff")
+    end)
+  end
+
+  -- Prepare left buffer (real file or empty base scratch buffer for new files)
+  local left_buf
+  local left_is_scratch = false
+  if file.create then
+    left_is_scratch = true
+    left_buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[left_buf].buftype = "nofile"
+    vim.bo[left_buf].bufhidden = "wipe"
+    vim.bo[left_buf].swapfile = false
+    if ft ~= "" then
+      vim.bo[left_buf].filetype = ft
+    end
+    vim.api.nvim_buf_set_lines(left_buf, 0, -1, false, {})
+    vim.bo[left_buf].modifiable = false
+  else
+    local abs = rpc.state.cwd .. "/" .. file.path
+    left_buf = vim.fn.bufadd(abs)
+    vim.fn.bufload(left_buf)
+  end
+
+  -- Prepare right proposed read-only snapshot buffer
+  local right_buf = sess.right_buf
+  if not right_buf or not vim.api.nvim_buf_is_valid(right_buf) then
+    right_buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[right_buf].buftype = "nofile"
+    vim.bo[right_buf].bufhidden = "wipe"
+    vim.bo[right_buf].swapfile = false
+  end
+  vim.bo[right_buf].modifiable = true
+  vim.api.nvim_buf_set_lines(right_buf, 0, -1, false, text_to_lines(file.proposed or ""))
+  vim.bo[right_buf].modifiable = false
+  if ft ~= "" then
+    vim.bo[right_buf].filetype = ft
+  end
+  pcall(vim.api.nvim_buf_set_name, right_buf, string.format("warden://proposed/%s/%s/%s", task.id:sub(1, 8), cand.runId, file.path))
+
+  vim.api.nvim_win_set_buf(sess.left_win, left_buf)
+  vim.api.nvim_win_set_buf(sess.right_win, right_buf)
+
+  if sess.left_is_scratch and sess.left_buf and sess.left_buf ~= left_buf and vim.api.nvim_buf_is_valid(sess.left_buf) then
+    pcall(vim.api.nvim_buf_delete, sess.left_buf, { force = true })
+  end
+
+  sess.left_buf = left_buf
+  sess.left_is_scratch = left_is_scratch
+  sess.right_buf = right_buf
+
+  attach_review_keymaps(left_buf)
+  attach_review_keymaps(right_buf)
+
+  vim.api.nvim_win_call(sess.left_win, function()
+    vim.cmd("diffthis")
+  end)
+  vim.api.nvim_win_call(sess.right_win, function()
+    vim.cmd("diffthis")
+    vim.cmd("diffupdate")
+  end)
+
+  update_winbars(task, cand, file, sess.file_idx, #files)
+  render_comment_extmarks()
+  vim.api.nvim_set_current_win(sess.right_win)
+end
+
+function M.step_file(delta)
+  local sess = M.session
+  if not sess or not rpc.state then
+    return
+  end
+  local task = find_task(rpc.state, sess.task_id)
+  local cand = task and pick_candidate(task, sess.run_id) or nil
+  local files = cand and (cand.files or {}) or {}
+  if #files <= 1 then
+    return
+  end
+  sess.file_idx = ((sess.file_idx - 1 + delta) % #files) + 1
+  sess.file_path = files[sess.file_idx].path
+  render_session()
+end
+
+function M.step_candidate(delta)
+  local sess = M.session
+  if not sess or not rpc.state then
+    return
+  end
+  local task = find_task(rpc.state, sess.task_id)
+  if not task or #(task.candidates or {}) <= 1 then
+    return
+  end
+  local _, idx = pick_candidate(task, sess.run_id)
+  local next_idx = ((idx - 1 + delta) % #task.candidates) + 1
+  sess.run_id = task.candidates[next_idx].runId
+  sess.file_idx = 1
+  sess.file_path = nil
+  render_session()
+end
+
+function M.open(task_id, run_id, file_idx)
+  rpc.ensure_started(function(err)
+    if err then
+      vim.notify("Warden: " .. err, vim.log.levels.ERROR)
+      return
+    end
+    local task = find_task(rpc.state, task_id)
+    if not task then
+      vim.notify("Warden: no submission is waiting for review.", vim.log.levels.INFO)
+      return
+    end
+    local cand = pick_candidate(task, run_id)
+    if not cand or #(cand.files or {}) == 0 then
+      vim.notify("Warden: selected candidate has no proposed file changes to diff yet.", vim.log.levels.INFO)
+      return
+    end
+
+    if M.is_open() then
+      M.session.task_id = task.id
+      M.session.run_id = cand.runId
+      M.session.file_idx = file_idx or 1
+      M.session.file_path = nil
+      render_session()
+      return
+    end
+
+    local origin_tab = vim.api.nvim_get_current_tabpage()
+    vim.cmd("tabnew")
+    local tabpage = vim.api.nvim_get_current_tabpage()
+    local left_win = vim.api.nvim_get_current_win()
+    vim.cmd("rightbelow vsplit")
+    local right_win = vim.api.nvim_get_current_win()
+
+    M.session = {
+      tabpage = tabpage,
+      origin_tab = origin_tab,
+      task_id = task.id,
+      run_id = cand.runId,
+      file_idx = file_idx or 1,
+      left_win = left_win,
+      right_win = right_win,
+      sent_comments = {},
+    }
+    render_session()
+  end)
+end
+
+rpc.on_state(function()
+  if M.is_open() then
+    render_session()
+  end
+end)
+
+return M

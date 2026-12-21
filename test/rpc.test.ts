@@ -1,0 +1,264 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { runCli, type RpcWorkbenchSnapshot } from '../packages/cli/src/index.js';
+
+const fixtureAgent = fileURLToPath(new URL('./fixtures/acp-agent.mjs', import.meta.url));
+
+let tempRoot: string;
+let projectDir: string;
+let homeDir: string;
+let dataDir: string;
+let configPath: string;
+let journalPath: string;
+
+beforeEach(async () => {
+  tempRoot = await mkdtemp(path.join(os.tmpdir(), 'warden-rpc-test-'));
+  projectDir = path.join(tempRoot, 'project');
+  homeDir = path.join(tempRoot, 'home');
+  dataDir = path.join(tempRoot, 'xdg-data');
+  configPath = path.join(tempRoot, 'config.json');
+  journalPath = path.join(tempRoot, 'acp-journal.jsonl');
+  await mkdir(projectDir, { recursive: true });
+  await mkdir(homeDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      agent: 'acp',
+      acpAgents: {
+        fixture: {
+          label: 'Fixture ACP',
+          command: process.execPath,
+          args: [fixtureAgent, journalPath, 'workbench'],
+        },
+      },
+      multiRunAgents: [
+        { agent: 'fixture', label: 'Minimal', prompt: 'VARIANT_MINIMAL' },
+        { agent: 'fixture', label: 'Thorough', prompt: 'VARIANT_THOROUGH' },
+        { agent: 'fixture', label: 'Explorer', prompt: 'VARIANT_HOLD' },
+      ],
+    }),
+  );
+});
+
+afterEach(async () => {
+  await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
+
+function startRpcSession() {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  stdout.setEncoding('utf8');
+  stderr.setEncoding('utf8');
+
+  let nextId = 0;
+  const pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
+  let latestState: RpcWorkbenchSnapshot | undefined;
+  const rl = readline.createInterface({ input: stdout, terminal: false });
+
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line) as {
+      id?: number | null;
+      result?: unknown;
+      error?: { code: number; message: string };
+      method?: string;
+      params?: RpcWorkbenchSnapshot;
+    };
+    if (typeof msg.id === 'number') {
+      const waiter = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (waiter) {
+        if (msg.error) waiter.reject(new Error(msg.error.message));
+        else waiter.resolve(msg.result);
+      }
+    } else if (msg.method === 'stateChanged' && msg.params) {
+      latestState = msg.params;
+    }
+  });
+
+  const exited = runCli(['rpc', '--cwd', projectDir, '--config', configPath], {
+    stdin,
+    stdout,
+    stderr,
+    isTTY: false,
+    cwd: projectDir,
+    homeDir,
+    env: { ...process.env, XDG_DATA_HOME: dataDir },
+  });
+
+  const call = <T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+    const id = ++nextId;
+    return new Promise<T>((resolve, reject) => {
+      pending.set(id, { resolve: resolve as (val: unknown) => void, reject });
+      stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  };
+
+  const waitForState = async (predicate: (state: RpcWorkbenchSnapshot) => boolean, timeoutMs = 15_000): Promise<RpcWorkbenchSnapshot> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (latestState && predicate(latestState)) return latestState;
+      const polled = await call<RpcWorkbenchSnapshot>('getState');
+      latestState = polled;
+      if (predicate(polled)) return polled;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('Timed out waiting for RPC state condition.');
+  };
+
+  const close = async () => {
+    try {
+      await call('shutdown');
+    } catch {
+      stdin.end();
+    }
+    rl.close();
+    await exited;
+  };
+
+  return { stdin, call, waitForState, close };
+}
+
+describe('Warden stdio JSON-RPC server (warden rpc)', () => {
+  it('drives single-run tasks, inline diff comments, stale-edit recovery and branch checks over JSON-RPC', async () => {
+    await mkdir(path.join(projectDir, '.git', 'refs', 'heads'), { recursive: true });
+    await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+
+    const rpc = startRpcSession();
+    try {
+      const init = await rpc.call<RpcWorkbenchSnapshot>('initialize');
+      expect(init.branch).toBe('main');
+      expect(init.multiRunCount).toBe(3);
+      expect(init.multiRunEnabled).toBe(false);
+
+      const created = await rpc.call<{ taskId: string }>('createTask', { prompt: 'Rename the greeting' });
+      const reviewState = await rpc.waitForState((s) => s.tasks.some((t) => t.id === created.taskId && t.status === 'review'));
+      const card = reviewState.tasks.find((t) => t.id === created.taskId)!;
+      expect(card.files).toHaveLength(2);
+      expect(card.files[0]?.unifiedDiff).toContain('+Proposed');
+
+      // Immediate inline comment triggers gated agent work, allowing queued comment + cancellation test.
+      const sent = await rpc.call<{ status: string }>('submitComment', {
+        taskId: created.taskId,
+        path: 'README.md',
+        startLine: 1,
+        endLine: 1,
+        side: 'proposed',
+        body: 'WAIT_FOR_GATE: inspect greeting',
+      });
+      expect(sent.status).toBe('sent');
+
+      await rpc.waitForState((s) => s.tasks.some((t) => t.id === created.taskId && t.status === 'running'));
+      const q1 = await rpc.call<{ status: string; commentId: string }>('submitComment', {
+        taskId: created.taskId,
+        path: 'notes/new.txt',
+        startLine: 1,
+        endLine: 1,
+        side: 'proposed',
+        body: 'Revise note from RPC',
+      });
+      const q2 = await rpc.call<{ status: string; commentId: string }>('submitComment', {
+        taskId: created.taskId,
+        path: 'README.md',
+        startLine: 1,
+        endLine: 1,
+        side: 'current',
+        body: 'Cancelled RPC comment',
+      });
+      expect(q1.status).toBe('queued');
+      expect(q2.status).toBe('queued');
+
+      const removed = await rpc.call<{ removed: boolean }>('deleteQueuedComment', {
+        taskId: created.taskId,
+        commentId: q2.commentId,
+      });
+      expect(removed.removed).toBe(true);
+
+      await writeFile(`${journalPath}.release`, 'go');
+      const revised = await rpc.waitForState((s) => s.tasks.some((t) => t.id === created.taskId && t.status === 'review'));
+      expect(revised.tasks[0]?.files.find((f) => f.path === 'notes/new.txt')?.proposed).toBe('Revised note\n');
+
+      // Stale edit recovery when file on disk changes before acceptEdits.
+      await writeFile(path.join(projectDir, 'README.md'), 'Edited externally\n');
+      const staleOutcome = await rpc.call<{ applied: boolean; stale?: Array<{ id: number }> }>('acceptEdits', {
+        taskId: created.taskId,
+      });
+      expect(staleOutcome.applied).toBe(false);
+      expect(staleOutcome.stale?.[0]?.id).toBe(1);
+
+      await rpc.waitForState((s) => s.tasks.some((t) => t.id === created.taskId && t.status === 'review'));
+
+      // Branch mismatch blocks acceptEdits until moved to the checked-out branch.
+      await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/feat-nvim\n');
+      await expect(rpc.call('acceptEdits', { taskId: created.taskId })).rejects.toThrow(/Check out main/);
+      await rpc.call('moveTaskToBranch', { taskId: created.taskId });
+
+      const appliedOutcome = await rpc.call<{ applied: boolean; files: string[] }>('acceptEdits', {
+        taskId: created.taskId,
+      });
+      expect(appliedOutcome.applied).toBe(true);
+      expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Proposed\n');
+      expect(await readFile(path.join(projectDir, 'notes', 'new.txt'), 'utf8')).toBe('Revised note\n');
+    } finally {
+      await rpc.close();
+    }
+  });
+
+  it('orchestrates parallel Multi-Run candidates, targeted rejection/stop, and sibling cleanup over JSON-RPC', async () => {
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+    const rpc = startRpcSession();
+    try {
+      await rpc.call('initialize');
+      const toggled = await rpc.call<{ multiRunEnabled: boolean; multiRunCount: number }>('toggleMultiRun');
+      expect(toggled).toEqual({ multiRunEnabled: true, multiRunCount: 3 });
+
+      const created = await rpc.call<{ taskId: string; multi: boolean }>('createTask', { prompt: 'Multi-run greeting' });
+      expect(created.multi).toBe(true);
+
+      const state = await rpc.waitForState((s) => {
+        const t = s.tasks.find((row) => row.id === created.taskId);
+        return Boolean(
+          t &&
+            t.candidates.length === 3 &&
+            t.candidates[0]?.status === 'review' &&
+            t.candidates[1]?.status === 'review' &&
+            t.candidates[2]?.status === 'running',
+        );
+      });
+      const multiCard = state.tasks.find((row) => row.id === created.taskId)!;
+      expect(multiCard.statusLabel).toBe('Ready for Review · 2/3');
+
+      await rpc.call('rejectEdits', {
+        taskId: created.taskId,
+        runId: 'run-1',
+        comment: 'Add exclamation',
+      });
+      await rpc.waitForState((s) => {
+        const t = s.tasks.find((row) => row.id === created.taskId);
+        return t?.candidates[0]?.summary === 'Revised minimal greeting' && t.candidates[1]?.status === 'review';
+      });
+
+      await rpc.call('stopTask', { taskId: created.taskId, runId: 'run-3' });
+      await rpc.waitForState((s) => s.tasks.find((row) => row.id === created.taskId)?.candidates[2]?.status === 'stopped');
+
+      const accepted = await rpc.call<{ applied: boolean; files: string[] }>('acceptEdits', {
+        taskId: created.taskId,
+        runId: 'run-1',
+      });
+      expect(accepted).toEqual({ applied: true, files: ['README.md'] });
+      expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Minimal Greeting!\n');
+      await expect(readFile(path.join(projectDir, 'notes', 'multi.txt'), 'utf8')).rejects.toThrow();
+    } finally {
+      await rpc.close();
+    }
+  });
+});
