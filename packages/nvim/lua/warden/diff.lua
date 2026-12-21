@@ -434,7 +434,7 @@ function M.accept_current()
   end)
 end
 
-function M.reject_current(explicit_comment)
+function M.reject_current()
   local sess = M.session
   if not sess or not rpc.state then
     return
@@ -448,24 +448,39 @@ function M.reject_current(explicit_comment)
     vim.notify("Warden: no submission is waiting for review on this candidate.", vim.log.levels.WARN)
     return
   end
-  local send_reject = function(comment)
-    rpc.request("rejectEdits", { taskId = task.id, runId = cand.runId, comment = comment or "" }, function(err)
-      if err then
-        vim.notify("Warden: " .. err, vim.log.levels.ERROR)
-        return
+  local rejected_run_id = cand.runId
+  local rejected_label = cand.label
+  rpc.request("rejectEdits", { taskId = task.id, runId = rejected_run_id }, function(err, res)
+    if err then
+      vim.notify("Warden: " .. err, vim.log.levels.ERROR)
+      return
+    end
+    if res and res.taskDeleted then
+      M.close()
+      vim.notify("Warden: rejected and discarded task.", vim.log.levels.INFO)
+      return
+    end
+    vim.notify(string.format("Warden: rejected %s.", rejected_label), vim.log.levels.INFO)
+    if not M.is_open() or not rpc.state then
+      return
+    end
+    local updated = find_task(rpc.state, task.id)
+    local next_cand
+    for _, c in ipairs((updated and updated.candidates) or {}) do
+      if c.runId ~= rejected_run_id and c.status == "review" and #(c.files or {}) > 0 then
+        next_cand = c
+        break
       end
-      vim.notify(string.format("Warden: sent rejection feedback to %s.", cand.label), vim.log.levels.INFO)
-    end)
-  end
-  if explicit_comment ~= nil then
-    send_reject(explicit_comment)
-    return
-  end
-  M.open_mini_input({
-    title = string.format("Reject %s — %s", cand.label, task.title),
-    footer = "<CR>:Send Feedback  <C-j>:Newline  <Esc>:Cancel",
-  }, function(text)
-    send_reject(text)
+    end
+    if next_cand and M.session then
+      M.session.run_id = next_cand.runId
+      M.session.file_idx = 1
+      M.session.file_path = nil
+      M.session.last_sig = nil
+      M.render_active({ focus = true })
+    else
+      M.close()
+    end
   end)
 end
 
@@ -599,25 +614,59 @@ local function attach_review_keymaps(buf)
   end, "Cancel queued Warden inline comment")
 end
 
-local function render_session()
+local function session_signature(task, cand, file)
+  local cand_dots = {}
+  for _, c in ipairs(task.candidates or {}) do
+    table.insert(cand_dots, c.runId .. ":" .. tostring(c.status))
+  end
+  local queued_parts = {}
+  for _, q in ipairs(cand.queuedCommentItems or {}) do
+    table.insert(queued_parts, q.id)
+  end
+  return table.concat({
+    task.id,
+    task.title or "",
+    cand.runId or "",
+    cand.status or "",
+    cand.statusLabel or "",
+    tostring(#(cand.files or {})),
+    file and file.path or "",
+    file and tostring(file.create) or "",
+    file and (file.proposed or "") or "",
+    table.concat(cand_dots, ","),
+    table.concat(queued_parts, ","),
+  }, "\x1f")
+end
+
+local function render_session(opts)
+  local should_focus = opts and opts.focus == true
   local sess = M.session
   if not sess or not vim.api.nvim_tabpage_is_valid(sess.tabpage) or not rpc.state then
     return
   end
-  local task = find_task(rpc.state, sess.task_id)
+  local task
+  for _, row in ipairs(rpc.state.tasks or {}) do
+    if row.id == sess.task_id then
+      task = row
+      break
+    end
+  end
   if not task or task.status == "applied" then
     M.close()
     return
   end
   local cand = pick_candidate(task, sess.run_id)
-  if not cand then
+  if not cand or cand.status == "rejected" then
+    M.close()
     return
   end
   sess.run_id = cand.runId
 
   local files = cand.files or {}
   if #files == 0 then
-    -- Candidate is running/revising right now; keep right buffer waiting for next submission.
+    local empty_sig = session_signature(task, cand, nil)
+    sess.last_sig = empty_sig
+    -- Candidate is running/revising right now; keep right buffer waiting for next submission without stealing focus.
     if sess.right_win and vim.api.nvim_win_is_valid(sess.right_win) then
       pcall(
         vim.api.nvim_set_option_value,
@@ -654,9 +703,32 @@ local function render_session()
   end
   local file = files[sess.file_idx]
   sess.file_path = file.path
-  local ft = vim.filetype.match({ filename = file.path }) or ""
 
-  vim.api.nvim_set_current_tabpage(sess.tabpage)
+  local sig = session_signature(task, cand, file)
+  if not should_focus and sess.last_sig == sig then
+    -- Another task finished or updated in the background; leave this review tabpage and cursor untouched.
+    return
+  end
+  sess.last_sig = sig
+
+  local ft = vim.filetype.match({ filename = file.path }) or ""
+  local saved_left_view, saved_right_view
+  if not should_focus then
+    if sess.left_win and vim.api.nvim_win_is_valid(sess.left_win) then
+      vim.api.nvim_win_call(sess.left_win, function()
+        saved_left_view = vim.fn.winsaveview()
+      end)
+    end
+    if sess.right_win and vim.api.nvim_win_is_valid(sess.right_win) then
+      vim.api.nvim_win_call(sess.right_win, function()
+        saved_right_view = vim.fn.winsaveview()
+      end)
+    end
+  end
+
+  if should_focus then
+    vim.api.nvim_set_current_tabpage(sess.tabpage)
+  end
 
   -- Clean previous real-buffer mappings if switching files
   if sess.left_buf and not sess.left_is_scratch then
@@ -734,8 +806,23 @@ local function render_session()
 
   update_winbars(task, cand, file, sess.file_idx, #files)
   render_comment_extmarks()
-  vim.api.nvim_set_current_win(sess.right_win)
+  if should_focus then
+    vim.api.nvim_set_current_win(sess.right_win)
+  else
+    if saved_left_view and sess.left_win and vim.api.nvim_win_is_valid(sess.left_win) then
+      vim.api.nvim_win_call(sess.left_win, function()
+        pcall(vim.fn.winrestview, saved_left_view)
+      end)
+    end
+    if saved_right_view and sess.right_win and vim.api.nvim_win_is_valid(sess.right_win) then
+      vim.api.nvim_win_call(sess.right_win, function()
+        pcall(vim.fn.winrestview, saved_right_view)
+      end)
+    end
+  end
 end
+
+M.render_active = render_session
 
 function M.step_file(delta)
   local sess = M.session
@@ -750,7 +837,8 @@ function M.step_file(delta)
   end
   sess.file_idx = ((sess.file_idx - 1 + delta) % #files) + 1
   sess.file_path = files[sess.file_idx].path
-  render_session()
+  sess.last_sig = nil
+  render_session({ focus = true })
 end
 
 function M.step_candidate(delta)
@@ -767,7 +855,8 @@ function M.step_candidate(delta)
   sess.run_id = task.candidates[next_idx].runId
   sess.file_idx = 1
   sess.file_path = nil
-  render_session()
+  sess.last_sig = nil
+  render_session({ focus = true })
 end
 
 function M.open(task_id, run_id, file_idx)
@@ -792,7 +881,8 @@ function M.open(task_id, run_id, file_idx)
       M.session.run_id = cand.runId
       M.session.file_idx = file_idx or 1
       M.session.file_path = nil
-      render_session()
+      M.session.last_sig = nil
+      render_session({ focus = true })
       return
     end
 
@@ -812,14 +902,15 @@ function M.open(task_id, run_id, file_idx)
       left_win = left_win,
       right_win = right_win,
       sent_comments = {},
+      last_sig = nil,
     }
-    render_session()
+    render_session({ focus = true })
   end)
 end
 
 rpc.on_state(function()
   if M.is_open() then
-    render_session()
+    render_session({ focus = false })
   end
 end)
 

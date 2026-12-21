@@ -175,15 +175,35 @@ exports.run = async () => {
     'the open diff snapshot to refresh live in place',
   );
 
-  // Dismissing the Command Palette reject prompt still decides nothing.
-  workbench.ask = async () => undefined;
-  await vscode.commands.executeCommand('warden.rejectEdits', task.id);
-  assert(workbench.state().reviewing.includes(task.id), 'dismissing the comment box decides nothing');
+  console.log('Checking that a background task finishing never steals focus from an open review diff, and Reject discards a task result directly');
+  await sendViewAction({ type: 'open-diff', taskId: task.id, path: 'README.md' });
+  const focusedDiffTabBefore = vscode.window.tabGroups.activeTabGroup.activeTab;
+  assert(focusedDiffTabBefore?.input instanceof vscode.TabInputTextDiff, 'Task 1 diff editor is active before starting background Task 2');
+  const focusedModifiedUriBefore = focusedDiffTabBefore.input.modified.toString();
 
-  // Inline rejection from the Review Card sends feedback directly without showInputBox.
-  await sendViewAction({ type: 'reject-edits', taskId: task.id, comment: 'Say Hello instead' });
-  await eventually(() => submits().then((rows) => rows.some((row) => row.includes('Say Hello instead'))), 'the rejection feedback to reach the agent');
-  await eventually(() => workbench.state().reviewing.includes(task.id), 'the resubmission after rejection');
+  await sendViewAction({
+    type: 'create-task',
+    requestId: 'req-bg-reject',
+    prompt: 'Branch task',
+  });
+  const bgTaskId = workbench.tasks.at(-1).id;
+  await eventually(() => workbench.state().reviewing.includes(bgTaskId), 'background task to finish and enter Ready for Review');
+
+  const focusedDiffTabAfter = vscode.window.tabGroups.activeTabGroup.activeTab;
+  assert(
+    focusedDiffTabAfter?.input instanceof vscode.TabInputTextDiff && focusedDiffTabAfter.input.modified.toString() === focusedModifiedUriBefore,
+    'background task finishing did not steal focus away from the active Task 1 review diff',
+  );
+
+  // Rejecting the background single-run task discards its result and deletes the task without any prompt or file write.
+  workbench.confirm = async () => {
+    throw new Error('Reject must not open a Delete Task confirmation modal');
+  };
+  workbench.ask = async () => {
+    throw new Error('Reject must not open a feedback input box');
+  };
+  await sendViewAction({ type: 'reject-edits', taskId: bgTaskId });
+  await eventually(() => !workbench.tasks.some((row) => row.id === bgTaskId), 'Reject to discard and remove the single-run task');
   assert.equal(await read(readme), 'Baseline\n');
   assert.equal(await exists(added), false);
 
@@ -210,7 +230,7 @@ exports.run = async () => {
   await eventually(() => workbench.tasks[0]?.status === 'applied', 'the task to finish');
   await eventually(() => agentRows().find(([action]) => action === 'processes')?.[1] === '1 running', 'the task agent process to exit after acceptance');
   assert.equal(await read(readme), 'Proposed\n');
-  assert.equal(await read(added), 'New\n');
+  assert.equal(await read(added), 'Revised note\n');
   const afterAccept = await model();
   assert.deepEqual(afterAccept.cards, [], 'applied tasks leave the active card list');
   assert.deepEqual(afterAccept.applied, [{ id: task.id, title: 'Rename the greeting' }]);
@@ -395,18 +415,26 @@ exports.run = async () => {
   const diffCand2 = vscode.window.tabGroups.activeTabGroup.activeTab.input;
   assert.equal((await vscode.workspace.openTextDocument(diffCand2.modified)).getText(), 'Thorough Greeting\n');
 
-  // Rejecting Candidate #1 revises only Candidate #1 while Candidate #2 stays Ready for Review.
-  await sendViewAction({ type: 'reject-edits', taskId: multiTask.id, runId: 'run-1', comment: 'Add exclamation' });
+  // Inline diff comment on Candidate #1 revises only Candidate #1 while Candidate #2 stays Ready for Review.
+  const cand1Thread = workbench.reviewComments.createThread(diffCand1.modified, new vscode.Range(0, 0, 0, 8));
+  await vscode.commands.executeCommand('warden.submitDiffComment', { thread: cand1Thread, text: 'Add exclamation' });
   await eventually(async () => {
     const card = (await model()).cards.find((row) => row.id === multiTask.id);
     return card?.candidates?.[0]?.summary === 'Revised minimal greeting' && card.candidates[1]?.status === 'review';
-  }, 'Candidate #1 to resubmit after targeted rejection');
+  }, 'Candidate #1 to resubmit after targeted inline diff comment');
+
+  // Rejecting Candidate #2 discards only Candidate #2 (closing its session) while Candidate #1 stays Ready for Review.
+  await sendViewAction({ type: 'reject-edits', taskId: multiTask.id, runId: 'run-2' });
+  await eventually(async () => {
+    const card = (await model()).cards.find((row) => row.id === multiTask.id);
+    return card?.candidates?.[1]?.status === 'rejected' && card?.candidates?.[0]?.status === 'review';
+  }, 'Candidate #2 to be rejected and discarded without affecting Candidate #1');
 
   // Stopping Candidate #3 stops only that candidate subprocess.
   await sendViewAction({ type: 'stop-task', taskId: multiTask.id, runId: 'run-3' });
   await eventually(async () => {
     const card = (await model()).cards.find((row) => row.id === multiTask.id);
-    return card?.candidates?.[2]?.status === 'stopped' && agentRows().find(([action]) => action === 'processes')?.[1] === '3 running';
+    return card?.candidates?.[2]?.status === 'stopped' && agentRows().find(([action]) => action === 'processes')?.[1] === '2 running';
   }, 'Candidate #3 to stop independently');
 
   // Accepting Candidate #1 writes its edits, automatically terminates sibling Candidate #2, and marks the task Applied.

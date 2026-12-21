@@ -79,12 +79,12 @@ code --install-extension packages/vscode/warden-1.11.0.vsix
 2. **Review.** When an agent submits, the task card shows **Ready for Review** (with candidate tabs
    when Multi-Run is enabled) alongside the summary and changed files. Selecting a file opens a
    native diff of your current file against that candidate's proposed content.
-3. **Decide.** Leave inline comments directly in the diff editor (`+` in the gutter) or click
-   **Reject…** on the card to send feedback back to that running agent; comments added while the
-   agent is already working queue automatically and flush as soon as it returns. **Accept** matches
-   every edit again in your files as they are now and writes all of them, or none if one no longer
-   matches. Accepting any candidate automatically stops all sibling candidate runs and moves the
-   task to the **Applied** tab.
+3. **Decide.** Leave inline comments directly in the diff editor (`+` in the gutter) to ask the
+   agent to revise its proposal; comments added while the agent is already working queue
+   automatically and flush as soon as it returns. Click **Reject** on the card to discard that
+   result without changing your files. **Accept** matches every edit again in your files as they are
+   now and writes all of them, or none if one no longer matches. Accepting any candidate
+   automatically stops all sibling candidate runs and moves the task to the **Applied** tab.
 
 ## Keyboard
 

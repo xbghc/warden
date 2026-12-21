@@ -43,7 +43,7 @@ table.insert(opts.sections.lualine_x, require("warden").lualine_component())
 | `<leader>wt` / `:WardenTodo` | Implement the `TODO` or `FIXME` comment on the cursor line |
 | `<leader>wT` / `:WardenTodos` | Pick any workspace `TODO` / `FIXME` via `vim.ui.select` (Telescope / fzf-lua / Snacks compatible) |
 | `<leader>ww` / `:Warden` | Toggle the centered dual-pane **Floating Cockpit** (tasks & Multi-Run candidates on the left, live unified diff preview on the right) |
-| `a` / `r` / `<Tab>` (in Cockpit) | Accept selected candidate, reject with feedback, or cycle Multi-Run candidate tabs without leaving the float |
+| `a` / `r` / `<Tab>` (in Cockpit) | Accept selected candidate, reject/discard selected result, or cycle Multi-Run candidate tabs without leaving the float |
 | `<CR>` (in Cockpit) / `:WardenReview` | Open **Fullscreen Native Dual-Pane `:diffthis` Tabpage** (working tree on the left, read-only proposed snapshot with full Treesitter highlighting on the right) |
 | `gc` / `gC` (in Review Diff) | Leave an inline comment on the cursor line or Visual line range (dispatches immediately, or queues with an extmark badge while the agent is revising); `gC` cancels a queued comment |
 | `]f` `[f` / `]a` `[a` / `ga` / `gr` / `q` | Switch files, switch Multi-Run candidates live, accept, reject, or close the review tabpage |

@@ -122,8 +122,16 @@ describe('Warden CLI integration', () => {
     expect(locked.stderr).toContain('Authentication required for "Locked Agent"');
   });
 
-  it('supports rejection with feedback followed by atomic acceptance and shared TaskStore persistence', async () => {
+  it('supports revision comments followed by atomic acceptance, and direct rejection discarding the task', async () => {
     await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+
+    const rejectedRun = await invokeCli(['run', '--config', configPath, 'Rename the greeting'], {
+      stdinLines: ['r'],
+    });
+    expect(rejectedRun.code).toBe(1);
+    expect(rejectedRun.stderr).toContain('Rejected. Task discarded; nothing was written to your files.');
+    expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Baseline\n');
+    expect((JSON.parse((await invokeCli(['list', '--json'])).stdout) as { tasks: unknown[] }).tasks).toHaveLength(0);
 
     const run = await invokeCli(['run', '--config', configPath, 'Rename the greeting'], {
       stdinLines: ['Revise note', 'y'],
@@ -154,7 +162,7 @@ describe('Warden CLI integration', () => {
 
     const run = await invokeCli(['run', '--config', configPath, 'Rename the greeting'], {
       onStdout: async (chunk, stdin) => {
-        if (!chunk.includes('Accept [y], stop [q], or type feedback to reject:')) return;
+        if (!chunk.includes('Accept [y], reject [r], stop [q], or type a comment to revise:')) return;
         promptsSeen++;
         if (promptsSeen === 1) {
           // Simulate an external edit while the first submission is waiting.
@@ -317,7 +325,7 @@ describe('Warden CLI integration', () => {
     const multiRun = await invokeCli(['run', '--multi', '--config', multiConfigPath, 'Multi-run greeting'], {
       onStdout: (_chunk, stdin, fullStdout) => {
         const tail = fullStdout.slice(answeredPromptLen);
-        const match = /Accept (Minimal|Thorough) \[y\],.*reject \1: $/.exec(tail);
+        const match = /Accept (Minimal|Thorough) \[y\], reject \1 \[r\],.*type a comment for \1: $/.exec(tail);
         if (!match) return;
         answeredPromptLen = fullStdout.length;
         const candidate = match[1]!;

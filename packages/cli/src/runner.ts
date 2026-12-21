@@ -117,9 +117,9 @@ function resolveTaskByIdOrPrefix(tasks: readonly Task[], query: string): Task {
   throw new Error(`Task "${query}" was not found.`);
 }
 
-function parseRejectFeedback(raw: string): string {
+function parseReviewComment(raw: string): string {
   const trimmed = raw.trim();
-  const match = /^(?:r|reject)\s*:\s*(.+)$/is.exec(trimmed);
+  const match = /^(?:c|comment|r|reject)\s*:\s*(.+)$/is.exec(trimmed);
   return match ? match[1]!.trim() : trimmed;
 }
 
@@ -359,6 +359,7 @@ async function runMultiTaskPrompt(
     tools?: EditToolServer;
     session?: AcpSession | ApiSession;
     applySettled?: () => void;
+    rejected?: boolean;
     failure?: string;
     noSubmissionReply?: string;
   };
@@ -537,11 +538,11 @@ async function runMultiTaskPrompt(
         if (!stopped && !acceptedSlot) await acpSession.send(slot.fullPrompt);
       }
 
-      if (!stopped && !acceptedSlot && !slot.edits.snapshot().finished) {
+      if (!stopped && !acceptedSlot && !slot.rejected && !slot.edits.snapshot().finished) {
         slot.noSubmissionReply = slot.session.lastReply().trim();
       }
     } catch (error) {
-      if (!stopped && !acceptedSlot) {
+      if (!stopped && !acceptedSlot && !slot.rejected) {
         slot.failure = slot.session?.lastError() ?? acpErrorMessage(error);
       }
     } finally {
@@ -595,8 +596,8 @@ async function runMultiTaskPrompt(
         const hasOtherCandidates =
           readyQueue.length > 0 || deferredQueue.length > 0 || runtimeSlots.some((other) => other !== slot && other.state === 'running');
         const promptText = hasOtherCandidates
-          ? `Accept ${slot.label} [y], next candidate [s], stop all [q], or type feedback to reject ${slot.label}: `
-          : `Accept ${slot.label} [y], stop all [q], or type feedback to reject ${slot.label}: `;
+          ? `Accept ${slot.label} [y], reject ${slot.label} [r], next candidate [s], stop all [q], or type a comment for ${slot.label}: `
+          : `Accept ${slot.label} [y], reject ${slot.label} [r], stop all [q], or type a comment for ${slot.label}: `;
         const answer = await reader.ask(promptText, signal);
         if (answer === undefined || signal.aborted || stopped || acceptedSlot) {
           if (!signal.aborted && !acceptedSlot) {
@@ -611,6 +612,15 @@ async function runMultiTaskPrompt(
         if (lower === 'q' || lower === 'quit' || lower === 'stop') {
           requestStopAll();
           activeReview.reject(new Error('Stopped by user.'));
+          break;
+        }
+        if (lower === 'r' || lower === 'reject' || lower === 'n' || lower === 'no') {
+          slot.rejected = true;
+          slot.state = 'ended';
+          activeReview.reject(new Error('Rejected by user.'));
+          void slot.session?.disconnect().catch(() => undefined);
+          await rm(slot.editsFile, { force: true }).catch(() => undefined);
+          io.stdout.write(`Rejected ${slot.label}.\n`);
           break;
         }
         if ((lower === 's' || lower === 'skip' || lower === 'next') && hasOtherCandidates) {
@@ -628,10 +638,10 @@ async function runMultiTaskPrompt(
           await settled;
           break;
         }
-        const feedback = parseRejectFeedback(trimmed);
-        if (!feedback) continue;
-        io.stdout.write(`Sending feedback to ${slot.label}…\n`);
-        activeReview.resolve({ decision: 'reject', comment: feedback });
+        const comment = parseReviewComment(trimmed);
+        if (!comment) continue;
+        io.stdout.write(`Sending comment to ${slot.label}…\n`);
+        activeReview.resolve({ decision: 'reject', comment });
         break;
       }
     }
@@ -648,6 +658,12 @@ async function runMultiTaskPrompt(
     if (stopped) {
       io.stderr.write('Stopped. Nothing was written to your files.\n');
       return interruptedBySignal ? 130 : 1;
+    }
+
+    if (runtimeSlots.every((slot) => slot.rejected)) {
+      await store.remove(task.id).catch(() => undefined);
+      io.stderr.write('Rejected. Task discarded; nothing was written to your files.\n');
+      return 1;
     }
 
     for (const slot of runtimeSlots) {
@@ -703,6 +719,7 @@ async function runTaskPrompt(
   const log = new DiagnosticLog();
   const reader = new PromptReader(io.stdin, io.stdout, Boolean(io.isTTY));
   let stopped = false;
+  let rejected = false;
   let interruptedBySignal = false;
   let appliedFiles = 0;
 
@@ -745,7 +762,7 @@ async function runTaskPrompt(
       io.stdout.write(`\n${formatSubmissionReview(preview, submission, { color: args.color })}\n\n`);
 
       while (!signal.aborted && !stopped) {
-        const answer = await reader.ask('Accept [y], stop [q], or type feedback to reject: ', signal);
+        const answer = await reader.ask('Accept [y], reject [r], stop [q], or type a comment to revise: ', signal);
         if (answer === undefined || signal.aborted || stopped) {
           requestStop();
           throw new Error('Stopped before deciding.');
@@ -757,13 +774,18 @@ async function runTaskPrompt(
           requestStop();
           throw new Error('Stopped by user.');
         }
+        if (lower === 'r' || lower === 'reject' || lower === 'n' || lower === 'no') {
+          rejected = true;
+          requestStop();
+          throw new Error('Rejected by user.');
+        }
         if (lower === 'y' || lower === 'yes' || lower === 'a' || lower === 'accept') {
           return { decision: 'accept' };
         }
-        const feedback = parseRejectFeedback(trimmed);
-        if (!feedback) continue;
-        io.stdout.write('Sending feedback to the agent…\n');
-        return { decision: 'reject', comment: feedback };
+        const comment = parseReviewComment(trimmed);
+        if (!comment) continue;
+        io.stdout.write('Sending comment to the agent…\n');
+        return { decision: 'reject', comment };
       }
       throw new Error('The submission was withdrawn.');
     },
@@ -836,6 +858,13 @@ async function runTaskPrompt(
       return 0;
     }
 
+    if (rejected) {
+      await rm(editsFile, { force: true }).catch(() => undefined);
+      await store.remove(task.id).catch(() => undefined);
+      io.stderr.write('Rejected. Task discarded; nothing was written to your files.\n');
+      return 1;
+    }
+
     if (stopped) {
       io.stderr.write('Stopped. Nothing was written to your files.\n');
       return interruptedBySignal ? 130 : 1;
@@ -849,6 +878,12 @@ async function runTaskPrompt(
     );
     return 1;
   } catch (error) {
+    if (rejected) {
+      await rm(editsFile, { force: true }).catch(() => undefined);
+      await store.remove(task.id).catch(() => undefined);
+      io.stderr.write('Rejected. Task discarded; nothing was written to your files.\n');
+      return 1;
+    }
     if (stopped) {
       io.stderr.write('Stopped. Nothing was written to your files.\n');
       return interruptedBySignal ? 130 : 1;

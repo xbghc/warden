@@ -71,10 +71,11 @@ warden todos
 warden rpc
 ```
 
-When a submission arrives, type `y` (or `accept`) to apply all edits atomically, `s` (in `--multi`
-mode) to cycle to the next candidate submission, enter feedback to send the submission back to that
-candidate for revision, or type `q` (or press `Ctrl+C`) to stop without changing any file. Accepting
-any candidate automatically stops all sibling candidate runs.
+When a submission arrives, type `y` (or `accept`) to apply all edits atomically, `r` (or `reject`)
+to discard that result, `s` (in `--multi` mode) to cycle to the next candidate submission, enter a
+comment to send the submission back to that candidate for revision, or type `q` (or press `Ctrl+C`)
+to stop without changing any file. Accepting any candidate automatically stops all sibling candidate
+runs.
 
 ## License
 

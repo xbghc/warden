@@ -10,6 +10,8 @@ local M = {
   active_tab = "active", -- "active" | "review" | "applied" | "branches"
   selected_task_id = nil,
   selected_run_by_task = {},
+  pinned_review_run_by_task = {},
+  last_preview_key = nil,
   line_items = {}, -- lnum -> { task_id, run_id }
   updating_cursor = false,
   ns = vim.api.nvim_create_namespace("warden_cockpit"),
@@ -43,13 +45,24 @@ local function active_candidate_for(task)
   local chosen = M.selected_run_by_task[task.id]
   if chosen then
     for _, c in ipairs(cands) do
-      if c.runId == chosen then
+      if c.runId == chosen and c.status ~= "rejected" then
         return c
       end
     end
+    M.selected_run_by_task[task.id] = nil
+  end
+  local pinned = M.pinned_review_run_by_task[task.id]
+  if pinned then
+    for _, c in ipairs(cands) do
+      if c.runId == pinned and c.status == "review" then
+        return c
+      end
+    end
+    M.pinned_review_run_by_task[task.id] = nil
   end
   for _, c in ipairs(cands) do
     if c.status == "review" then
+      M.pinned_review_run_by_task[task.id] = c.runId
       return c
     end
   end
@@ -189,9 +202,24 @@ local function render_preview(task, cand)
     end
   end
 
+  local next_preview_key = task and (task.id .. ":" .. tostring(cand and cand.runId or "")) or ""
+  local saved_view
+  if next_preview_key == M.last_preview_key and M.preview_win and vim.api.nvim_win_is_valid(M.preview_win) then
+    vim.api.nvim_win_call(M.preview_win, function()
+      saved_view = vim.fn.winsaveview()
+    end)
+  end
+  M.last_preview_key = next_preview_key
+
   vim.bo[M.preview_buf].modifiable = true
   vim.api.nvim_buf_set_lines(M.preview_buf, 0, -1, false, lines)
   vim.bo[M.preview_buf].modifiable = false
+
+  if saved_view and M.preview_win and vim.api.nvim_win_is_valid(M.preview_win) then
+    vim.api.nvim_win_call(M.preview_win, function()
+      pcall(vim.fn.winrestview, saved_view)
+    end)
+  end
 end
 
 function M.render()
@@ -214,7 +242,7 @@ function M.render()
   pcall(vim.api.nvim_win_set_config, M.preview_win, {
     title = string.format(" %s ", multi_tag),
     title_pos = "right",
-    footer = " <CR>:Full Diff  a:Accept  r:Reject  x:Stop  d:Del  q:Hide ",
+    footer = " <CR>:Diff+Comment  a:Accept  r:Reject  x:Stop  d:Del  q:Hide ",
     footer_pos = "right",
   })
 
@@ -605,21 +633,20 @@ function M.open()
         vim.notify("Warden: selected item has no waiting submission to reject.", vim.log.levels.WARN)
         return
       end
-      diff.open_mini_input({
-        title = string.format("Reject %s — %s", (cand and cand.label) or "Submission", task.title),
-        footer = "<CR>:Send Feedback  <C-j>:Newline  <Esc>:Cancel",
-      }, function(comment)
-        rpc.request("rejectEdits", {
-          taskId = task.id,
-          runId = cand and cand.runId or nil,
-          comment = comment,
-        }, function(r_err)
-          if r_err then
-            vim.notify("Warden: " .. r_err, vim.log.levels.ERROR)
-          else
-            vim.notify("Warden: sent rejection feedback.", vim.log.levels.INFO)
-          end
-        end)
+      local rejected_run = cand and cand.runId or nil
+      M.selected_run_by_task[task.id] = nil
+      M.pinned_review_run_by_task[task.id] = nil
+      rpc.request("rejectEdits", {
+        taskId = task.id,
+        runId = rejected_run,
+      }, function(r_err, res)
+        if r_err then
+          vim.notify("Warden: " .. r_err, vim.log.levels.ERROR)
+        elseif res and res.taskDeleted then
+          vim.notify("Warden: rejected and discarded task.", vim.log.levels.INFO)
+        else
+          vim.notify(string.format("Warden: rejected %s.", (cand and cand.label) or task.title), vim.log.levels.INFO)
+        end
       end)
     end)
 

@@ -42,7 +42,7 @@ COMMANDS                                                     *warden-commands*
 `:WardenNew [prompt]`      Open the mini task prompt float (or run `[prompt]`).
 `:WardenReview`            Open the fullscreen native dual-pane diff tabpage.
 `:WardenAccept`            Accept the active review submission.
-`:WardenReject [comment]`  Reject the active review submission with feedback.
+`:WardenReject`            Reject and discard the active review submission.
 `:WardenTodo`              Implement the `TODO` / `FIXME` on the cursor line.
 `:WardenTodo!`             Implement the cursor-line `TODO` in Multi-Run mode.
 `:WardenTodos`             Pick a workspace `TODO` / `FIXME` via `vim.ui.select`.
@@ -65,7 +65,7 @@ Inside the Floating Cockpit:
   `<Tab>`        Cycle Multi-Run candidate slots (`]a` / `[a`)
   `<CR>`         Open fullscreen native dual-pane Review Diff tabpage
   `a`            Accept selected candidate (checks unsaved buffers first)
-  `r`            Reject selected candidate with feedback
+  `r`            Reject and discard selected candidate result
   `x` / `X`      Stop selected candidate / Stop all candidates of the task
   `d` / `R`      Delete / Rename task
   `b`            Move task from another branch to the checked-out branch
@@ -79,7 +79,7 @@ Inside the Review Diff Tabpage:
   `]f` / `[f`    Next / previous changed file
   `]a` / `[a`    Next / previous Multi-Run candidate (`<Tab>` / `<S-Tab>`)
   `ga`           Accept current candidate, reload buffers, and close tabpage
-  `gr`           Reject current candidate with overall feedback
+  `gr`           Reject and discard current candidate (use `gc` to request changes)
   `gc`           Add inline diff comment on cursor line or Visual selection
                  (sends immediately if waiting, or queues while agent works)
   `gC`           Cancel queued inline diff comment on current line

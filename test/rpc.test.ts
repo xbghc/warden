@@ -240,15 +240,29 @@ describe('Warden stdio JSON-RPC server (warden rpc)', () => {
       const multiCard = state.tasks.find((row) => row.id === created.taskId)!;
       expect(multiCard.statusLabel).toBe('Ready for Review · 2/3');
 
-      await rpc.call('rejectEdits', {
+      // Inline diff comment revises Candidate #1 while Candidate #2 stays Ready for Review.
+      const commentSent = await rpc.call<{ status: string }>('submitComment', {
         taskId: created.taskId,
         runId: 'run-1',
-        comment: 'Add exclamation',
+        path: 'README.md',
+        startLine: 1,
+        endLine: 1,
+        side: 'proposed',
+        body: 'Add exclamation',
       });
+      expect(commentSent.status).toBe('sent');
       await rpc.waitForState((s) => {
         const t = s.tasks.find((row) => row.id === created.taskId);
         return t?.candidates[0]?.summary === 'Revised minimal greeting' && t.candidates[1]?.status === 'review';
       });
+
+      // Rejecting Candidate #2 discards only Candidate #2 while Candidate #1 remains Ready for Review.
+      const rejectedCand2 = await rpc.call<{ ok: boolean; taskDeleted: boolean }>('rejectEdits', {
+        taskId: created.taskId,
+        runId: 'run-2',
+      });
+      expect(rejectedCand2).toEqual({ ok: true, taskDeleted: false });
+      await rpc.waitForState((s) => s.tasks.find((row) => row.id === created.taskId)?.candidates[1]?.status === 'rejected');
 
       await rpc.call('stopTask', { taskId: created.taskId, runId: 'run-3' });
       await rpc.waitForState((s) => s.tasks.find((row) => row.id === created.taskId)?.candidates[2]?.status === 'stopped');
@@ -260,6 +274,14 @@ describe('Warden stdio JSON-RPC server (warden rpc)', () => {
       expect(accepted).toEqual({ applied: true, files: ['README.md'] });
       expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Minimal Greeting!\n');
       await expect(readFile(path.join(projectDir, 'notes', 'multi.txt'), 'utf8')).rejects.toThrow();
+
+      // Rejecting a single-run task discards the submission and deletes the task immediately.
+      await rpc.call('toggleMultiRun');
+      const single = await rpc.call<{ taskId: string }>('createTask', { prompt: 'Rename the greeting' });
+      await rpc.waitForState((s) => s.tasks.some((t) => t.id === single.taskId && t.status === 'review'));
+      const rejectedSingle = await rpc.call<{ ok: boolean; taskDeleted: boolean }>('rejectEdits', { taskId: single.taskId });
+      expect(rejectedSingle).toEqual({ ok: true, taskDeleted: true });
+      await rpc.waitForState((s) => !s.tasks.some((t) => t.id === single.taskId));
     } finally {
       await rpc.close();
     }

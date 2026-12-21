@@ -118,7 +118,7 @@
       },
       {
         "command": "warden.rejectEdits",
-        "title": "Reject Edits…",
+        "title": "Reject Edits",
         "category": "Warden",
         "icon": "$(close)",
         "enablement": "warden.agentReady"

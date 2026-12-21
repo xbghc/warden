@@ -33,7 +33,7 @@ import { loadCliConfig, resolveAcpProfile, type CliConfig, type LoadCliConfigOpt
 import { formatUnifiedDiff } from './diff.js';
 import { deriveTitle, scanTodosInFolder, type CliIo } from './runner.js';
 
-export type RpcCardStatus = 'review' | 'running' | 'stopping' | 'stopped' | 'no_submission' | 'failed' | 'idle' | 'applied';
+export type RpcCardStatus = 'review' | 'running' | 'stopping' | 'stopped' | 'rejected' | 'no_submission' | 'failed' | 'idle' | 'applied';
 
 export interface RpcFilePreview {
   path: string;
@@ -132,7 +132,7 @@ interface RpcCandidateRun {
   runningPromise?: Promise<void>;
   active: boolean;
   stopped: boolean;
-  outcome?: 'stopped' | 'unsubmitted' | 'failed';
+  outcome?: 'stopped' | 'rejected' | 'unsubmitted' | 'failed';
   error?: string;
 }
 
@@ -310,6 +310,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     }
     if (run.outcome === 'failed') return { status: 'failed', statusLabel: 'Failed' };
     if (run.outcome === 'unsubmitted') return { status: 'no_submission', statusLabel: 'No Submission' };
+    if (run.outcome === 'rejected') return { status: 'rejected', statusLabel: 'Rejected' };
     if (run.outcome === 'stopped') return { status: 'stopped', statusLabel: 'Stopped' };
     return { status: 'idle', statusLabel: 'Inactive' };
   };
@@ -410,9 +411,11 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
                 ? run.review?.submission.summary
                 : status === 'failed' || status === 'no_submission'
                   ? run.error
-                  : status === 'stopped'
-                    ? 'Stopped before submitting edits.'
-                    : undefined;
+                  : status === 'rejected'
+                    ? 'Result discarded.'
+                    : status === 'stopped'
+                      ? 'Stopped before submitting edits.'
+                      : undefined;
             return {
               runId: run.runId,
               label: run.label,
@@ -482,6 +485,9 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         } else if (candidateCards.some((c) => c.status === 'no_submission')) {
           status = 'no_submission';
           statusLabel = `No Submission · ${total}×`;
+        } else if (candidateCards.some((c) => c.status === 'rejected')) {
+          status = 'rejected';
+          statusLabel = 'Rejected';
         } else if (candidateCards.some((c) => c.status === 'stopped')) {
           status = 'stopped';
           statusLabel = 'Stopped';
@@ -782,7 +788,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           }
 
           if (candidate.stopped || deleting.has(task.id) || closed || (group.acceptedRunId && group.acceptedRunId !== candidate.runId)) {
-            candidate.outcome = 'stopped';
+            candidate.outcome = candidate.outcome ?? 'stopped';
           } else if (!candidate.edits.snapshot().finished) {
             candidate.outcome = 'unsubmitted';
             const reply = candidate.session?.lastReply().trim() ?? '';
@@ -793,7 +799,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
             candidate.outcome = 'failed';
             candidate.error = candidate.session?.lastError() ?? acpErrorMessage(error);
           } else {
-            candidate.outcome = 'stopped';
+            candidate.outcome = candidate.outcome ?? 'stopped';
             candidate.error = undefined;
           }
         } finally {
@@ -827,6 +833,38 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       if (run.review) return run;
     }
     throw new Error('No submitted edits are waiting for a decision.');
+  };
+
+  const deleteTaskInternal = async (taskId: string) => {
+    deleting.add(taskId);
+    try {
+      const group = groups.get(taskId);
+      if (group) {
+        for (const run of group.runs.values()) run.stopped = true;
+        await Promise.allSettled([...group.runs.values()].map((run) => run.session?.disconnect()));
+        await Promise.allSettled([...group.runs.values()].map((run) => run.runningPromise?.catch(() => undefined)));
+        await Promise.allSettled(
+          [...group.runs.values()].map(async (run) => {
+            run.queuedComments.length = 0;
+            await run.session?.close().catch(() => undefined);
+            await run.tools?.close().catch(() => undefined);
+            await rm(run.editsFile, { force: true }).catch(() => undefined);
+          }),
+        );
+        groups.delete(taskId);
+      }
+      const editsDir = path.join(store.directory, 'edits');
+      const entries = await readdir(editsDir).catch(() => [] as string[]);
+      await Promise.all(
+        entries
+          .filter((name) => name === `${taskId}.json` || (name.startsWith(`${taskId}.run-`) && name.endsWith('.json')))
+          .map((name) => rm(path.join(editsDir, name), { force: true })),
+      );
+      await store.remove(taskId);
+      scheduleBroadcast();
+    } finally {
+      deleting.delete(taskId);
+    }
   };
 
   const shutdownAll = async () => {
@@ -978,17 +1016,33 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       case 'rejectEdits': {
         const taskId = str('taskId');
         const runId = optStr('runId', 100);
-        const rawComment = params.comment;
-        if (typeof rawComment !== 'string' || rawComment.length > 20_000 || rawComment.includes('\0')) {
-          throw new Error('Invalid rejection comment.');
-        }
         await observeBranch();
         const task = (await store.load()).tasks.find((row) => row.id === taskId);
         const blocked = taskBlockedReason(task);
         if (blocked) throw new Error(blocked);
         const candidate = resolveWaitingCandidate(taskId, runId);
-        candidate.review!.decide({ decision: 'reject', comment: rawComment.trim() });
-        return { ok: true };
+        const group = groups.get(taskId)!;
+
+        candidate.stopped = true;
+        candidate.outcome = 'rejected';
+        candidate.error = undefined;
+        candidate.review = undefined;
+        candidate.queuedComments.length = 0;
+        scheduleBroadcast();
+
+        await candidate.session?.disconnect().catch(() => undefined);
+        await candidate.runningPromise?.catch(() => undefined);
+        await candidate.session?.close().catch(() => undefined);
+        await candidate.tools?.close().catch(() => undefined);
+        await rm(candidate.editsFile, { force: true }).catch(() => undefined);
+
+        const hasRemaining = [...group.runs.values()].some((run) => run.runId !== candidate.runId && ((run.active && !run.stopped) || Boolean(run.review)));
+        if (!hasRemaining) {
+          await deleteTaskInternal(taskId);
+          return { ok: true, taskDeleted: true };
+        }
+        scheduleBroadcast();
+        return { ok: true, taskDeleted: false };
       }
       case 'submitComment': {
         const taskId = str('taskId');
@@ -1070,36 +1124,8 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       }
       case 'deleteTask': {
         const taskId = str('taskId');
-        deleting.add(taskId);
-        try {
-          const group = groups.get(taskId);
-          if (group) {
-            for (const run of group.runs.values()) run.stopped = true;
-            await Promise.allSettled([...group.runs.values()].map((run) => run.session?.disconnect()));
-            await Promise.allSettled([...group.runs.values()].map((run) => run.runningPromise?.catch(() => undefined)));
-            await Promise.allSettled(
-              [...group.runs.values()].map(async (run) => {
-                run.queuedComments.length = 0;
-                await run.session?.close().catch(() => undefined);
-                await run.tools?.close().catch(() => undefined);
-                await rm(run.editsFile, { force: true }).catch(() => undefined);
-              }),
-            );
-            groups.delete(taskId);
-          }
-          const editsDir = path.join(store.directory, 'edits');
-          const entries = await readdir(editsDir).catch(() => [] as string[]);
-          await Promise.all(
-            entries
-              .filter((name) => name === `${taskId}.json` || (name.startsWith(`${taskId}.run-`) && name.endsWith('.json')))
-              .map((name) => rm(path.join(editsDir, name), { force: true })),
-          );
-          await store.remove(taskId);
-          scheduleBroadcast();
-          return { ok: true };
-        } finally {
-          deleting.delete(taskId);
-        }
+        await deleteTaskInternal(taskId);
+        return { ok: true };
       }
       case 'renameTask': {
         const taskId = str('taskId');

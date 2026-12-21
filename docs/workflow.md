@@ -13,8 +13,8 @@ an autonomous coding agent: it runs no command and writes nothing on its own.
 
 | Party | Does | Does not |
 | --- | --- | --- |
-| User | Creates tasks, stops unwanted runs, reviews submissions, accepts or rejects with comments, runs tests and commits with their own tools | Hand over file writes or commands |
-| Agent | Reads the user's files, builds an edit list, submits it, answers rejection comments in the same turn | Write files, run tests or commands, decide when edits apply |
+| User | Creates tasks, stops unwanted runs, reviews submissions, leaves inline diff comments to request changes, accepts or rejects results, runs tests and commits with their own tools | Hand over file writes or commands |
+| Agent | Reads the user's files, builds an edit list, submits it, answers inline diff comments in the same turn | Write files, run tests or commands, decide when edits apply |
 | Warden | Starts each task's agent run, validates and stores each edit list, shows native diffs, applies an accepted submission | Merge, resolve conflicts, run commands, use Git |
 
 ## The loop
@@ -36,11 +36,14 @@ an autonomous coding agent: it runs no command and writes nothing on its own.
 4. **Review.** The user opens native diffs of the current file against a candidate's proposed
    content.
 5. **Decide.** A decision covers one candidate's whole submission.
-   - **Comment in the diff or Reject** on the card: an inline comment in the diff editor (or a
-     rejection comment on the card) goes back to that candidate's agent as the `submit` result in
-     the running turn, its edit list is kept, and the loop returns to step 2 for that candidate.
-     Comments added in the diff while that agent is already revising queue on that candidate and are
-     sent automatically when it submits again.
+   - **Comment in the diff**: an inline comment in the diff editor goes back to that candidate's
+     agent as the `submit` result in the running turn, its edit list is kept, and the loop returns
+     to step 2 for that candidate. Comments added in the diff while that agent is already revising
+     queue on that candidate and are sent automatically when it submits again.
+   - **Reject** on the card: discards that result without applying edits or asking the agent to
+     revise. On a single-run task (or when no other Multi-Run candidate remains active or ready),
+     the task and its edit list are removed immediately; on a Multi-Run task with remaining
+     candidates, only that candidate is discarded.
    - **Accept**: Warden matches every edit again in the current files. If all match, it writes them,
      the task is finished, and all candidate sessions of the task are closed automatically. If any
      does not, it writes nothing and tells that running candidate which edit cannot be applied; the
@@ -68,8 +71,8 @@ so the user's review is the only check on that.
   branch waits until that branch is checked out or the task is moved to the current one.
 - Warden runs no test, build or Git command. Accepted edits are ordinary changes in the working
   tree, which the user checks and commits.
-- The agent cannot verify its own proposal by running it. Whatever the user finds goes back as a
-  rejection comment.
+- The agent cannot verify its own proposal by running it. Whatever the user wants changed goes back
+  as an inline diff comment.
 - On the ACP channel Warden declines write and command permission requests and approves configured
   tools automatically without interactive prompts, but cannot stop an agent configured to write
   without asking. See [Working with agents](agent.md).

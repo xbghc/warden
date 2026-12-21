@@ -20,7 +20,7 @@ import { DiagnosticLog, diagnosticError } from '@warden/shared';
 import type { AcpBinding, AcpConfiguration, AcpStatus } from '@warden/shared';
 import { readAcpProfiles, readAllowedTools } from './setup.js';
 
-export type TaskRunOutcome = 'stopped' | 'unsubmitted' | 'failed';
+export type TaskRunOutcome = 'stopped' | 'rejected' | 'unsubmitted' | 'failed';
 
 export interface TaskCandidateSpec {
   runId: string;
@@ -460,7 +460,7 @@ export class AcpConversations {
       await candidate.session.send(candidate.fullPrompt);
 
       if (candidate.stopped || this.deleting.has(key) || this.closed || (group.acceptedRunId && group.acceptedRunId !== candidate.runId)) {
-        candidate.outcome = 'stopped';
+        candidate.outcome = candidate.outcome ?? 'stopped';
       } else if (!candidate.edits.snapshot().finished) {
         candidate.outcome = 'unsubmitted';
         const reply = candidate.session.lastReply().trim();
@@ -474,7 +474,7 @@ export class AcpConversations {
         this.log.write('error', 'task.turn.failed', { task: group.taskId, run: candidate.runId, ...diagnosticError(error) });
         this.report(error);
       } else if (candidate.stopped || group.acceptedRunId) {
-        candidate.outcome = 'stopped';
+        candidate.outcome = candidate.outcome ?? 'stopped';
         candidate.error = undefined;
       }
     } finally {
@@ -648,6 +648,7 @@ export class AcpConversations {
       if (status === 'connecting' || status === 'disconnected') return 'Connecting';
       if (status === 'running' || status === 'connected') return 'Running';
     }
+    if (run.outcome === 'rejected') return 'Rejected';
     if (run.outcome === 'stopped') return 'Stopped';
     if (run.outcome === 'unsubmitted') return 'No Submission';
     if (run.outcome === 'failed') return 'Failed';
@@ -786,6 +787,35 @@ export class AcpConversations {
     }
   }
 
+  /**
+   * Discards one waiting candidate submission without applying edits or requesting revisions.
+   * Returns `deleteTask: true` when no other candidate run on the task remains active or waiting.
+   */
+  async rejectCandidate(folder: string, taskId: string, runId?: string): Promise<{ deleteTask: boolean; rejectedRunId: string }> {
+    const key = this.key(folder, taskId);
+    const group = this.entries.get(key);
+    const candidate = runId ? group?.runs.get(runId) : [...(group?.runs.values() ?? [])].find((run) => run.review);
+    if (!group || !candidate?.review) throw new Error('No submitted edits are waiting for a decision.');
+
+    candidate.stopped = true;
+    candidate.outcome = 'rejected';
+    candidate.error = undefined;
+    candidate.queuedComments.length = 0;
+    candidate.review = undefined;
+    this.lifecycle.sessionEnded?.(folder, taskId, candidate.runId);
+    this.changed();
+
+    await candidate.session.disconnect().catch(() => undefined);
+    await candidate.running?.catch(() => undefined);
+    await candidate.session.close().catch(() => undefined);
+    await candidate.tools?.close().catch(() => undefined);
+    await rm(candidate.editsFile, { force: true }).catch(() => undefined);
+
+    const hasRemaining = [...group.runs.values()].some((run) => run.runId !== candidate.runId && ((run.active && !run.stopped) || Boolean(run.review)));
+    this.changed();
+    return { deleteTask: !hasRemaining, rejectedRunId: candidate.runId };
+  }
+
   async prepareDeletion(folder: string, taskId: string) {
     const key = this.key(folder, taskId);
     if (this.deleting.has(key)) throw new Error('This task is already being deleted.');
@@ -838,6 +868,7 @@ export class AcpConversations {
     }
     if (runs.some((run) => run.outcome === 'failed')) return 'Failed';
     if (runs.some((run) => run.outcome === 'unsubmitted')) return 'No Submission';
+    if (runs.some((run) => run.outcome === 'rejected')) return 'Rejected';
     if (runs.some((run) => run.outcome === 'stopped')) return 'Stopped';
     return undefined;
   }

@@ -77,7 +77,7 @@ Opens a centered dual-pane floating panel:
 | `<Tab>` / `<S-Tab>` (`]a` / `[a`) | Cycle Multi-Run candidate slots |
 | `<CR>` | Close Cockpit and open Fullscreen Native Dual-Pane Review Diff |
 | `a` | Accept selected candidate (refuses when target buffers have unsaved changes; runs `:checktime` after writing) |
-| `r` | Open feedback float and reject selected candidate |
+| `r` | Reject and discard selected candidate (removes task if no candidates remain; use `gc` in Review Diff to request changes) |
 | `x` / `X` | Stop selected candidate / Stop all running candidates of the task |
 | `d` / `R` | Delete task (with confirmation) / Rename task |
 | `b` | Move task from another branch to the checked-out branch |
@@ -98,7 +98,7 @@ syntax / Treesitter highlighting (new files compare against an empty read-only b
 | `]f` / `[f` | Switch to next / previous changed file in the submission |
 | `]a` / `[a` (`<Tab>` / `<S-Tab>`) | Switch Multi-Run candidates live in place |
 | `ga` | Accept current candidate, reload open buffers (`:checktime`) and close the review tabpage |
-| `gr` | Reject current candidate with overall feedback |
+| `gr` | Reject and discard current candidate (use `gc` inline comments to request modifications) |
 | `gc` (Normal or Visual) | Open an anchored inline comment float for the cursor line or Visual selection (`current` or `proposed` side). Sends immediately if the candidate is waiting, or queues with a `[Queued]` virtual line extmark while the agent is working and flushes automatically on the next `submit`. Open diff snapshots refresh live when the revised submission arrives. |
 | `gC` | Cancel a queued inline comment on the current line |
 | `q` | Run `diffoff`, clear review extmarks, close the review tabpage and return to your previous tabpage |

@@ -480,10 +480,10 @@ export class Workbench {
         await this.run(taskScope(action.taskId, action.runId), () => this.stopTask(action.taskId, action.runId));
         return;
       case 'accept-edits':
-        await this.run(taskScope(action.taskId, action.runId), () => this.decide(action.taskId, true, undefined, action.runId));
+        await this.run(taskScope(action.taskId, action.runId), () => this.decide(action.taskId, true, action.runId));
         return;
       case 'reject-edits':
-        await this.run(taskScope(action.taskId, action.runId), () => this.decide(action.taskId, false, action.comment, action.runId));
+        await this.run(taskScope(action.taskId, action.runId), () => this.decide(action.taskId, false, action.runId));
         return;
       case 'open-diff':
         await this.run(taskScope(action.taskId, action.runId), () => this.openDiff(action.taskId, action.path, action.runId));
@@ -685,28 +685,53 @@ export class Workbench {
     this.conversations.retitle(store.folder, task.id, renamed.title, true);
   }
 
-  private async deleteTask(target?: TaskTarget) {
+  private async removeTaskImmediately(taskId: string) {
     const store = this.requireStore();
-    const task = await this.pickTask(target, 'Delete which task?');
-    if (!task) return;
-    const remove = 'Delete Task';
-    const detail = 'Any running agent is stopped and any edits it has proposed are discarded. Your files are not changed.';
-    if (!(await this.confirm(`Delete “${task.title}”?`, detail, remove))) return;
     // The agent must be stopped first, or a late submit could still reach the user's files.
-    const release = await this.conversations.prepareDeletion(store.folder, task.id);
+    const release = await this.conversations.prepareDeletion(store.folder, taskId);
     try {
-      await store.remove(task.id);
-      await this.conversations.forgetTask(store.folder, task.id);
+      await store.remove(taskId);
+      await this.conversations.forgetTask(store.folder, taskId);
       const editsDir = path.join(store.directory, 'edits');
       const entries = await readdir(editsDir).catch(() => [] as string[]);
       await Promise.all(
         entries
-          .filter((name) => name === `${task.id}.json` || (name.startsWith(`${task.id}.run-`) && name.endsWith('.json')))
+          .filter((name) => name === `${taskId}.json` || (name.startsWith(`${taskId}.run-`) && name.endsWith('.json')))
           .map((name) => rm(path.join(editsDir, name), { force: true })),
       );
     } finally {
       release();
     }
+  }
+
+  private async closeReviewDiffTabs(folder: string, taskId: string, runId?: string) {
+    const tabsToClose: vscode.Tab[] = [];
+    for (const group of vscode.window.tabGroups.all) {
+      for (const tab of group.tabs) {
+        const input = tab.input;
+        const uris = input instanceof vscode.TabInputTextDiff ? [input.modified] : input instanceof vscode.TabInputText ? [input.uri] : [];
+        for (const uri of uris) {
+          const snap = uri.scheme === 'warden-review' ? this.documents.peek(uri) : undefined;
+          if (snap?.folder === folder && snap.taskId === taskId && (runId === undefined || (snap.runId ?? 'run-1') === runId)) {
+            tabsToClose.push(tab);
+            break;
+          }
+        }
+      }
+    }
+    if (tabsToClose.length > 0) {
+      await vscode.window.tabGroups.close(tabsToClose, true);
+    }
+  }
+
+  private async deleteTask(target?: TaskTarget) {
+    this.requireStore();
+    const task = await this.pickTask(target, 'Delete which task?');
+    if (!task) return;
+    const remove = 'Delete Task';
+    const detail = 'Any running agent is stopped and any edits it has proposed are discarded. Your files are not changed.';
+    if (!(await this.confirm(`Delete “${task.title}”?`, detail, remove))) return;
+    await this.removeTaskImmediately(task.id);
   }
 
   private async moveTaskBy(target: TaskTarget, offset: -1 | 1) {
@@ -840,7 +865,9 @@ export class Workbench {
     const file = (await this.preview(task, effectiveRunId)).files.find((row) => row.path === filePath);
     if (!file) throw new Error('This file is no longer part of the submitted edits.');
     if (file.proposed === undefined)
-      throw new Error('These edits no longer match your files. Reject them so the agent can redo them against the current content.');
+      throw new Error(
+        'These edits no longer match your files. Click Accept to ask the agent to repair them against the current content, or Reject to discard this result.',
+      );
     const name = path.posix.basename(file.path);
     const left =
       file.original === undefined
@@ -851,7 +878,7 @@ export class Workbench {
     await vscode.commands.executeCommand('vscode.diff', left, right, diffTitle, { preview: true });
   }
 
-  private async decide(target: TaskTarget, accept: boolean, inlineComment?: string, runId?: string) {
+  private async decide(target: TaskTarget, accept: boolean, runId?: string) {
     const folder = this.requireStore().folder;
     const waiting = this.tasks.filter((task) => this.conversations.review(folder, task.id, runId));
     const task = await this.pickTask(target, accept ? 'Accept the edits of which task?' : 'Reject the edits of which task?', waiting);
@@ -881,17 +908,12 @@ export class Workbench {
     const blocked = this.elsewhere(task);
     if (blocked) throw new Error(blocked);
     if (!accept) {
-      const comment =
-        inlineComment !== undefined
-          ? inlineComment
-          : await this.ask({
-              title: `Reject Edits: ${task.title}`,
-              prompt: 'Tell the agent what to change',
-              ignoreFocusOut: true,
-            });
-      if (comment === undefined) return;
-      this.log.write('info', 'review.rejected', { task: task.id, run: review.runId, submission: review.submission.id, commented: !!comment.trim() });
-      review.decide({ decision: 'reject', comment: comment.trim() });
+      await this.closeReviewDiffTabs(folder, task.id, review.runId);
+      const { deleteTask } = await this.conversations.rejectCandidate(folder, task.id, review.runId);
+      this.log.write('info', 'review.rejected', { task: task.id, run: review.runId, submission: review.submission.id, deleteTask });
+      if (deleteTask) {
+        await this.removeTaskImmediately(task.id);
+      }
       return;
     }
     const preview = await this.preview(task, review.runId);

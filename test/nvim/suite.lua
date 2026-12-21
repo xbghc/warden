@@ -221,21 +221,63 @@ local ok, err = xpcall(function()
   assert_true(multi_list:find("1:Minimal", 1, true) ~= nil and multi_list:find("2:Thorough", 1, true) ~= nil, "Cockpit renders candidate rows")
   warden.cockpit.close()
 
-  -- Open Review Diff Tabpage on Candidate #1, step to Candidate #2, reject Candidate #1, then accept Candidate #1
+  -- Open Review Diff Tabpage on Candidate #1, verify background task completion never steals window/tab focus,
+  -- reject Candidate #2 (discarding only Candidate #2), revise Candidate #1 via inline comment, then accept Candidate #1.
   warden.review(multi_id, "run-1", 1)
   eventually(function()
     return warden.diff.is_open()
   end, "Multi-Run Review Diff Tabpage open")
   assert_eq(vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false), { "Minimal Greeting" }, "Candidate 1 proposed buffer")
 
+  -- Move focus to left window and switch temporarily to origin tabpage while a background task finishes:
+  -- background completion must NEVER yank tabpage or window focus!
+  vim.api.nvim_set_current_win(warden.diff.session.left_win)
+  local origin_tab = warden.diff.session.origin_tab
+  vim.api.nvim_set_current_tabpage(origin_tab)
+  warden.toggle_multi(false)
+  eventually(function()
+    return warden.rpc.state.multiRunEnabled == false
+  end, "Multi-Run toggled off for background single-run task")
+  vim.cmd("WardenNew Branch task")
+  local bg_task_id
+  eventually(function()
+    for _, t in ipairs(warden.rpc.state.tasks) do
+      if t.id ~= multi_id and t.status == "review" then
+        bg_task_id = t.id
+        return true
+      end
+    end
+    return false
+  end, "background task to reach Ready for Review")
+  assert_eq(vim.api.nvim_get_current_tabpage(), origin_tab, "background task finishing did not steal current tabpage")
+  warden.reject(bg_task_id)
+  eventually(function()
+    for _, t in ipairs(warden.rpc.state.tasks) do
+      if t.id == bg_task_id then
+        return false
+      end
+    end
+    return true
+  end, "warden.reject to discard and delete single-run task")
+  assert_eq(read_file(fixture.root .. "/notes/branch.txt"), nil, "rejected task never writes proposed file to disk")
+
+  -- Return to Review Diff Tabpage, step to Candidate #2 and reject Candidate #2 -> switches cleanly back to Candidate #1
+  vim.api.nvim_set_current_tabpage(warden.diff.session.tabpage)
+  vim.api.nvim_set_current_win(warden.diff.session.right_win)
   warden.diff.step_candidate(1)
   assert_eq(vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false), { "Thorough Greeting" }, "Candidate 2 proposed buffer")
 
-  warden.diff.step_candidate(-1) -- back to Minimal (run-1)
-  warden.diff.reject_current("Add exclamation")
+  warden.diff.reject_current()
+  eventually(function()
+    return warden.diff.is_open()
+      and warden.diff.session.run_id == "run-1"
+      and vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false)[1] == "Minimal Greeting"
+  end, "rejecting Candidate 2 to discard it and switch Review Diff back to remaining Candidate 1")
+
+  warden.diff.submit_comment("Add exclamation", { start_line = 1, end_line = 1, side = "proposed" })
   eventually(function()
     return warden.diff.is_open() and vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false)[1] == "Minimal Greeting!"
-  end, "Candidate 1 to resubmit and update diff live")
+  end, "Candidate 1 to resubmit after inline diff comment and update diff live")
 
   warden.diff.accept_current()
   eventually(function()

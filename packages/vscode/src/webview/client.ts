@@ -87,9 +87,10 @@ function extensionBadge(filePath: string): string {
 let currentState: WorkbenchViewModel = { mode: 'loading', branch: null, cards: [], applied: [], branches: [] };
 let activeTab: WorkbenchTab = 'active';
 let pendingCreateId: string | undefined;
-let openRejectKey: string | undefined;
-const rejectDrafts = new Map<string, string>();
+let hoveredTaskId: string | undefined;
 const userSelectedCandidate = new Map<string, string>();
+const pinnedCandidate = new Map<string, string>();
+const autoClearedRejected = new Set<string>();
 const collapsedBranches = new Set<string>();
 const collapsedFolders = new Set<string>();
 let nextRequest = 0;
@@ -254,97 +255,71 @@ function hoverButtons(taskId: string): HTMLElement {
   return wrap;
 }
 
-function rejectKeyFor(taskId: string, runId?: string): string {
+function scopeKeyFor(taskId: string, runId?: string): string {
   return runId ? `${taskId}:${runId}` : taskId;
 }
 
 function pickActiveCandidate(card: WorkbenchTaskCard): WorkbenchCandidateCard {
   const candidates = card.candidates!;
+  for (const cand of candidates) {
+    const key = `${card.id}:${cand.runId}`;
+    if (cand.status === 'rejected') {
+      if (!autoClearedRejected.has(key)) {
+        autoClearedRejected.add(key);
+        if (userSelectedCandidate.get(card.id) === cand.runId) userSelectedCandidate.delete(card.id);
+        if (pinnedCandidate.get(card.id) === cand.runId) pinnedCandidate.delete(card.id);
+      }
+    } else {
+      autoClearedRejected.delete(key);
+    }
+  }
   const explicit = userSelectedCandidate.get(card.id);
   if (explicit) {
     const found = candidates.find((cand) => cand.runId === explicit);
     if (found) return found;
+    userSelectedCandidate.delete(card.id);
   }
-  return candidates.find((cand) => cand.status === 'review') ?? candidates.find((cand) => cand.status === 'running') ?? candidates[0]!;
+  const pinned = pinnedCandidate.get(card.id);
+  if (pinned) {
+    const found = candidates.find((cand) => cand.runId === pinned && cand.status === 'review');
+    if (found) return found;
+    pinnedCandidate.delete(card.id);
+  }
+  const chosen = candidates.find((cand) => cand.status === 'review') ?? candidates.find((cand) => cand.status === 'running') ?? candidates[0]!;
+  if (chosen.status === 'review') {
+    pinnedCandidate.set(card.id, chosen.runId);
+  }
+  return chosen;
 }
 
-function appendRejectOrActions(
-  containerNode: HTMLElement,
-  taskId: string,
-  runId: string | undefined,
-  acceptLabel: string,
-  rejectPlaceholder: string,
-  rejectHint?: string,
-  preservedRejectInput?: HTMLTextAreaElement,
-) {
-  const key = rejectKeyFor(taskId, runId);
-  if (openRejectKey === key) {
-    const box = el('div', 'reject-box');
-    const input = preservedRejectInput ?? el('textarea', 'reject-input');
-    if (!preservedRejectInput) {
-      input.placeholder = rejectPlaceholder;
-      input.value = rejectDrafts.get(key) ?? '';
-      input.addEventListener('input', () => rejectDrafts.set(key, input.value));
-      input.addEventListener('keydown', (event) => {
-        if (event.isComposing) return;
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          openRejectKey = undefined;
-          render();
-        } else if (event.key === 'Enter' && (!event.shiftKey || event.metaKey || event.ctrlKey)) {
-          event.preventDefault();
-          const comment = input.value.trim();
-          openRejectKey = undefined;
-          rejectDrafts.delete(key);
-          post({ type: 'reject-edits', taskId, comment, ...(runId ? { runId } : {}) });
-          render();
-        }
-      });
-    }
-    const footer = el('div', 'reject-box__footer');
-    if (rejectHint) {
-      footer.append(el('span', 'reject-box__hint', rejectHint));
-    }
-    const cancel = el('button', 'btn btn--secondary', 'Cancel');
-    cancel.type = 'button';
-    cancel.addEventListener('click', () => {
-      openRejectKey = undefined;
-      render();
-    });
-    const send = el('button', 'btn btn--primary', 'Send Feedback');
-    send.type = 'button';
-    send.addEventListener('click', () => {
-      const comment = input.value.trim();
-      openRejectKey = undefined;
-      rejectDrafts.delete(key);
-      post({ type: 'reject-edits', taskId, comment, ...(runId ? { runId } : {}) });
-      render();
-    });
-    footer.append(cancel, send);
-    box.append(input, footer);
-    containerNode.append(box);
-  } else {
-    const actions = el('div', 'card__actions');
-    const accept = el('button', 'btn btn--primary');
-    accept.type = 'button';
-    accept.append(iconSpan('check'), document.createTextNode(acceptLabel));
-    accept.addEventListener('click', () => post({ type: 'accept-edits', taskId, ...(runId ? { runId } : {}) }));
+function appendReviewActions(containerNode: HTMLElement, taskId: string, runId: string | undefined, acceptLabel: string, rejectHint: string) {
+  const actions = el('div', 'card__actions');
+  const accept = el('button', 'btn btn--primary');
+  accept.type = 'button';
+  accept.dataset.action = 'accept';
+  accept.append(iconSpan('check'), document.createTextNode(acceptLabel));
+  accept.addEventListener('click', () => post({ type: 'accept-edits', taskId, ...(runId ? { runId } : {}) }));
 
-    const reject = el('button', 'btn btn--secondary', 'Reject…');
-    reject.type = 'button';
-    if (rejectHint) reject.title = rejectHint;
-    reject.addEventListener('click', () => {
-      openRejectKey = key;
-      render();
-      cardsList.querySelector<HTMLTextAreaElement>(`[data-task-id="${CSS.escape(taskId)}"] .reject-input`)?.focus();
-    });
-    actions.append(accept, reject);
-    containerNode.append(actions);
-  }
+  const reject = el('button', 'btn btn--secondary', 'Reject');
+  reject.type = 'button';
+  reject.dataset.action = 'reject';
+  reject.title = rejectHint;
+  reject.addEventListener('click', () => {
+    if (runId) {
+      if (userSelectedCandidate.get(taskId) === runId) userSelectedCandidate.delete(taskId);
+      if (pinnedCandidate.get(taskId) === runId) pinnedCandidate.delete(taskId);
+    } else {
+      userSelectedCandidate.delete(taskId);
+      pinnedCandidate.delete(taskId);
+    }
+    post({ type: 'reject-edits', taskId, ...(runId ? { runId } : {}) });
+  });
+  actions.append(accept, reject);
+  containerNode.append(actions);
 }
 
 function renderFileTreeNodes(parent: HTMLElement, nodes: readonly WorkbenchFileTreeNode[], taskId: string, runId?: string) {
-  const scopeKey = rejectKeyFor(taskId, runId);
+  const scopeKey = scopeKeyFor(taskId, runId);
   for (const node of nodes) {
     if (node.kind === 'folder') {
       const folderKey = `${scopeKey}:${node.folderPath}`;
@@ -394,13 +369,16 @@ function renderFileTreeNodes(parent: HTMLElement, nodes: readonly WorkbenchFileT
       const row = el('button', 'file-row');
       row.type = 'button';
       row.dataset.path = node.path;
-      row.title = `View diff: ${node.path}`;
+      row.title = `View diff & comment: ${node.path}`;
       row.setAttribute('role', 'treeitem');
       const badge = el('span', 'ext-badge', extensionBadge(node.path));
       const filePath = el('span', 'file-row__path', node.name);
       const tag = el('span', `file-tag ${node.create ? 'file-tag--new' : 'file-tag--edited'}`, node.create ? 'New' : 'Edited');
       row.append(badge, filePath, tag);
-      row.addEventListener('click', () => post({ type: 'open-diff', taskId, path: node.path, ...(runId ? { runId } : {}) }));
+      row.addEventListener('click', () => {
+        if (runId) userSelectedCandidate.set(taskId, runId);
+        post({ type: 'open-diff', taskId, path: node.path, ...(runId ? { runId } : {}) });
+      });
       parent.append(row);
     }
   }
@@ -415,7 +393,7 @@ function appendFileList(containerNode: HTMLElement, taskId: string, files: reado
   containerNode.append(filesBox);
 }
 
-function buildMultiRunCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLTextAreaElement): HTMLElement {
+function buildMultiRunCard(card: WorkbenchTaskCard): HTMLElement {
   const article = el('article', `card card--${card.status}`);
   article.dataset.taskId = card.id;
   article.tabIndex = 0;
@@ -475,6 +453,7 @@ function buildMultiRunCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLT
     const isActive = cand.runId === selected.runId;
     const btn = el('button', `cand-tab${isActive ? ' cand-tab--active' : ''}`);
     btn.type = 'button';
+    btn.dataset.runId = cand.runId;
     btn.setAttribute('role', 'tab');
     btn.setAttribute('aria-selected', String(isActive));
     // Option A: static status dots on candidate tabs (ready green, selected running blue, unselected running hollow).
@@ -510,14 +489,12 @@ function buildMultiRunCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLT
     if (selected.summary) article.append(el('div', 'card__summary', selected.summary));
     for (const notice of selected.notices) article.append(el('div', 'card__notice', notice));
     appendFileList(article, card.id, selected.files, selected.runId);
-    appendRejectOrActions(
+    appendReviewActions(
       article,
       card.id,
       selected.runId,
       `Accept ${selected.label}`,
-      `Tell ${selected.label} what to change…`,
-      `Only replies to ${selected.label}`,
-      preservedRejectInput,
+      `Discard ${selected.label} without applying edits (open a file diff to leave an inline comment if you want changes)`,
     );
   } else if (selected.status === 'running' || selected.status === 'stopping') {
     const runBox = el('div', 'cand-running');
@@ -549,7 +526,7 @@ function buildMultiRunCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLT
   return article;
 }
 
-function buildReviewCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLTextAreaElement): HTMLElement {
+function buildReviewCard(card: WorkbenchTaskCard): HTMLElement {
   const article = el('article', 'card card--review');
   article.dataset.taskId = card.id;
   article.tabIndex = 0;
@@ -568,7 +545,13 @@ function buildReviewCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLTex
   for (const notice of card.notices) article.append(el('div', 'card__notice', notice));
 
   appendFileList(article, card.id, card.files);
-  appendRejectOrActions(article, card.id, undefined, 'Accept', 'Tell the agent what to change…', undefined, preservedRejectInput);
+  appendReviewActions(
+    article,
+    card.id,
+    undefined,
+    'Accept',
+    'Discard this result without applying edits (open a file diff to leave an inline comment if you want changes)',
+  );
 
   return article;
 }
@@ -643,14 +626,20 @@ function buildEndedCard(card: WorkbenchTaskCard): HTMLElement {
   return article;
 }
 
-function buildCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLTextAreaElement): HTMLElement {
+function buildCard(card: WorkbenchTaskCard): HTMLElement {
   const node = card.candidates?.length
-    ? buildMultiRunCard(card, preservedRejectInput)
+    ? buildMultiRunCard(card)
     : card.status === 'review'
-      ? buildReviewCard(card, preservedRejectInput)
+      ? buildReviewCard(card)
       : card.status === 'running' || card.status === 'stopping'
         ? buildRunningCard(card)
         : buildEndedCard(card);
+  node.addEventListener('pointerenter', () => {
+    hoveredTaskId = card.id;
+  });
+  node.addEventListener('pointerleave', () => {
+    if (hoveredTaskId === card.id) hoveredTaskId = undefined;
+  });
   node.addEventListener('keydown', (event) => {
     if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
       event.preventDefault();
@@ -658,6 +647,21 @@ function buildCard(card: WorkbenchTaskCard, preservedRejectInput?: HTMLTextAreaE
     }
   });
   return node;
+}
+
+function captureCardFocusDescriptor(): { taskId: string; selector?: string } | undefined {
+  if (!document.hasFocus()) return undefined;
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || !cardsList.contains(active)) return undefined;
+  const cardEl = active.closest<HTMLElement>('[data-task-id]');
+  const taskId = cardEl?.dataset.taskId;
+  if (!taskId) return undefined;
+  if (active === cardEl) return { taskId };
+  if (active.dataset.path) return { taskId, selector: `[data-path="${CSS.escape(active.dataset.path)}"]` };
+  if (active.dataset.folderPath) return { taskId, selector: `[data-folder-path="${CSS.escape(active.dataset.folderPath)}"]` };
+  if (active.dataset.runId) return { taskId, selector: `[data-run-id="${CSS.escape(active.dataset.runId)}"]` };
+  if (active.dataset.action) return { taskId, selector: `[data-action="${CSS.escape(active.dataset.action)}"]` };
+  return { taskId };
 }
 
 function buildBranchGroup(group: WorkbenchBranchGroup): HTMLElement {
@@ -771,42 +775,41 @@ function render() {
   }
   tabPanel.setAttribute('aria-labelledby', `tab-${activeTab}`);
 
-  // If the candidate or task whose inline reject box was open is no longer waiting for review, close it.
-  if (openRejectKey) {
-    const stillReviewing = state.cards.some((card) => {
-      if (card.candidates?.length) {
-        return card.candidates.some((cand) => cand.status === 'review' && rejectKeyFor(card.id, cand.runId) === openRejectKey);
-      }
-      return card.status === 'review' && card.id === openRejectKey;
-    });
-    if (!stillReviewing) openRejectKey = undefined;
-  }
-
-  // Preserve an active inline reject textarea across background updates so typing is never interrupted.
-  const activeRejectTaskId = openRejectKey?.split(':')[0];
-  const activeReject =
-    openRejectKey && activeRejectTaskId && document.activeElement instanceof HTMLTextAreaElement && document.activeElement.classList.contains('reject-input')
-      ? {
-          taskId: activeRejectTaskId,
-          element: document.activeElement,
-          start: document.activeElement.selectionStart,
-          end: document.activeElement.selectionEnd,
-        }
-      : undefined;
-
   const spec = TABS.find((item) => item.id === activeTab)!;
 
   if (activeTab === 'active' || activeTab === 'review') {
+    const focusBefore = captureCardFocusDescriptor();
+    const anchorTaskId = focusBefore?.taskId ?? hoveredTaskId;
+    const anchorBefore = anchorTaskId ? cardsList.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(anchorTaskId)}"]`) : null;
+    const anchorBeforeTop = anchorBefore ? anchorBefore.getBoundingClientRect().top : undefined;
+    const prevScrollY = window.scrollY;
+
     const visibleCards = cardsForTab(state, activeTab);
     tabList.classList.add('hidden');
     tabList.replaceChildren();
     emptyHint.textContent = spec.emptyText;
     emptyHint.classList.toggle('hidden', visibleCards.length > 0);
     cardsList.classList.toggle('hidden', visibleCards.length === 0);
-    cardsList.replaceChildren(...visibleCards.map((card) => buildCard(card, activeReject?.taskId === card.id ? activeReject.element : undefined)));
-    if (activeReject && visibleCards.some((card) => card.id === activeReject.taskId)) {
-      activeReject.element.focus();
-      activeReject.element.setSelectionRange(activeReject.start, activeReject.end);
+    cardsList.replaceChildren(...visibleCards.map((card) => buildCard(card)));
+
+    // Keep the card under review visually anchored when an earlier background task finishes and expands.
+    if (prevScrollY > 0 && anchorTaskId && anchorBeforeTop !== undefined) {
+      const anchorAfter = cardsList.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(anchorTaskId)}"]`);
+      if (anchorAfter) {
+        const delta = anchorAfter.getBoundingClientRect().top - anchorBeforeTop;
+        if (Math.abs(delta) > 0.5) window.scrollBy(0, delta);
+      } else {
+        window.scrollTo(0, prevScrollY);
+      }
+    } else if (prevScrollY > 0) {
+      window.scrollTo(0, prevScrollY);
+    }
+
+    // Restore focus inside the reviewed card ONLY when this webview already owns focus; never steal focus from the editor.
+    if (focusBefore && document.hasFocus()) {
+      const targetCard = cardsList.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(focusBefore.taskId)}"]`);
+      const targetNode = focusBefore.selector ? (targetCard?.querySelector<HTMLElement>(focusBefore.selector) ?? targetCard) : targetCard;
+      targetNode?.focus({ preventScroll: true });
     }
     return;
   }

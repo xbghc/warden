@@ -769,54 +769,6 @@ textarea:focus-visible,
   background: var(--w-secondary-hover);
 }
 
-/* Inline reject feedback box */
-.reject-box {
-  margin-top: 4px;
-  background: var(--w-file-box-bg);
-  border: 1px solid var(--w-accent);
-  border-radius: 5px;
-  padding: 7px 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.reject-input {
-  width: 100%;
-  border: none;
-  background: transparent;
-  color: var(--w-fg-strong);
-  font-size: 12.5px;
-  line-height: 1.4;
-  resize: vertical;
-  min-height: 38px;
-  max-height: 128px;
-  outline: none !important;
-}
-
-.reject-input::placeholder {
-  color: var(--w-fg-muted);
-}
-
-.reject-box__footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.reject-box__hint {
-  margin-right: auto;
-  font-size: 11px;
-  color: var(--w-fg-muted);
-}
-
-.reject-box__footer .btn {
-  height: 26px;
-  font-size: 12px;
-  padding: 0 9px;
-}
-
 /* Running card row */
 .running-row {
   display: flex;

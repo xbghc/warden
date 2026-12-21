@@ -96,9 +96,9 @@ function M.accept(task_id, run_id)
   end)
 end
 
-function M.reject(comment, task_id, run_id)
+function M.reject(task_id, run_id)
   if diff.is_open() and not task_id then
-    diff.reject_current(comment)
+    diff.reject_current()
     return
   end
   rpc.ensure_started(function(start_err)
@@ -117,23 +117,15 @@ function M.reject(comment, task_id, run_id)
       vim.notify("Warden: no submission is waiting for review.", vim.log.levels.WARN)
       return
     end
-    local send = function(text)
-      rpc.request("rejectEdits", { taskId = target_task.id, runId = run_id, comment = text or "" }, function(err)
-        if err then
-          vim.notify("Warden: " .. err, vim.log.levels.ERROR)
-        else
-          vim.notify("Warden: sent rejection feedback.", vim.log.levels.INFO)
-        end
-      end)
-    end
-    if comment ~= nil then
-      send(comment)
-    else
-      diff.open_mini_input({
-        title = "Reject — " .. target_task.title,
-        footer = "<CR>:Send Feedback  <C-j>:Newline  <Esc>:Cancel",
-      }, send)
-    end
+    rpc.request("rejectEdits", { taskId = target_task.id, runId = run_id }, function(err, res)
+      if err then
+        vim.notify("Warden: " .. err, vim.log.levels.ERROR)
+      elseif res and res.taskDeleted then
+        vim.notify("Warden: rejected and discarded task.", vim.log.levels.INFO)
+      else
+        vim.notify("Warden: rejected candidate result.", vim.log.levels.INFO)
+      end
+    end)
   end)
 end
 
@@ -250,10 +242,9 @@ function M.register_commands()
     M.accept()
   end, { desc = "Accept active Warden submission" })
 
-  vim.api.nvim_create_user_command("WardenReject", function(cmd)
-    local arg = vim.trim(cmd.args or "")
-    M.reject(arg ~= "" and arg or nil)
-  end, { nargs = "*", desc = "Reject active Warden submission with feedback" })
+  vim.api.nvim_create_user_command("WardenReject", function()
+    M.reject()
+  end, { desc = "Reject and discard active Warden submission (use gc inline comments to request changes)" })
 
   vim.api.nvim_create_user_command("WardenTodo", function(cmd)
     M.implement_todo(cmd.bang and { multi = true } or nil)

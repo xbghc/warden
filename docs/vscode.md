@@ -41,7 +41,7 @@ Each open task on the checked-out branch renders as its own card under segmented
 - **Ready for Review** (accented left border, shown in **Active** and **Review**) when a submission
   is waiting, showing the agent's summary, a collapsible changed-files folder tree (with compacted
   single-child folder paths and `Edited` / `New` file leaves), and full-width **Accept** and
-  **Reject…** actions;
+  **Reject** actions;
 - **Running** with a single card-level spinner (`Naming task…` until the agent calls `set_title`),
   channel and active file step, live proposed edit count chip and **Stop** button while the agent
   connects or proposes edits;
@@ -79,8 +79,9 @@ of duplicating task rows:
   running hollow, warning or muted) and a one-line slot summary (`agent` and optional per-slot
   `prompt`), keeping only one spinner in the card header pill while work is in progress.
 - Selecting a candidate tab switches the card's summary, changed file list, native diffs, inline
-  diff comments, **Accept `<label>`**, **Reject…** (sending feedback only to that candidate) and
-  individual **Stop** button (**Stop All** sits in the card header while any candidate is running).
+  diff comments, **Accept `<label>`**, **Reject** (discarding only that candidate while siblings
+  remain) and individual **Stop** button (**Stop All** sits in the card header while any candidate
+  is running).
 - Accepting any candidate writes its edit list atomically to disk, immediately stops and disposes
   all sibling candidate sessions, cleans up their edit lists and moves the task to **Applied**.
 
@@ -138,10 +139,11 @@ the file in the user's folder as it is now, the right side is a read-only snapsh
 would write. A new file is compared with an empty document. In a snapshot, **Ctrl+Alt+C**
 (**Cmd+Alt+C**) copies the file location or the selected line range.
 
-**Accept** and **Reject…** sit on the review card (and **Warden: Accept Edits** / **Warden: Reject
-Edits…** in the Command Palette), and you can also leave inline comments directly on any line or
-line range inside the diff editor (`+` in the line-number gutter). A decision covers the whole
-submission.
+**Accept** and **Reject** sit on the review card (and **Warden: Accept Edits** / **Warden: Reject
+Edits** in the Command Palette), and you can leave inline comments directly on any line or line
+range inside the diff editor (`+` in the line-number gutter) whenever you want the agent to modify
+its proposal. Background tasks finishing while you review another task never steal editor or card
+focus.
 
 - **Inline diff comments** send the commented file path, 1-based line range, side (`proposed file`
   or `current file`), quoted lines and comment text directly to the agent. If a submission is
@@ -150,9 +152,10 @@ submission.
   inline comments queue on the task (shown on the thread and the running card, where a queued
   comment can still be cancelled) and flush together automatically as soon as the agent calls
   `submit` again. Open diff snapshots refresh in place when the revised submission arrives.
-- **Reject…** expands an inline feedback box inside the card (**Enter** or **Send Feedback** sends,
-  **Escape** or **Cancel** closes). Its text is returned to the running agent as the result of
-  `submit` and the edit list is kept so the agent can revise and submit again.
+- **Reject** discards that result without applying edits or opening a feedback prompt. On a
+  single-run task (or when no sibling Multi-Run candidate remains active or ready), it closes the
+  agent session, closes any open review diff tabs for that result and removes the task; on a
+  Multi-Run task with remaining candidates, it discards only the selected candidate.
 - **Accept** matches every edit again in the files as they are then and writes all of them, or
   none. After a successful write the task moves to the **Applied** tab and its agent session is
   closed. If an edit does not match, nothing is written, the card lists `Edit #N cannot be

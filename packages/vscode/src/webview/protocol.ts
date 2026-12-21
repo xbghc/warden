@@ -97,7 +97,7 @@ export function buildFileTree(files: readonly WorkbenchFileItem[]): WorkbenchFil
   return finalize(root).nodes;
 }
 
-export type WorkbenchCardStatus = 'review' | 'running' | 'stopping' | 'stopped' | 'no_submission' | 'failed' | 'idle';
+export type WorkbenchCardStatus = 'review' | 'running' | 'stopping' | 'stopped' | 'rejected' | 'no_submission' | 'failed' | 'idle';
 
 export interface WorkbenchCandidateCard {
   runId: string;
@@ -197,7 +197,7 @@ export type WorkbenchClientMessage =
   | { type: 'create-task'; requestId: string; prompt: string }
   | { type: 'stop-task'; taskId: string; runId?: string }
   | { type: 'accept-edits'; taskId: string; runId?: string }
-  | { type: 'reject-edits'; taskId: string; comment: string; runId?: string }
+  | { type: 'reject-edits'; taskId: string; runId?: string }
   | { type: 'open-diff'; taskId: string; path: string; runId?: string }
   | { type: 'delete-task'; taskId: string }
   | { type: 'rename-task'; taskId: string }
@@ -234,16 +234,12 @@ export function parseWorkbenchClientMessage(value: unknown): WorkbenchClientMess
     }
     case 'stop-task':
     case 'accept-edits':
+    case 'reject-edits':
       return { type: raw.type, taskId: id('taskId'), ...optionalRunId() };
     case 'delete-task':
     case 'rename-task':
     case 'move-task-to-branch':
       return { type: raw.type, taskId: id('taskId') };
-    case 'reject-edits': {
-      const comment = raw.comment;
-      if (typeof comment !== 'string' || comment.length > 20_000 || comment.includes('\0')) throw new Error('Invalid rejection comment.');
-      return { type: 'reject-edits', taskId: id('taskId'), comment: comment.trim(), ...optionalRunId() };
-    }
     case 'open-diff': {
       const filePath = raw.path;
       if (typeof filePath !== 'string' || !filePath.trim() || filePath.length > 4_000 || filePath.includes('\0')) throw new Error('Invalid file path.');
@@ -381,6 +377,17 @@ export function buildWorkbenchViewModel(
             canStop: false,
           };
         }
+        if (cand.activity === 'Rejected') {
+          return {
+            ...baseFields,
+            status: 'rejected',
+            statusLabel: 'Rejected',
+            summary: 'Result discarded.',
+            notices: [],
+            files: [],
+            canStop: false,
+          };
+        }
         if (cand.activity === 'Stopped') {
           return {
             ...baseFields,
@@ -427,6 +434,9 @@ export function buildWorkbenchViewModel(
       } else if (candidateCards.some((cand) => cand.status === 'no_submission')) {
         status = 'no_submission';
         statusLabel = `No Submission · ${total}×`;
+      } else if (candidateCards.some((cand) => cand.status === 'rejected')) {
+        status = 'rejected';
+        statusLabel = 'Rejected';
       } else if (candidateCards.some((cand) => cand.status === 'stopped')) {
         status = 'stopped';
         statusLabel = 'Stopped';
@@ -528,6 +538,20 @@ export function buildWorkbenchViewModel(
         status: 'no_submission',
         statusLabel: 'No Submission',
         summary: detail ?? 'The agent finished without submitting edits.',
+        notices: [],
+        files: [],
+        canStop: false,
+      });
+      continue;
+    }
+    if (activity === 'Rejected') {
+      cards.push({
+        id: task.id,
+        title: task.title,
+        channelLabel,
+        status: 'rejected',
+        statusLabel: 'Rejected',
+        summary: 'Result discarded.',
         notices: [],
         files: [],
         canStop: false,

@@ -38,12 +38,12 @@ is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/
 2. **Review.** When an agent submits, the card shows **Ready for Review** (with candidate tabs when
    Multi-Run is enabled) alongside the summary and changed files. Selecting a file opens a native
    diff of your current file against that candidate's proposed content.
-3. **Decide.** Leave inline comments directly on lines in the diff editor (`+` in the gutter) or
-   click **Reject…** on the card to send feedback back to that running agent; comments added while
-   the agent is working queue and flush automatically when it returns. **Accept** matches every edit
-   again in your files as they are now and writes all of them, or none if one no longer matches.
-   Accepting any candidate automatically stops all sibling runs and moves the task to the
-   **Applied** tab.
+3. **Decide.** Leave inline comments directly on lines in the diff editor (`+` in the gutter) to ask
+   the agent to revise its proposal; comments added while the agent is working queue and flush
+   automatically when it returns. Click **Reject** on the card to discard that result without
+   changing your files. **Accept** matches every edit again in your files as they are now and writes
+   all of them, or none if one no longer matches. Accepting any candidate automatically stops all
+   sibling runs and moves the task to the **Applied** tab.
 
 ## Guides
 

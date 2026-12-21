@@ -49,9 +49,8 @@ describe('workbench webview client message validation', () => {
     { type: 'stop-task', taskId: 't-1', runId: 'run-2' },
     { type: 'accept-edits', taskId: 't-1' },
     { type: 'accept-edits', taskId: 't-1', runId: 'run-1' },
-    { type: 'reject-edits', taskId: 't-1', comment: 'Handle missing exp claim' },
-    { type: 'reject-edits', taskId: 't-1', comment: 'Handle missing exp claim', runId: 'run-2' },
-    { type: 'reject-edits', taskId: 't-1', comment: '' },
+    { type: 'reject-edits', taskId: 't-1' },
+    { type: 'reject-edits', taskId: 't-1', runId: 'run-2' },
     { type: 'open-diff', taskId: 't-1', path: 'src/auth/token.ts' },
     { type: 'open-diff', taskId: 't-1', path: 'src/auth/token.ts', runId: 'run-1' },
     { type: 'delete-task', taskId: 't-1' },
@@ -86,7 +85,8 @@ describe('workbench webview client message validation', () => {
     { type: 'accept-edits', taskId: 't-1', runId: 'a\0b' },
     { type: 'open-diff', taskId: 't-1', path: '' },
     { type: 'open-diff', taskId: 't-1', path: 'a\0b' },
-    { type: 'reject-edits', taskId: 't-1', comment: 'x'.repeat(20_001) },
+    { type: 'reject-edits', taskId: '' },
+    { type: 'reject-edits', taskId: 't-1', runId: 'a\0b' },
     { type: 'move-task', taskId: 't-1', offset: 2 },
   ])('rejects invalid payloads: %j', (payload) => {
     expect(() => parseWorkbenchClientMessage(payload)).toThrow();
