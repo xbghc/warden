@@ -53,7 +53,8 @@ Opens a centered compact input float (`<CR>` starts the task immediately and clo
 ### TODO comments (`<leader>wt` / `:WardenTodo` and `<leader>wT` / `:WardenTodos`)
 
 - `<leader>wt` (`:WardenTodo`) inspects the cursor line for a `TODO` or `FIXME` comment, creates a
-  task and starts its agent run immediately in the background.
+  task and starts its agent run immediately in the background (`:WardenTodo!` forces Multi-Run for
+  that comment even when global Multi-Run is off).
 - `<leader>wT` (`:WardenTodos`) scans the folder for `TODO` and `FIXME` comments and opens them in
   `vim.ui.select` (compatible with Telescope, `fzf-lua` and `snacks.picker`).
 

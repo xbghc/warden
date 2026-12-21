@@ -118,11 +118,15 @@ Warden reads the branch from the repository's `HEAD` file and runs no Git comman
 ### TODO comments
 
 While an agent is available, each `TODO` or `FIXME` comment in a file of the user's folder carries an
-**Implement with Warden** CodeLens. It creates a task titled with the comment's words and
-immediately starts an agent run instructing the agent to implement that comment and remove it. The
-marker must follow a comment opener (`//`, `#`, `/*`, `*`, `<!--`, `--`, `;`, `%`) and be upper
-case. Files over 500,000 characters get no CodeLens. **Warden: Implement TODO with Warden** does
-the same for the line under the cursor.
+**Implement with Warden** CodeLens. When `warden.multiRunAgents` is configured, a second
+**Multi-Run (`N×`)** CodeLens appears right beside it (or **Implement with Warden (`N×`) | Single
+Run** while the composer's Multi-Run toggle is on), so you can launch parallel candidate
+implementations directly from the comment without opening the sidebar first. It creates a task
+titled with the comment's words and immediately starts the agent run(s) instructing each agent to
+implement that comment and remove it. The marker must follow a comment opener (`//`, `#`, `/*`, `*`,
+`<!--`, `--`, `;`, `%`) and be upper case. Files over 500,000 characters get no CodeLens.
+**Warden: Implement TODO with Warden** and **Warden: Implement TODO with Multi-Run** do the same
+for the line under the cursor.
 
 ## Review
 

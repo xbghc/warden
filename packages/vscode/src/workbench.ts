@@ -60,7 +60,14 @@ export class Workbench {
   private readonly conversations: AcpConversations;
   private readonly agentSetup: AcpAgentSetup;
   private readonly sidebar: Sidebar;
-  private readonly todos = new TodoLens(() => this.ready && !!this.store);
+  private readonly todos = new TodoLens(() => {
+    const multiRunCount = this.configuredMultiRunSlots().length;
+    return {
+      available: this.ready && !!this.store,
+      multiRunEnabled: this.multiRunPreference && multiRunCount > 0,
+      multiRunCount,
+    };
+  });
   private readonly extensionUri: vscode.Uri;
   private readonly workspaceState: vscode.Memento;
   private readonly errors = new Map<string, WorkbenchError>();
@@ -181,7 +188,12 @@ export class Workbench {
       cancelAgentCheck: () => this.agentSetup.disconnect(),
     };
     context.subscriptions.push(
-      vscode.commands.registerCommand('warden.implementTodo', (uri?: vscode.Uri, line?: number) => this.run('tasks', () => this.implementTodo(uri, line))),
+      vscode.commands.registerCommand('warden.implementTodo', (uri?: vscode.Uri, line?: number, forceMulti?: boolean) =>
+        this.run('tasks', () => this.implementTodo(uri, line, forceMulti)),
+      ),
+      vscode.commands.registerCommand('warden.implementTodoMulti', (uri?: vscode.Uri, line?: number) =>
+        this.run('tasks', () => this.implementTodo(uri, line, true)),
+      ),
       vscode.commands.registerCommand('warden.submitDiffComment', (reply?: vscode.CommentReply) =>
         this.run('tasks', async () => {
           if (!this.ready) {
@@ -569,10 +581,17 @@ export class Workbench {
     this.render();
   }
 
-  private buildMultiRunSpecs(prompt: string): TaskCandidateSpec[] | undefined {
-    if (!this.multiRunPreference) return undefined;
+  private buildMultiRunSpecs(prompt: string, forceMulti?: boolean): TaskCandidateSpec[] | undefined {
+    const useMulti = forceMulti ?? this.multiRunPreference;
+    if (!useMulti) return undefined;
     const slots = readMultiRunAgents();
-    if (slots.length === 0) return undefined;
+    if (slots.length === 0) {
+      if (forceMulti) {
+        void vscode.commands.executeCommand('workbench.action.openSettings', 'warden.multiRunAgents');
+        throw new Error('Configure warden.multiRunAgents in User settings to run multiple candidate agents on a TODO.');
+      }
+      return undefined;
+    }
     const profiles = slots.some((slot) => slot.agent !== 'anthropic') ? readAcpProfiles() : [];
     const profileMap = new Map(profiles.map((profile) => [profile.id, profile]));
     const labels = resolveMultiRunLabels(slots);
@@ -635,7 +654,7 @@ export class Workbench {
   }
 
   /** A TODO becomes a task and starts running immediately against that comment. */
-  private async implementTodo(uri?: vscode.Uri, line?: number) {
+  private async implementTodo(uri?: vscode.Uri, line?: number, forceMulti?: boolean) {
     const store = this.requireStore();
     if (!this.ready) return this.configureAgents();
     const editor = vscode.window.activeTextEditor;
@@ -651,7 +670,7 @@ export class Workbench {
     if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('This file is outside the folder Warden works in.');
     const title = (todo.text || `${todo.marker} in ${relative}`).slice(0, 120);
     const prompt = `Propose edits that implement the ${todo.marker} comment at ${relative}:${todo.line + 1} and remove the comment:\n\n${document.lineAt(todo.line).text.trim()}${document.isDirty ? '\n\n(The file has unsaved changes; read the saved file.)' : ''}`;
-    const specs = this.buildMultiRunSpecs(prompt);
+    const specs = this.buildMultiRunSpecs(prompt, forceMulti);
     const allAnthropic = specs?.length && specs.every((spec) => spec.target.kind === 'anthropic');
     const agent = allAnthropic
       ? { kind: 'anthropic' as const, model: (specs![0]!.target as { kind: 'anthropic'; model: string }).model }

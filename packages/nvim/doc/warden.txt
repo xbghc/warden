@@ -44,6 +44,7 @@ COMMANDS                                                     *warden-commands*
 `:WardenAccept`            Accept the active review submission.
 `:WardenReject [comment]`  Reject the active review submission with feedback.
 `:WardenTodo`              Implement the `TODO` / `FIXME` on the cursor line.
+`:WardenTodo!`             Implement the cursor-line `TODO` in Multi-Run mode.
 `:WardenTodos`             Pick a workspace `TODO` / `FIXME` via `vim.ui.select`.
 `:WardenToggleMulti`       Toggle Multi-Run (`multiRunAgents`) on or off.
 

@@ -137,7 +137,7 @@ function M.reject(comment, task_id, run_id)
   end)
 end
 
-function M.implement_todo()
+function M.implement_todo(opts)
   local buf_name = vim.api.nvim_buf_get_name(0)
   if buf_name == "" then
     vim.notify("Warden: open a saved file containing a TODO or FIXME comment first.", vim.log.levels.WARN)
@@ -158,7 +158,11 @@ function M.implement_todo()
     if cmp_buf:sub(1, #cmp_cwd + 1) == cmp_cwd .. "/" then
       rel = norm_buf:sub(#norm_cwd + 2)
     end
-    rpc.request("implementTodo", { file = rel, line = line }, function(err, res)
+    rpc.request("implementTodo", {
+      file = rel,
+      line = line,
+      multi = opts and opts.multi or nil,
+    }, function(err, res)
       if err then
         vim.notify("Warden: " .. err, vim.log.levels.ERROR)
         return
@@ -251,9 +255,9 @@ function M.register_commands()
     M.reject(arg ~= "" and arg or nil)
   end, { nargs = "*", desc = "Reject active Warden submission with feedback" })
 
-  vim.api.nvim_create_user_command("WardenTodo", function()
-    M.implement_todo()
-  end, { desc = "Implement TODO/FIXME comment on current cursor line with Warden" })
+  vim.api.nvim_create_user_command("WardenTodo", function(cmd)
+    M.implement_todo(cmd.bang and { multi = true } or nil)
+  end, { bang = true, desc = "Implement TODO/FIXME comment on current cursor line with Warden (:WardenTodo! for Multi-Run)" })
 
   vim.api.nvim_create_user_command("WardenTodos", function()
     M.list_todos()

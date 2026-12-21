@@ -414,4 +414,50 @@ exports.run = async () => {
 
   await sendViewAction({ type: 'toggle-multi-run' });
   assert.equal((await model()).multiRunEnabled, false);
+
+  console.log('Checking direct Multi-Run CodeLens on TODO comments regardless of sidebar composer toggle state');
+  await fs.writeFile(source, 'const TODO = 1;\n// TODO: greet by name\n');
+  await eventually(
+    () => vscode.workspace.openTextDocument(source).then((row) => row.getText() === 'const TODO = 1;\n// TODO: greet by name\n'),
+    'the restored TODO file',
+  );
+  const todoDoc = await vscode.workspace.openTextDocument(source);
+  const offLenses = (await vscode.commands.executeCommand('vscode.executeCodeLensProvider', todoDoc.uri)).filter((lens) =>
+    lens.command?.command?.startsWith('warden.implementTodo'),
+  );
+  assert.deepEqual(
+    offLenses.map((lens) => [lens.command.command, lens.command.title]),
+    [
+      ['warden.implementTodo', 'Implement with Warden'],
+      ['warden.implementTodoMulti', 'Multi-Run (3×)'],
+    ],
+    'configured multiRunAgents offers a direct Multi-Run (N×) CodeLens beside Implement with Warden',
+  );
+
+  await sendViewAction({ type: 'toggle-multi-run' });
+  const onLenses = (await vscode.commands.executeCommand('vscode.executeCodeLensProvider', todoDoc.uri)).filter((lens) =>
+    lens.command?.command?.startsWith('warden.implementTodo'),
+  );
+  assert.deepEqual(
+    onLenses.map((lens) => [lens.command.command, lens.command.title]),
+    [
+      ['warden.implementTodo', 'Implement with Warden (3×)'],
+      ['warden.implementTodo', 'Single Run'],
+    ],
+    'toggling Multi-Run ON updates the primary TODO CodeLens label live and offers Single Run',
+  );
+
+  await sendViewAction({ type: 'toggle-multi-run' });
+  assert.equal((await model()).multiRunEnabled, false);
+  await vscode.commands.executeCommand(offLenses[1].command.command, ...offLenses[1].command.arguments);
+  const multiTodoTask = workbench.tasks.at(-1);
+  await eventually(async () => {
+    const card = (await model()).cards.find((row) => row.id === multiTodoTask.id);
+    return card?.candidates?.length === 3 && card.candidates[0]?.status === 'review' && card.candidates[1]?.status === 'review';
+  }, 'clicking Multi-Run (3×) on a TODO to launch all 3 candidate agents even while the composer toggle is OFF');
+
+  await sendViewAction({ type: 'accept-edits', taskId: multiTodoTask.id, runId: 'run-1' });
+  await eventually(() => workbench.tasks.find((row) => row.id === multiTodoTask.id)?.status === 'applied', 'the Multi-Run TODO task to apply');
+  await eventually(() => agentRows().find(([action]) => action === 'processes')?.[1] === '1 running', 'sibling TODO candidate subprocesses to exit');
+  assert.match(await read(source), /export const greet/);
 };
