@@ -181,6 +181,31 @@ describe('Warden CLI integration', () => {
     expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Proposed\n');
   });
 
+  it('automatically asks the agent to re-propose when a target file conflicts on disk while waiting at the review prompt', async () => {
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+    let promptsSeen = 0;
+
+    const run = await invokeCli(['run', '--config', configPath, 'Rename the greeting'], {
+      onStdout: async (chunk, stdin) => {
+        if (!chunk.includes('Accept [y], reject [r], stop [q], or type a comment to revise:')) return;
+        promptsSeen++;
+        if (promptsSeen === 1) {
+          // Do not send 'y'; saving a conflicting change on disk must auto-trigger re-proposal.
+          await writeFile(path.join(projectDir, 'README.md'), 'Conflicting external save\n');
+        } else if (promptsSeen === 2) {
+          stdin.write('y\n');
+          stdin.end();
+        }
+      },
+    });
+
+    expect(run.code).toBe(0);
+    expect(promptsSeen).toBe(2);
+    expect(run.stderr).toContain('Target files changed on disk');
+    expect(run.stdout).toContain('Updated against current file');
+    expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Proposed\n');
+  });
+
   it('stops cleanly on q without writing files and supports deleting and moving tasks across branches', async () => {
     await mkdir(path.join(projectDir, '.git', 'refs', 'heads'), { recursive: true });
     await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/feature-a\n');

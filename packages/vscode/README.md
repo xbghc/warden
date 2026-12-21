@@ -40,10 +40,12 @@ is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/
    diff of your current file against that candidate's proposed content.
 3. **Decide.** Leave inline comments directly on lines in the diff editor (`+` in the gutter) to ask
    the agent to revise its proposal; comments added while the agent is working queue and flush
-   automatically when it returns. Click **Reject** on the card to discard that result without
-   changing your files. **Accept** matches every edit again in your files as they are now and writes
-   all of them, or none if one no longer matches. Accepting any candidate automatically stops all
-   sibling runs and moves the task to the **Applied** tab.
+   automatically when it returns. If a saved file on the checked-out branch changes and conflicts
+   with a waiting submission, Warden automatically returns the unmatched edits to that running agent
+   for re-proposal while refreshing open diffs in place on non-conflicting saves. Click **Reject**
+   on the card to discard a result without changing your files. **Accept** matches every edit again
+   in your files as they are now and writes all of them, or none if one no longer matches. Accepting
+   any candidate automatically stops all sibling runs and moves the task to the **Applied** tab.
 
 ## Guides
 

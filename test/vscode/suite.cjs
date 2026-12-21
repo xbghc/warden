@@ -207,15 +207,19 @@ exports.run = async () => {
   assert.equal(await read(readme), 'Baseline\n');
   assert.equal(await exists(added), false);
 
-  console.log('Checking acceptance after the user changed a file');
+  console.log('Checking automatic re-proposal when a saved file conflicts with a pending submission');
   await fs.writeFile(readme, 'Changed by the user\n');
-  assert.match((await model()).cards[0].notices[0] ?? '', /^Edit #1 cannot be applied/);
-  await sendViewAction({ type: 'accept-edits', taskId: task.id });
-  await eventually(() => submits().then((rows) => rows.some((row) => row.includes('Edit #1 cannot be applied'))), 'the stale edit notice to reach the agent');
-  assert.equal(await read(readme), 'Changed by the user\n', 'a list with one unmatched edit applies nothing');
+  await eventually(
+    () => submits().then((rows) => rows.some((row) => row.includes('Edit #1 cannot be applied'))),
+    'the stale edit notice to reach the agent automatically without clicking Accept',
+  );
+  assert.equal(await read(readme), 'Changed by the user\n', 'conflicting disk save leaves user file intact while agent repairs');
   assert.equal(await exists(added), false);
   assert.equal(workbench.tasks[0].status, 'open');
-  await eventually(() => workbench.state().reviewing.includes(task.id), 'the repaired third submission');
+  await eventually(
+    async () => workbench.state().reviewing.includes(task.id) && (await model()).cards[0]?.summary === 'Updated against current file',
+    'the repaired submission to return to Ready for Review automatically',
+  );
 
   console.log('Checking that an unsaved editor blocks acceptance and surfaces on the Review Card');
   const editor = await vscode.window.showTextDocument(vscode.Uri.file(readme));
@@ -523,4 +527,32 @@ exports.run = async () => {
   await sendViewAction({ type: 'accept-edits', taskId: namedTaskId });
   await eventually(() => workbench.tasks.find((row) => row.id === namedTaskId)?.status === 'applied', 'the named task to apply');
   assert.equal(await read(readme), 'Named Greeting\n');
+
+  console.log('Checking non-conflicting disk save live diff refresh vs automatic conflict re-proposal');
+  await fs.writeFile(readme, 'Header: v1\nBody: keep\nFooter: v1\n');
+  await sendViewAction({ type: 'create-task', requestId: 'req-footer', prompt: 'Edit footer line' });
+  const footerTaskId = workbench.tasks.at(-1).id;
+  await eventually(() => workbench.state().reviewing.includes(footerTaskId), 'the footer task to reach review');
+  await sendViewAction({ type: 'open-diff', taskId: footerTaskId, path: 'README.md' });
+  const footerDiff = vscode.window.tabGroups.activeTabGroup.activeTab.input;
+  assert.equal((await vscode.workspace.openTextDocument(footerDiff.modified)).getText(), 'Header: v1\nBody: keep\nFooter: v2\n');
+
+  // Non-conflicting disk save updates open diff snapshot in place without re-running the agent.
+  await fs.writeFile(readme, 'Header: v2\nBody: keep\nFooter: v1\n');
+  await eventually(
+    () => vscode.workspace.openTextDocument(footerDiff.modified).then((doc) => doc.getText() === 'Header: v2\nBody: keep\nFooter: v2\n'),
+    'open proposed diff snapshot to refresh live after non-conflicting disk save',
+  );
+  assert.equal((await model()).cards.find((row) => row.id === footerTaskId)?.summary, 'Update footer line', 'non-conflicting save did not re-run agent');
+
+  // Conflicting disk save automatically sends unmatched edits to the agent and refreshes the open diff snapshot when repaired.
+  await fs.writeFile(readme, 'Header: v2\nBody: keep\nFooter: conflict\n');
+  await eventually(
+    async () =>
+      (await model()).cards.find((row) => row.id === footerTaskId)?.summary === 'Repaired footer line' &&
+      (await vscode.workspace.openTextDocument(footerDiff.modified)).getText() === 'Header: v2\nBody: keep\nFooter: v2\n',
+    'conflicting disk save to automatically re-propose and update open diff snapshot',
+  );
+  await sendViewAction({ type: 'reject-edits', taskId: footerTaskId });
+  await eventually(() => !workbench.tasks.some((row) => row.id === footerTaskId), 'Reject to clean up footer task');
 };

@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import Anthropic from '@anthropic-ai/sdk';
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AcpSession, EDIT_INSTRUCTIONS, EditAgent, EditSession, EditToolServer, fileEditStore } from '@warden/engine';
+import { AcpSession, EDIT_INSTRUCTIONS, EditAgent, EditSession, EditToolServer, ReviewFileWatcher, fileEditStore } from '@warden/engine';
 import type { AcpProfile, EditSubmission, EditVerdict } from '@warden/engine';
 import type { AcpBinding } from '@warden/shared';
 
@@ -31,7 +31,7 @@ function reviewer() {
   return { review, next };
 }
 
-function edits(options: { maxFailures?: number } = {}) {
+function edits(options: { maxFailures?: number; stale?: (failures: readonly { id: number; reason: string }[]) => void } = {}) {
   const user = reviewer();
   const applied = vi.fn();
   const store = fileEditStore(path.join(directory, 'state', 'edits.json'));
@@ -453,6 +453,36 @@ describe('edit session', () => {
     expect(await content('src/a.ts')).toBe('A\nconst b = 2;\n');
     expect(await content('src/b.ts')).toBe('export const b = 2;\n');
     expect((await f.call('add_file', { path: 'd.ts', content: '' })).text).toContain('task_finished');
+  });
+
+  it('returns stale failures proactively when a waiting submission is invalidated on disk', async () => {
+    const staleHook = vi.fn();
+    const f = edits({ stale: staleHook });
+    await f.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 10;' });
+    const submitted = f.call('submit', { summary: 'proactive stale check' });
+    const pending = await f.user.next();
+
+    const fired = new Promise<void>((resolve) => {
+      const watcher = new ReviewFileWatcher(() => {
+        watcher.close();
+        resolve();
+      }, 20);
+      cleanup.push(async () => watcher.close());
+      void watcher.sync(primary, ['src/a.ts']).then(() => writeFile(file('src/a.ts'), 'const a = 99;\nconst b = 2;\n'));
+    });
+    await fired;
+
+    pending.decide({
+      decision: 'stale',
+      failures: [{ id: 1, reason: 'its original text is no longer in src/a.ts' }],
+      comment: 'Keep const naming consistent.',
+    });
+    const result = await submitted;
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('Edit #1 cannot be applied: its original text is no longer in src/a.ts.');
+    expect(result.text).toContain('Their feedback:\nKeep const naming consistent.');
+    expect(staleHook).toHaveBeenCalledWith([{ id: 1, reason: 'its original text is no longer in src/a.ts' }]);
+    expect(f.applied).not.toHaveBeenCalled();
   });
 
   it('applies edits against the file as it is when the user changed other lines', async () => {

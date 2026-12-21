@@ -191,17 +191,20 @@ async function handleWorkbenchPrompt(id, text) {
       if (!minimal) {
         await mcp.call('add_file', { path: 'notes/multi.txt', content: 'Thorough extra note\n' });
       }
+      let readmeEditId = 1;
       let reply = await mcp.call('submit', { summary: minimal ? 'Minimal 1-line greeting' : 'Thorough greeting with note' });
       while (reply.result.isError || reply.result.content[0].text.includes('Their feedback:')) {
         const feedback = reply.result.content[0].text;
         appendFileSync(`${journal}.submits`, `${JSON.stringify(feedback)}\n`);
-        await mcp.call('remove_edit', { id: 1 });
+        await mcp.call('remove_edit', { id: readmeEditId });
         const latest = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trim();
-        await mcp.call('add_edit', {
+        const added = await mcp.call('add_edit', {
           path: 'README.md',
           old_text: latest,
           new_text: feedback.includes('Add exclamation') ? 'Minimal Greeting!' : 'Revised Greeting',
         });
+        const match = /#(\d+)\s+README\.md/.exec(added.result?.content?.[0]?.text ?? '');
+        if (match) readmeEditId = Number(match[1]);
         reply = await mcp.call('submit', { summary: 'Revised minimal greeting' });
       }
       answer(id, 'Finished multi-run candidate');
@@ -210,6 +213,7 @@ async function handleWorkbenchPrompt(id, text) {
     if (text === 'Rename the greeting') {
       await mcp.call('add_edit', { path: 'README.md', old_text: 'Baseline', new_text: 'Proposed' });
       await mcp.call('add_file', { path: 'notes/new.txt', content: 'New\n' });
+      let readmeId = 1;
       let noteId = 2;
       let reply = await mcp.call('submit', { summary: 'Change the greeting' });
       while (reply.result.isError || reply.result.content[0].text.includes('Their feedback:')) {
@@ -230,20 +234,24 @@ async function handleWorkbenchPrompt(id, text) {
           reply = await mcp.call('submit', { summary: 'Addressed gated comment' });
         } else if (feedback.includes('Revise note')) {
           await mcp.call('remove_edit', { id: noteId });
-          await mcp.call('add_file', { path: 'notes/new.txt', content: 'Revised note\n' });
-          noteId = 3;
+          const addedNote = await mcp.call('add_file', { path: 'notes/new.txt', content: 'Revised note\n' });
+          const noteMatch = /#(\d+)\s+notes\/new\.txt/.exec(addedNote.result?.content?.[0]?.text ?? '');
+          noteId = noteMatch ? Number(noteMatch[1]) : noteId + 1;
           reply = await mcp.call('submit', { summary: 'Revised note from queued comment' });
         } else if (feedback.includes('Say Hello instead')) {
           if (noteId !== 2) {
             await mcp.call('remove_edit', { id: noteId });
-            await mcp.call('add_file', { path: 'notes/new.txt', content: 'New\n' });
-            noteId = 4;
+            const addedNote = await mcp.call('add_file', { path: 'notes/new.txt', content: 'New\n' });
+            const noteMatch = /#(\d+)\s+notes\/new\.txt/.exec(addedNote.result?.content?.[0]?.text ?? '');
+            noteId = noteMatch ? Number(noteMatch[1]) : noteId + 1;
           }
           reply = await mcp.call('submit', { summary: 'Resubmitted after rejection' });
-        } else if (feedback.includes('Edit #1 cannot be applied')) {
+        } else if (feedback.includes('cannot be applied')) {
           const current = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trim();
-          await mcp.call('remove_edit', { id: 1 });
-          await mcp.call('add_edit', { path: 'README.md', old_text: current, new_text: 'Proposed' });
+          await mcp.call('remove_edit', { id: readmeId });
+          const addedReadme = await mcp.call('add_edit', { path: 'README.md', old_text: current, new_text: 'Proposed' });
+          const readmeMatch = /#(\d+)\s+README\.md/.exec(addedReadme.result?.content?.[0]?.text ?? '');
+          if (readmeMatch) readmeId = Number(readmeMatch[1]);
           reply = await mcp.call('submit', { summary: 'Updated against current file' });
         } else {
           reply = await mcp.call('submit', { summary: 'Resubmitted after rejection' });
@@ -261,6 +269,24 @@ async function handleWorkbenchPrompt(id, text) {
       });
       await mcp.call('submit', { summary: 'Implement greet' });
       answer(id, 'Implemented TODO');
+      return;
+    }
+    if (text === 'Edit footer line') {
+      await mcp.call('add_edit', { path: 'README.md', old_text: 'Footer: v1', new_text: 'Footer: v2' });
+      let editId = 1;
+      let reply = await mcp.call('submit', { summary: 'Update footer line' });
+      while (reply.result.isError || reply.result.content[0].text.includes('Their feedback:')) {
+        const feedback = reply.result.content[0].text;
+        appendFileSync(`${journal}.submits`, `${JSON.stringify(feedback)}\n`);
+        await mcp.call('remove_edit', { id: editId });
+        const lines = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trimEnd().split('\n');
+        const footerLine = lines.at(-1) ?? '';
+        const added = await mcp.call('add_edit', { path: 'README.md', old_text: footerLine, new_text: 'Footer: v2' });
+        const match = /#(\d+)\s+README\.md/.exec(added.result?.content?.[0]?.text ?? '');
+        if (match) editId = Number(match[1]);
+        reply = await mcp.call('submit', { summary: 'Repaired footer line' });
+      }
+      answer(id, 'Updated footer');
       return;
     }
     if (text === 'Branch task') {

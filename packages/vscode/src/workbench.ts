@@ -7,6 +7,7 @@ import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import {
   PerformanceLog,
+  ReviewFileWatcher,
   TaskStore,
   WardenError,
   acpDiagnosticSecrets,
@@ -14,10 +15,11 @@ import {
   checkedOut,
   composeSlotPrompt,
   previewEdits,
+  previewSignature,
   readEditList,
   resolveMultiRunLabels,
 } from '@warden/engine';
-import type { MultiRunSlot, PerformanceSpan } from '@warden/engine';
+import type { EditPreview, MultiRunSlot, PerformanceSpan } from '@warden/engine';
 import { DiagnosticLog, deriveTaskTitle, findTodos, formatTodoPrompt } from '@warden/shared';
 import type { Task } from '@warden/shared';
 import { AcpConversations } from './acp/conversations.js';
@@ -70,6 +72,10 @@ export class Workbench {
   private tasks: Task[] = [];
   private branch: string | null = null;
   private head?: { directory: string; watcher: FSWatcher };
+  private readonly reviewWatcher = new ReviewFileWatcher(() => void this.reconcileReviewsWithDisk());
+  private readonly reviewPreviewSignatures = new Map<string, string>();
+  private reconcilingDisk = false;
+  private reconcileDiskQueued = false;
   private loading = true;
   private closing = false;
   private reading?: Promise<void>;
@@ -116,10 +122,16 @@ export class Workbench {
       submissionReady: (folder, taskId, _submission, runId) => {
         this.reviewComments.clearSent(folder, taskId, runId);
         void this.refreshOpenDiffs(folder, taskId, runId);
+        void this.syncReviewWatcher();
+        this.reviewWatcher.poke();
+      },
+      editsApplied: () => {
+        this.reviewWatcher.poke();
       },
       sessionEnded: (folder, taskId, runId) => {
         this.reviewComments.clearTask(folder, taskId, runId);
         this.documents.releaseTask(folder, taskId, runId);
+        void this.syncReviewWatcher();
       },
     });
     this.reviewComments = new ReviewComments(
@@ -150,6 +162,12 @@ export class Workbench {
       this.status,
       vscode.workspace.registerTextDocumentContentProvider('warden-review', this.documents),
       vscode.workspace.onDidCloseTextDocument((doc) => this.documents.remove(doc.uri)),
+      vscode.workspace.onDidSaveTextDocument((doc) => {
+        if (doc.uri.scheme === 'file') this.reviewWatcher.poke();
+      }),
+      vscode.workspace.onDidCreateFiles(() => this.reviewWatcher.poke()),
+      vscode.workspace.onDidDeleteFiles(() => this.reviewWatcher.poke()),
+      vscode.workspace.onDidRenameFiles(() => this.reviewWatcher.poke()),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration('warden.agent') && !event.affectsConfiguration('warden.anthropicModel')) return;
         this.log.write('info', 'agent.channel.changed', { channel: this.channel });
@@ -338,6 +356,7 @@ export class Workbench {
       this.status.show();
     } else this.status.hide();
     void this.sidebar.refresh();
+    void this.syncReviewWatcher();
     this.todos.refresh();
     // Nothing in the sidebar shows connection state, so a failure has to announce itself once.
     const problem = state.loading ? undefined : agentProblem(state);
@@ -404,8 +423,10 @@ export class Workbench {
 
   /** Follows checkouts. Git replaces HEAD by renaming, so the directory is watched, not the file. */
   private observe({ branch, gitDirectory }: Awaited<ReturnType<typeof checkedOut>>) {
-    if (branch !== this.branch) this.log.write('info', 'branch.changed', { from: this.branch, to: branch });
+    const branchChanged = branch !== this.branch;
+    if (branchChanged) this.log.write('info', 'branch.changed', { from: this.branch, to: branch });
     this.branch = branch;
+    if (branchChanged && !this.loading) this.reviewWatcher.poke();
     if (this.head?.directory === gitDirectory) return;
     this.head?.watcher.close();
     this.head = undefined;
@@ -760,6 +781,7 @@ export class Workbench {
     // The edit list was written against the other branch's files; accepting matches it again here.
     await store.setBranch(task.id, branch);
     this.log.write('info', 'task.branch.moved', { task: task.id, from: task.branch, to: branch });
+    this.reviewWatcher.poke();
   }
 
   private editsFile(taskId: string, runId?: string) {
@@ -775,6 +797,10 @@ export class Workbench {
   private async previewSummary(task: Task, runId?: string): Promise<TaskPreviewSummary> {
     try {
       const preview = await this.preview(task, runId);
+      const review = this.store ? this.conversations.review(this.store.folder, task.id, runId) : undefined;
+      if (review && preview.failures.length === 0 && !this.reviewPreviewSignatures.has(review.submission.id)) {
+        this.reviewPreviewSignatures.set(review.submission.id, previewSignature(preview));
+      }
       return {
         notices: preview.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`),
         files: preview.files.map((file) => ({ path: file.path, create: file.original === undefined })),
@@ -785,13 +811,107 @@ export class Workbench {
     }
   }
 
+  private async syncReviewWatcher(): Promise<void> {
+    if (this.closing || !this.store) return;
+    const folder = this.store.folder;
+    const paths = new Set<string>();
+    for (const review of this.conversations.reviews()) {
+      if (review.binding.folder !== folder) continue;
+      for (const record of review.submission.records) paths.add(record.path);
+    }
+    await this.reviewWatcher.sync(folder, paths);
+  }
+
+  /**
+   * When saved files on disk change under the checked-out branch, automatically returns conflicted
+   * pending submissions to their running candidate session for re-proposal, or refreshes open diff
+   * snapshots in place when the external change touches non-conflicting lines.
+   */
+  private async reconcileReviewsWithDisk(): Promise<void> {
+    if (this.closing || !this.store) return;
+    if (this.reconcilingDisk) {
+      this.reconcileDiskQueued = true;
+      return;
+    }
+    this.reconcilingDisk = true;
+    try {
+      const folder = this.store.folder;
+      const headNow = await checkedOut(folder);
+      this.observe(headNow);
+      const activeBranch = headNow.branch;
+      const tasksById = new Map(this.tasks.map((task) => [task.id, task]));
+      const activeReviews = this.conversations.reviews().filter((row) => row.binding.folder === folder);
+      const liveIds = new Set(activeReviews.map((row) => row.submission.id));
+      for (const subId of this.reviewPreviewSignatures.keys()) {
+        if (!liveIds.has(subId)) this.reviewPreviewSignatures.delete(subId);
+      }
+      await this.syncReviewWatcher();
+
+      let needsRender = false;
+      for (const review of activeReviews) {
+        if (this.closing) return;
+        const task = tasksById.get(review.binding.taskId);
+        if (task?.status !== 'open' || !onBranch(task, activeBranch)) continue;
+        if (this.conversations.review(folder, task.id, review.runId)?.submission.id !== review.submission.id) continue;
+
+        const list = await readEditList(review.editsFile).catch(() => undefined);
+        if (!list || list.records.length === 0) continue;
+        const preview = await previewEdits(folder, list);
+
+        // Re-check checked-out branch after async reads so an in-progress git checkout never triggers false re-proposal.
+        const headAfter = await checkedOut(folder);
+        if (headAfter.branch !== activeBranch || !onBranch(task, headAfter.branch)) {
+          this.observe(headAfter);
+          continue;
+        }
+        const stillWaiting = this.conversations.review(folder, task.id, review.runId);
+        if (!stillWaiting || stillWaiting.submission.id !== review.submission.id) continue;
+
+        if (preview.failures.length > 0) {
+          this.reviewPreviewSignatures.delete(review.submission.id);
+          this.log.write('info', 'review.auto_repropose.conflict', {
+            task: task.id,
+            run: review.runId,
+            submission: review.submission.id,
+            failed: preview.failures.map((row) => row.id).join(','),
+          });
+          stillWaiting.decide({ decision: 'stale', failures: preview.failures });
+          needsRender = true;
+          continue;
+        }
+
+        const sig = previewSignature(preview);
+        const prevSig = this.reviewPreviewSignatures.get(review.submission.id);
+        this.reviewPreviewSignatures.set(review.submission.id, sig);
+        if (prevSig !== undefined && prevSig !== sig) {
+          this.log.write('info', 'review.diff.refreshed_on_disk_change', {
+            task: task.id,
+            run: review.runId,
+            submission: review.submission.id,
+          });
+          await this.refreshOpenDiffs(folder, task.id, review.runId, preview);
+          needsRender = true;
+        }
+      }
+      if (needsRender && !this.closing) this.render();
+    } catch (error) {
+      this.log.write('warn', 'review.disk_reconcile.failed', { diagnostic: acpErrorDiagnostic(error) });
+    } finally {
+      this.reconcilingDisk = false;
+      if (this.reconcileDiskQueued && !this.closing) {
+        this.reconcileDiskQueued = false;
+        this.reviewWatcher.poke();
+      }
+    }
+  }
+
   private canCommentOnTask(folder: string, taskId: string, runId?: string): boolean {
     if (this.store?.folder !== folder) return false;
     const task = this.tasks.find((row) => row.id === taskId);
     return !!task && onBranch(task, this.branch) && this.conversations.hasActiveSession(folder, taskId, runId);
   }
 
-  private async refreshOpenDiffs(folder: string, taskId: string, runId?: string) {
+  private async refreshOpenDiffs(folder: string, taskId: string, runId?: string, precomputed?: EditPreview) {
     if (this.store?.folder !== folder) return;
     const task = this.tasks.find((row) => row.id === taskId) ?? {
       id: taskId,
@@ -801,7 +921,7 @@ export class Workbench {
       status: 'open' as const,
       branch: this.branch,
     };
-    const preview = await this.preview(task, runId).catch(() => undefined);
+    const preview = precomputed ?? (await this.preview(task, runId).catch(() => undefined));
     if (!preview) return;
     const proposedByPath = new Map<string, string>();
     for (const file of preview.files) {
@@ -958,6 +1078,7 @@ export class Workbench {
   async close() {
     this.log.write('info', 'extension.close.start');
     this.closing = true;
+    this.reviewWatcher.close();
     this.head?.watcher.close();
     const closed = await Promise.allSettled([this.agentSetup.close(), this.conversations.close()]);
     for (const result of closed)

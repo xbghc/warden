@@ -287,6 +287,61 @@ local ok, err = xpcall(function()
   assert_eq(read_file(readme_path), "Minimal Greeting!\n", "accepted Candidate 1 edits written")
   assert_eq(read_file(fixture.root .. "/notes/multi.txt"), nil, "unaccepted sibling Candidate 2 new file was never written")
 
+  io.stdout:write("8. Checking non-conflicting disk save live diff refresh and automatic conflict re-proposal without :WardenAccept\n")
+  warden.toggle_multi(false)
+  eventually(function()
+    return warden.rpc.state.multiRunEnabled == false
+  end, "Multi-Run toggled off for disk conflict check")
+  write_file(readme_path, "Header: v1\nBody: keep\nFooter: v1\n")
+  vim.cmd("WardenNew Edit footer line")
+  local footer_id
+  eventually(function()
+    for _, t in ipairs(warden.rpc.state.tasks) do
+      if t.title == "Edit footer line" and t.status == "review" then
+        footer_id = t.id
+        return true
+      end
+    end
+    return false
+  end, "footer task to reach Ready for Review")
+
+  warden.review(footer_id, "run-1", 1)
+  eventually(function()
+    return warden.diff.is_open()
+  end, "footer Review Diff Tabpage open")
+  assert_eq(vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false), { "Header: v1", "Body: keep", "Footer: v2" }, "initial footer proposed buffer")
+
+  -- Non-conflicting disk write updates both left and right diff buffers live without re-running agent
+  write_file(readme_path, "Header: v2\nBody: keep\nFooter: v1\n")
+  eventually(function()
+    local right_lines = vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false)
+    local left_lines = vim.api.nvim_buf_get_lines(warden.diff.session.left_buf, 0, -1, false)
+    return right_lines[1] == "Header: v2" and right_lines[3] == "Footer: v2" and left_lines[1] == "Header: v2"
+  end, "non-conflicting disk save to refresh both Neovim diff panes in place")
+  for _, t in ipairs(warden.rpc.state.tasks) do
+    if t.id == footer_id then
+      assert_eq(t.summary, "Update footer line", "non-conflicting disk save did not re-run agent")
+    end
+  end
+
+  -- Conflicting disk write automatically re-proposes and refreshes open Neovim diff panes
+  write_file(readme_path, "Header: v2\nBody: keep\nFooter: conflict\n")
+  eventually(function()
+    for _, t in ipairs(warden.rpc.state.tasks) do
+      if t.id == footer_id and t.status == "review" and t.summary == "Repaired footer line" then
+        local right_lines = vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false)
+        local left_lines = vim.api.nvim_buf_get_lines(warden.diff.session.left_buf, 0, -1, false)
+        return right_lines[3] == "Footer: v2" and left_lines[3] == "Footer: conflict"
+      end
+    end
+    return false
+  end, "conflicting disk save to automatically re-propose and update Neovim diff buffers")
+
+  warden.diff.reject_current()
+  eventually(function()
+    return not warden.diff.is_open()
+  end, "rejecting footer task closes review tabpage")
+
   warden.rpc.stop()
   io.stdout:write("All warden.nvim assertions passed.\n")
 end, debug.traceback)

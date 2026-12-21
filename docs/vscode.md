@@ -161,6 +161,13 @@ focus.
   closed. If an edit does not match, nothing is written, the card lists `Edit #N cannot be
   applied`, and the running agent receives the same message so it can redo those edits and submit
   again.
+- **Automatic conflict re-proposal on saved files**: while a submission is waiting on the
+  checked-out branch, saving a target file (or accepting another task that touches the same file)
+  re-checks the submission automatically. If any edit conflicts with the new disk content, Warden
+  immediately sends the unmatched edit notices back to that candidate session so it repairs and
+  resubmits without waiting for **Accept**; if the disk change touches unrelated lines of the same
+  file, open review diff snapshots refresh in place without re-running the agent. Unsaved editor
+  buffers and branch checkouts never trigger re-proposal.
 - Accepting is refused while a file the submission changes has unsaved changes in an editor. Save or
   revert it first.
 

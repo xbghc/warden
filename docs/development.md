@@ -197,8 +197,10 @@ checks:
   queue on the running card (with cancellation before dispatch) and flush automatically on the next
   `submit` while open diff snapshots refresh live, dismissing the Command Palette comment box
   decides nothing, and inline card rejection also returns feedback to the running agent;
-- stale acceptance after the user changed a file applies nothing, surfaces `Edit #1 cannot be
-  applied` on the review card, and lets the running agent repair and resubmit;
+- automatic conflict re-proposal and live diff refresh when a saved target file changes on disk:
+  non-conflicting disk saves refresh open review diff snapshots in place without re-running the
+  agent, while conflicting disk saves automatically send `Edit #1 cannot be applied` back to the
+  waiting agent so it repairs and resubmits without modifying user files;
 - an unsaved editor on a target file blocks acceptance, shows a notice on the review card, and
   leaves the submission waiting;
 - acceptance writes every file, moves the task to the **Applied** tab and closes the task's agent

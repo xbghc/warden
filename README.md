@@ -81,10 +81,13 @@ code --install-extension packages/vscode/warden-1.12.0.vsix
    native diff of your current file against that candidate's proposed content.
 3. **Decide.** Leave inline comments directly in the diff editor (`+` in the gutter) to ask the
    agent to revise its proposal; comments added while the agent is already working queue
-   automatically and flush as soon as it returns. Click **Reject** on the card to discard that
-   result without changing your files. **Accept** matches every edit again in your files as they are
-   now and writes all of them, or none if one no longer matches. Accepting any candidate
-   automatically stops all sibling candidate runs and moves the task to the **Applied** tab.
+   automatically and flush as soon as it returns. If a saved file on the checked-out branch changes
+   and conflicts with a waiting submission, Warden automatically sends the unmatched edits back to
+   that running agent to re-propose (while non-conflicting saves refresh open review diffs in
+   place). Click **Reject** on the card to discard a result without changing your files. **Accept**
+   matches every edit again in your files as they are now and writes all of them, or none if one no
+   longer matches. Accepting any candidate automatically stops all sibling candidate runs and moves
+   the task to the **Applied** tab.
 
 ## Keyboard
 

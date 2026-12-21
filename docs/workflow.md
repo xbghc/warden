@@ -48,6 +48,13 @@ an autonomous coding agent: it runs no command and writes nothing on its own.
      the task is finished, and all candidate sessions of the task are closed automatically. If any
      does not, it writes nothing and tells that running candidate which edit cannot be applied; the
      loop returns to step 2 while any sibling candidates continue undisturbed.
+   - **Automatic conflict re-proposal on disk changes**: while a submission is waiting on the
+     checked-out branch, if a target file on disk is saved or updated (for example by the user's
+     editor or by accepting another task) and an edit no longer matches, Warden automatically
+     returns the unmatched edit notices to that candidate session so it re-reads the updated file
+     and re-submits without waiting for **Accept**. Non-conflicting changes to other lines of the
+     same file keep the submission waiting and refresh open review diffs in place; unsaved editor
+     buffers and branch checkouts never trigger re-proposal.
 
 Tasks are independent, and their order is the user's own arrangement: it schedules nothing. Two
 tasks may propose changes to the same file. Whichever is accepted second is matched against the file

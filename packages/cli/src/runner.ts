@@ -10,6 +10,7 @@ import {
   EDIT_INSTRUCTIONS,
   EditSession,
   EditToolServer,
+  ReviewFileWatcher,
   TaskStore,
   acpErrorMessage,
   checkedOut,
@@ -380,6 +381,78 @@ async function runMultiTaskPrompt(
 
   const readyQueue: PendingCliReview[] = [];
   const deferredQueue: PendingCliReview[] = [];
+  let activeMultiPrompt:
+    | {
+        item: PendingCliReview;
+        abort: AbortController;
+        stale?: Array<{ id: number; reason: string }>;
+      }
+    | undefined;
+  let reconcilingMultiDisk = false;
+  let reconcileMultiQueued = false;
+  let triggerMultiDiskCheck = () => {};
+  const multiWatcher = new ReviewFileWatcher(() => triggerMultiDiskCheck());
+  const syncMultiWatcher = () => {
+    const paths = new Set<string>();
+    const pendingItems = [...(activeMultiPrompt ? [activeMultiPrompt.item] : []), ...readyQueue, ...deferredQueue];
+    for (const entry of pendingItems) {
+      for (const rec of entry.submission.records) paths.add(rec.path);
+    }
+    void multiWatcher.sync(args.cwd, paths);
+  };
+  triggerMultiDiskCheck = () => {
+    void (async () => {
+      if (stopped || acceptedSlot) return;
+      if (reconcilingMultiDisk) {
+        reconcileMultiQueued = true;
+        return;
+      }
+      reconcilingMultiDisk = true;
+      try {
+        const now = await checkedOut(args.cwd);
+        if (task.branch !== null && now.branch !== task.branch) return;
+        syncMultiWatcher();
+
+        for (const queue of [readyQueue, deferredQueue]) {
+          for (let i = queue.length - 1; i >= 0; i--) {
+            const entry = queue[i]!;
+            if (entry.signal.aborted) continue;
+            const latest = await previewEdits(args.cwd, entry.slot.edits!.snapshot().list).catch(() => undefined);
+            if (!latest || latest.failures.length === 0) continue;
+            const after = await checkedOut(args.cwd);
+            if (task.branch !== null && after.branch !== task.branch) return;
+            const idx = queue.indexOf(entry);
+            if (idx >= 0 && !entry.signal.aborted) {
+              queue.splice(idx, 1);
+              const lines = latest.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`).join('; ');
+              io.stderr.write(`\n[${entry.slot.label}] Target files changed on disk (${lines}). Asking ${entry.slot.label} to update…\n`);
+              entry.resolve({ decision: 'stale', failures: latest.failures });
+            }
+          }
+        }
+
+        const currentPrompt = activeMultiPrompt;
+        if (currentPrompt && !currentPrompt.item.signal.aborted && !currentPrompt.abort.signal.aborted) {
+          const latest = await previewEdits(args.cwd, currentPrompt.item.slot.edits!.snapshot().list).catch(() => undefined);
+          if (latest && latest.failures.length > 0) {
+            const after = await checkedOut(args.cwd);
+            if (task.branch === null || after.branch === task.branch) {
+              if (activeMultiPrompt === currentPrompt && !currentPrompt.abort.signal.aborted) {
+                currentPrompt.stale = latest.failures;
+                currentPrompt.abort.abort();
+              }
+            }
+          }
+        }
+      } finally {
+        reconcilingMultiDisk = false;
+        if (reconcileMultiQueued && !stopped && !acceptedSlot) {
+          reconcileMultiQueued = false;
+          multiWatcher.poke();
+        }
+      }
+    })();
+  };
   let wakeCoordinator: (() => void) | undefined;
   const notifyCoordinator = () => {
     const fn = wakeCoordinator;
@@ -472,12 +545,15 @@ async function runMultiTaskPrompt(
               if (rIdx >= 0) readyQueue.splice(rIdx, 1);
               const dIdx = deferredQueue.indexOf(item);
               if (dIdx >= 0) deferredQueue.splice(dIdx, 1);
+              syncMultiWatcher();
               reject(new Error('The submission was withdrawn.'));
               notifyCoordinator();
             },
             { once: true },
           );
           readyQueue.push(item);
+          syncMultiWatcher();
+          multiWatcher.poke();
           notifyCoordinator();
         }),
       applied: (submission) => {
@@ -598,7 +674,26 @@ async function runMultiTaskPrompt(
         const promptText = hasOtherCandidates
           ? `Accept ${slot.label} [y], reject ${slot.label} [r], next candidate [s], stop all [q], or type a comment for ${slot.label}: `
           : `Accept ${slot.label} [y], reject ${slot.label} [r], stop all [q], or type a comment for ${slot.label}: `;
-        const answer = await reader.ask(promptText, signal);
+        const promptAbort = new AbortController();
+        const onOuterAbort = () => promptAbort.abort();
+        signal.addEventListener('abort', onOuterAbort, { once: true });
+        const promptState: NonNullable<typeof activeMultiPrompt> = { item: activeReview, abort: promptAbort };
+        activeMultiPrompt = promptState;
+        syncMultiWatcher();
+        let answer: string | undefined;
+        try {
+          answer = await reader.ask(promptText, promptAbort.signal);
+        } finally {
+          signal.removeEventListener('abort', onOuterAbort);
+          if (activeMultiPrompt === promptState) activeMultiPrompt = undefined;
+          syncMultiWatcher();
+        }
+        if (promptState.stale) {
+          const lines = promptState.stale.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`).join('; ');
+          io.stderr.write(`\n[${slot.label}] Target files changed on disk (${lines}). Asking ${slot.label} to update…\n`);
+          activeReview.resolve({ decision: 'stale', failures: promptState.stale });
+          break;
+        }
         if (answer === undefined || signal.aborted || stopped || acceptedSlot) {
           if (!signal.aborted && !acceptedSlot) {
             requestStopAll();
@@ -679,6 +774,7 @@ async function runMultiTaskPrompt(
     }
     return 1;
   } finally {
+    multiWatcher.close();
     process.off('SIGINT', onSigint);
     process.off('SIGTERM', onSigint);
     reader.close();
@@ -761,31 +857,71 @@ async function runTaskPrompt(
       const preview = await previewEdits(args.cwd, edits.snapshot().list);
       io.stdout.write(`\n${formatSubmissionReview(preview, submission, { color: args.color })}\n\n`);
 
-      while (!signal.aborted && !stopped) {
-        const answer = await reader.ask('Accept [y], reject [r], stop [q], or type a comment to revise: ', signal);
-        if (answer === undefined || signal.aborted || stopped) {
-          requestStop();
-          throw new Error('Stopped before deciding.');
+      const promptAbort = new AbortController();
+      const onOuterAbort = () => promptAbort.abort();
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+      let autoStaleFailures: Array<{ id: number; reason: string }> | undefined;
+      let checkingDisk = false;
+      const watcher = new ReviewFileWatcher(() => {
+        if (checkingDisk || stopped || signal.aborted || promptAbort.signal.aborted) return;
+        checkingDisk = true;
+        void (async () => {
+          try {
+            const now = await checkedOut(args.cwd);
+            if (task.branch !== null && now.branch !== task.branch) return;
+            const latest = await previewEdits(args.cwd, edits.snapshot().list).catch(() => undefined);
+            if (!latest || latest.failures.length === 0) return;
+            const after = await checkedOut(args.cwd);
+            if (task.branch !== null && after.branch !== task.branch) return;
+            if (stopped || signal.aborted || promptAbort.signal.aborted) return;
+            autoStaleFailures = latest.failures;
+            promptAbort.abort();
+          } finally {
+            checkingDisk = false;
+          }
+        })();
+      });
+      await watcher.sync(
+        args.cwd,
+        submission.records.map((record) => record.path),
+      );
+      if (preview.failures.length > 0) watcher.poke();
+
+      try {
+        while (!signal.aborted && !stopped) {
+          const answer = await reader.ask('Accept [y], reject [r], stop [q], or type a comment to revise: ', promptAbort.signal);
+          if (autoStaleFailures) {
+            const lines = autoStaleFailures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`).join('; ');
+            io.stderr.write(`\nTarget files changed on disk (${lines}). Asking the agent to update against your current files…\n`);
+            return { decision: 'stale', failures: autoStaleFailures };
+          }
+          if (answer === undefined || signal.aborted || stopped) {
+            requestStop();
+            throw new Error('Stopped before deciding.');
+          }
+          const trimmed = answer.trim();
+          if (!trimmed) continue;
+          const lower = trimmed.toLowerCase();
+          if (lower === 'q' || lower === 'quit' || lower === 'stop') {
+            requestStop();
+            throw new Error('Stopped by user.');
+          }
+          if (lower === 'r' || lower === 'reject' || lower === 'n' || lower === 'no') {
+            rejected = true;
+            requestStop();
+            throw new Error('Rejected by user.');
+          }
+          if (lower === 'y' || lower === 'yes' || lower === 'a' || lower === 'accept') {
+            return { decision: 'accept' };
+          }
+          const comment = parseReviewComment(trimmed);
+          if (!comment) continue;
+          io.stdout.write('Sending comment to the agent…\n');
+          return { decision: 'reject', comment };
         }
-        const trimmed = answer.trim();
-        if (!trimmed) continue;
-        const lower = trimmed.toLowerCase();
-        if (lower === 'q' || lower === 'quit' || lower === 'stop') {
-          requestStop();
-          throw new Error('Stopped by user.');
-        }
-        if (lower === 'r' || lower === 'reject' || lower === 'n' || lower === 'no') {
-          rejected = true;
-          requestStop();
-          throw new Error('Rejected by user.');
-        }
-        if (lower === 'y' || lower === 'yes' || lower === 'a' || lower === 'accept') {
-          return { decision: 'accept' };
-        }
-        const comment = parseReviewComment(trimmed);
-        if (!comment) continue;
-        io.stdout.write('Sending comment to the agent…\n');
-        return { decision: 'reject', comment };
+      } finally {
+        watcher.close();
+        signal.removeEventListener('abort', onOuterAbort);
       }
       throw new Error('The submission was withdrawn.');
     },

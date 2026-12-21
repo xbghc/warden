@@ -190,20 +190,29 @@ describe('Warden stdio JSON-RPC server (warden rpc)', () => {
       const revised = await rpc.waitForState((s) => s.tasks.some((t) => t.id === created.taskId && t.status === 'review'));
       expect(revised.tasks[0]?.files.find((f) => f.path === 'notes/new.txt')?.proposed).toBe('Revised note\n');
 
-      // Stale edit recovery when file on disk changes before acceptEdits.
+      // Automatic conflict re-proposal when a target file on disk conflicts while waiting in Ready for Review (without calling acceptEdits).
       await writeFile(path.join(projectDir, 'README.md'), 'Edited externally\n');
-      const staleOutcome = await rpc.call<{ applied: boolean; stale?: Array<{ id: number }> }>('acceptEdits', {
-        taskId: created.taskId,
+      await rpc.waitForState((s) => {
+        const t = s.tasks.find((row) => row.id === created.taskId);
+        return Boolean(t && t.status === 'review' && t.summary === 'Updated against current file');
       });
-      expect(staleOutcome.applied).toBe(false);
-      expect(staleOutcome.stale?.[0]?.id).toBe(1);
 
-      await rpc.waitForState((s) => s.tasks.some((t) => t.id === created.taskId && t.status === 'review'));
-
-      // Branch mismatch blocks acceptEdits until moved to the checked-out branch.
+      // Branch mismatch blocks acceptEdits AND ignores external disk edits made on another branch.
       await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/feat-nvim\n');
+      await rpc.waitForState((s) => s.branch === 'feat-nvim');
+      await writeFile(path.join(projectDir, 'README.md'), 'Other branch edit\n');
+      await new Promise((r) => setTimeout(r, 150));
+      const whileOnOtherBranch = await rpc.call<RpcWorkbenchSnapshot>('getState');
+      expect(whileOnOtherBranch.tasks.find((row) => row.id === created.taskId)?.summary).toBe('Updated against current file');
       await expect(rpc.call('acceptEdits', { taskId: created.taskId })).rejects.toThrow(/Check out main/);
+
+      // Moving the task onto feat-nvim where README.md is now 'Other branch edit\n' automatically triggers conflict re-proposal!
       await rpc.call('moveTaskToBranch', { taskId: created.taskId });
+      await rpc.waitForState((s) => {
+        const t = s.tasks.find((row) => row.id === created.taskId);
+        const readmePreview = t?.files.find((f) => f.path === 'README.md');
+        return Boolean(t && t.status === 'review' && readmePreview?.original === 'Other branch edit\n' && readmePreview?.proposed === 'Proposed\n');
+      });
 
       const appliedOutcome = await rpc.call<{ applied: boolean; files: string[] }>('acceptEdits', {
         taskId: created.taskId,
@@ -211,6 +220,25 @@ describe('Warden stdio JSON-RPC server (warden rpc)', () => {
       expect(appliedOutcome.applied).toBe(true);
       expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Proposed\n');
       expect(await readFile(path.join(projectDir, 'notes', 'new.txt'), 'utf8')).toBe('Revised note\n');
+
+      // Non-conflicting disk edit refreshes diff preview in place without re-running agent; conflicting disk edit auto-reproposes.
+      await writeFile(path.join(projectDir, 'README.md'), 'Header: v1\nBody: keep\nFooter: v1\n');
+      const footerTask = await rpc.call<{ taskId: string }>('createTask', { prompt: 'Edit footer line' });
+      await rpc.waitForState((s) => s.tasks.some((t) => t.id === footerTask.taskId && t.status === 'review'));
+
+      await writeFile(path.join(projectDir, 'README.md'), 'Header: v2\nBody: keep\nFooter: v1\n');
+      const nonConflicting = await rpc.waitForState((s) => {
+        const t = s.tasks.find((row) => row.id === footerTask.taskId);
+        return Boolean(t && t.status === 'review' && t.files[0]?.proposed === 'Header: v2\nBody: keep\nFooter: v2\n');
+      });
+      expect(nonConflicting.tasks.find((row) => row.id === footerTask.taskId)?.summary).toBe('Update footer line');
+
+      await writeFile(path.join(projectDir, 'README.md'), 'Header: v2\nBody: keep\nFooter: conflict\n');
+      await rpc.waitForState((s) => {
+        const t = s.tasks.find((row) => row.id === footerTask.taskId);
+        return Boolean(t && t.status === 'review' && t.summary === 'Repaired footer line' && t.files[0]?.proposed === 'Header: v2\nBody: keep\nFooter: v2\n');
+      });
+      await rpc.call('rejectEdits', { taskId: footerTask.taskId });
     } finally {
       await rpc.close();
     }

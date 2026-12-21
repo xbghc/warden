@@ -13,6 +13,7 @@ export type { EditSessionOptions, EditStore, EditSubmission, EditToolResult, Edi
 export { EditToolServer } from './edits/mcp.js';
 export { previewEdits, readEditList } from './edits/preview.js';
 export type { EditPreview, EditPreviewFile } from './edits/preview.js';
+export { ReviewFileWatcher, previewSignature } from './edits/watcher.js';
 export { extractCommentSnippet, formatReviewComments } from './edits/review-comments-format.js';
 export type { ReviewCommentInput } from './edits/review-comments-format.js';
 export { AGENT_TOOLS, EditAgent } from './edits/agent.js';

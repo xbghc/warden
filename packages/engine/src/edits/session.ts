@@ -11,7 +11,10 @@ export interface EditSubmission {
   summary: string;
   records: EditRecord[];
 }
-export type EditVerdict = { decision: 'accept' } | { decision: 'reject'; comment: string };
+export type EditVerdict =
+  | { decision: 'accept' }
+  | { decision: 'reject'; comment: string }
+  | { decision: 'stale'; failures: readonly { id: number; reason: string }[]; comment?: string };
 export interface EditStore {
   load(): Promise<EditList | undefined>;
   save(list: EditList): Promise<void>;
@@ -246,6 +249,17 @@ export class EditSession {
       this.failures = 0;
       this.log.write('info', 'edits.submit.rejected', { submission: submission.id });
       return { text: `The user did not accept these edits. Their feedback:\n${verdict.comment}\n\nCurrent edits:\n${editSummary(this.list)}`, isError: false };
+    }
+    if (verdict.decision === 'stale') {
+      this.failures = 0;
+      this.log.write('info', 'edits.submit.stale', { submission: submission.id, failed: verdict.failures.map((row) => row.id).join(',') });
+      this.options.stale?.(verdict.failures);
+      const lines = verdict.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}.`).join('\n');
+      const feedbackBlock = verdict.comment?.trim() ? `\n\nTheir feedback:\n${verdict.comment.trim()}` : '';
+      return {
+        text: `Nothing was applied. The user changed files after you read them.\n${lines}${feedbackBlock}\nRead each file again, remove those edits, add them against the new content, then submit again.\n\nCurrent edits:\n${editSummary(this.list)}`,
+        isError: true,
+      };
     }
     return this.apply(submission);
   }

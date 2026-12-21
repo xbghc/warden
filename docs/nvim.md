@@ -102,3 +102,9 @@ syntax / Treesitter highlighting (new files compare against an empty read-only b
 | `gc` (Normal or Visual) | Open an anchored inline comment float for the cursor line or Visual selection (`current` or `proposed` side). Sends immediately if the candidate is waiting, or queues with a `[Queued]` virtual line extmark while the agent is working and flushes automatically on the next `submit`. Open diff snapshots refresh live when the revised submission arrives. |
 | `gC` | Cancel a queued inline comment on the current line |
 | `q` | Run `diffoff`, clear review extmarks, close the review tabpage and return to your previous tabpage |
+
+When a saved file on disk changes under the checked-out branch while a submission is waiting for
+review, `warden rpc` re-checks the candidate's edit list automatically: conflicting edits are
+returned immediately to that candidate session for re-proposal, while non-conflicting saves refresh
+the Cockpit preview and open `:WardenReview` diff buffers in place without stealing focus. Unsaved
+Neovim buffers and branch checkouts never trigger re-proposal.

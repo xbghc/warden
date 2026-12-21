@@ -632,6 +632,7 @@ local function session_signature(task, cand, file)
     tostring(#(cand.files or {})),
     file and file.path or "",
     file and tostring(file.create) or "",
+    file and (file.original or "") or "",
     file and (file.proposed or "") or "",
     table.concat(cand_dots, ","),
     table.concat(queued_parts, ","),
@@ -764,6 +765,11 @@ local function render_session(opts)
     local abs = rpc.state.cwd .. "/" .. file.path
     left_buf = vim.fn.bufadd(abs)
     vim.fn.bufload(left_buf)
+    if vim.api.nvim_buf_is_loaded(left_buf) and not vim.bo[left_buf].modified then
+      pcall(vim.api.nvim_buf_call, left_buf, function()
+        vim.cmd("silent! edit!")
+      end)
+    end
   end
 
   -- Prepare right proposed read-only snapshot buffer

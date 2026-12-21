@@ -57,6 +57,7 @@ export interface CandidateRunSnapshot {
 export interface ReviewLifecycleHandlers {
   commentsDispatched?: (folder: string, taskId: string, commentIds: string[], runId: string) => void;
   submissionReady?: (folder: string, taskId: string, submission: EditSubmission, runId: string) => void;
+  editsApplied?: (folder: string, taskId: string, submission: EditSubmission, runId: string) => void;
   sessionEnded?: (folder: string, taskId: string, runId?: string) => void;
 }
 
@@ -293,15 +294,20 @@ export class AcpConversations {
             decide: (verdict) => {
               if (!settle()) return;
               const pendingQueued = candidate.queuedComments.splice(0);
-              if (pendingQueued.length > 0 && verdict.decision === 'reject') {
+              if (pendingQueued.length > 0 && (verdict.decision === 'reject' || verdict.decision === 'stale')) {
                 this.lifecycle.commentsDispatched?.(
                   folder,
                   taskId,
                   pendingQueued.map((item) => item.id),
                   candidate.runId,
                 );
-                const merged = [formatReviewComments(pendingQueued), verdict.comment.trim()].filter(Boolean).join('\n\n');
-                resolve({ decision: 'reject', comment: merged });
+                if (verdict.decision === 'reject') {
+                  const merged = [formatReviewComments(pendingQueued), verdict.comment.trim()].filter(Boolean).join('\n\n');
+                  resolve({ decision: 'reject', comment: merged });
+                } else {
+                  const merged = [formatReviewComments(pendingQueued), verdict.comment?.trim() ?? ''].filter(Boolean).join('\n\n');
+                  resolve({ decision: 'stale', failures: verdict.failures, ...(merged ? { comment: merged } : {}) });
+                }
                 return;
               }
               resolve(verdict);
@@ -311,7 +317,7 @@ export class AcpConversations {
           this.lifecycle.submissionReady?.(folder, taskId, submission, candidate.runId);
           this.changed();
         }),
-      applied: () => {
+      applied: (submission) => {
         group.acceptedRunId = candidate.runId;
         // Accepting any candidate finishes the task and automatically stops all sibling candidate runs.
         for (const sibling of group.runs.values()) {
@@ -325,6 +331,7 @@ export class AcpConversations {
           void rm(sibling.editsFile, { force: true }).catch(() => undefined);
         }
         void rm(candidate.editsFile, { force: true }).catch(() => undefined);
+        this.lifecycle.editsApplied?.(folder, taskId, submission, candidate.runId);
         void store
           .markApplied(taskId)
           .catch(this.report)

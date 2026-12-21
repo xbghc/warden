@@ -11,6 +11,7 @@ import {
   EDIT_INSTRUCTIONS,
   EditSession,
   EditToolServer,
+  ReviewFileWatcher,
   TaskStore,
   acpErrorMessage,
   checkedOut,
@@ -19,6 +20,7 @@ import {
   fileEditStore,
   formatReviewComments,
   previewEdits,
+  previewSignature,
   readEditList,
   resolveAcpBinding,
   resolveInRoot,
@@ -178,6 +180,23 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
 
   const groups = new Map<string, RpcTaskGroup>();
   const deleting = new Set<string>();
+  const rpcPreviewSignatures = new Map<string, string>();
+  let reconcilingDisk = false;
+  let reconcileDiskQueued = false;
+  let triggerDiskReconcile = () => {};
+  const reviewWatcher = new ReviewFileWatcher(() => triggerDiskReconcile());
+
+  const syncRpcReviewWatcher = async () => {
+    if (closed) return;
+    const paths = new Set<string>();
+    for (const group of groups.values()) {
+      for (const run of group.runs.values()) {
+        if (!run.review) continue;
+        for (const record of run.review.submission.records) paths.add(record.path);
+      }
+    }
+    await reviewWatcher.sync(args.cwd, paths);
+  };
 
   const sendJson = (payload: Record<string, unknown>) => {
     if (closed) return;
@@ -263,6 +282,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       for (const task of tasks) {
         if (onBranch(task, branch)) flushQueuedForTask(task.id);
       }
+      reviewWatcher.poke();
     }
   };
 
@@ -315,10 +335,13 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     return { status: 'idle', statusLabel: 'Inactive' };
   };
 
-  const previewEditFile = async (editsFile: string): Promise<{ files: RpcFilePreview[]; notices: string[] }> => {
+  const previewEditFile = async (editsFile: string, submissionId?: string): Promise<{ files: RpcFilePreview[]; notices: string[] }> => {
     const list = await readEditList(editsFile).catch(() => undefined);
     if (!list || list.records.length === 0) return { files: [], notices: [] };
     const preview = await previewEdits(args.cwd, list);
+    if (submissionId && preview.failures.length === 0 && !rpcPreviewSignatures.has(submissionId)) {
+      rpcPreviewSignatures.set(submissionId, previewSignature(preview));
+    }
     const notices = preview.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`);
     const files: RpcFilePreview[] = preview.files.map((file) => ({
       path: file.path,
@@ -405,7 +428,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         const candidateCards: RpcCandidateSnapshot[] = await Promise.all(
           [...group.runs.values()].map(async (run): Promise<RpcCandidateSnapshot> => {
             const { status, statusLabel } = candidateStatus(run);
-            const preview = run.review ? await previewEditFile(run.editsFile) : { files: [], notices: [] };
+            const preview = run.review ? await previewEditFile(run.editsFile, run.review.submission.id) : { files: [], notices: [] };
             const summary =
               status === 'review'
                 ? run.review?.submission.summary
@@ -675,6 +698,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
             const clearReview = () => {
               if (candidate.review?.submission !== submission) return false;
               candidate.review = undefined;
+              void syncRpcReviewWatcher();
               scheduleBroadcast();
               return true;
             };
@@ -682,16 +706,23 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
               submission,
               decide: (verdict) => {
                 if (!clearReview()) return;
-                if (verdict.decision === 'reject' && candidate.queuedComments.length > 0) {
+                if ((verdict.decision === 'reject' || verdict.decision === 'stale') && candidate.queuedComments.length > 0) {
                   const batch = candidate.queuedComments.splice(0);
-                  const merged = [formatReviewComments(batch), verdict.comment.trim()].filter(Boolean).join('\n\n');
-                  resolve({ decision: 'reject', comment: merged });
+                  if (verdict.decision === 'reject') {
+                    const merged = [formatReviewComments(batch), verdict.comment.trim()].filter(Boolean).join('\n\n');
+                    resolve({ decision: 'reject', comment: merged });
+                  } else {
+                    const merged = [formatReviewComments(batch), verdict.comment?.trim() ?? ''].filter(Boolean).join('\n\n');
+                    resolve({ decision: 'stale', failures: verdict.failures, ...(merged ? { comment: merged } : {}) });
+                  }
                   return;
                 }
                 resolve(verdict);
               },
             };
             signal.addEventListener('abort', () => clearReview() && reject(new Error('The agent stopped waiting.')), { once: true });
+            void syncRpcReviewWatcher();
+            reviewWatcher.poke();
             scheduleBroadcast();
           }),
         applied: (submission) => {
@@ -718,6 +749,8 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
             .catch(() => undefined)
             .then(() => {
               resolver?.({ applied: true, files: writtenFiles });
+              void syncRpcReviewWatcher();
+              reviewWatcher.poke();
               scheduleBroadcast();
             });
         },
@@ -867,9 +900,88 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     }
   };
 
+  triggerDiskReconcile = () => {
+    void (async () => {
+      if (closed) return;
+      if (reconcilingDisk) {
+        reconcileDiskQueued = true;
+        return;
+      }
+      reconcilingDisk = true;
+      try {
+        await observeBranch();
+        const activeBranch = branch;
+        const { tasks } = await store.load().catch(() => ({ tasks: [] as Task[] }));
+        const tasksById = new Map(tasks.map((task) => [task.id, task]));
+        const liveIds = new Set<string>();
+        for (const group of groups.values()) {
+          for (const run of group.runs.values()) {
+            if (run.review) liveIds.add(run.review.submission.id);
+          }
+        }
+        for (const subId of rpcPreviewSignatures.keys()) {
+          if (!liveIds.has(subId)) rpcPreviewSignatures.delete(subId);
+        }
+        await syncRpcReviewWatcher();
+
+        let shouldBroadcast = false;
+        for (const group of groups.values()) {
+          if (closed || deleting.has(group.taskId) || group.acceptedRunId) continue;
+          const task = tasksById.get(group.taskId);
+          if (task?.status !== 'open' || !onBranch(task, activeBranch)) continue;
+
+          for (const run of group.runs.values()) {
+            if (!run.review || closed) continue;
+            const subId = run.review.submission.id;
+            const list = await readEditList(run.editsFile).catch(() => undefined);
+            if (!list || list.records.length === 0) continue;
+            const preview = await previewEdits(args.cwd, list);
+
+            const headAfter = await checkedOut(args.cwd);
+            if (headAfter.branch !== activeBranch || !onBranch(task, headAfter.branch)) {
+              await observeBranch();
+              continue;
+            }
+            if (!run.review || run.review.submission.id !== subId) continue;
+
+            if (preview.failures.length > 0) {
+              rpcPreviewSignatures.delete(subId);
+              log.write('info', 'rpc.review.auto_repropose.conflict', {
+                task: task.id,
+                run: run.runId,
+                submission: subId,
+                failed: preview.failures.map((row) => row.id).join(','),
+              });
+              run.review.decide({ decision: 'stale', failures: preview.failures });
+              shouldBroadcast = true;
+              continue;
+            }
+
+            const sig = previewSignature(preview);
+            const prevSig = rpcPreviewSignatures.get(subId);
+            rpcPreviewSignatures.set(subId, sig);
+            if (prevSig !== undefined && prevSig !== sig) {
+              shouldBroadcast = true;
+            }
+          }
+        }
+        if (shouldBroadcast && !closed) scheduleBroadcast();
+      } catch (error) {
+        log.write('warn', 'rpc.review.disk_reconcile.failed', { message: acpErrorMessage(error) });
+      } finally {
+        reconcilingDisk = false;
+        if (reconcileDiskQueued && !closed) {
+          reconcileDiskQueued = false;
+          reviewWatcher.poke();
+        }
+      }
+    })();
+  };
+
   const shutdownAll = async () => {
     if (closed) return;
     closed = true;
+    reviewWatcher.close();
     if (broadcastTimer) clearTimeout(broadcastTimer);
     headWatcher?.watcher.close();
     headWatcher = undefined;
@@ -1166,6 +1278,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         await observeBranch();
         await store.setBranch(taskId, branch);
         flushQueuedForTask(taskId);
+        reviewWatcher.poke();
         scheduleBroadcast();
         return { branch };
       }
