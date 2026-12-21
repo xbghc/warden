@@ -87,5 +87,7 @@ try {
   if (testFailure) throw testFailure;
   if (!rendererLogs) throw new Error('Renderer logs were not available for native tree verification');
 } finally {
-  await rm(directory, { recursive: true, force: true });
+  await rm(directory, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 }).catch((error) => {
+    if (error?.code !== 'EBUSY' && error?.code !== 'EPERM' && error?.code !== 'ENOTEMPTY') throw error;
+  });
 }
