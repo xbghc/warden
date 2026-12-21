@@ -25,6 +25,9 @@ export class Sidebar implements vscode.WebviewViewProvider, vscode.Disposable {
   private ready = false;
   private signature?: string;
   private generation = 0;
+  private composerDraftValue = '';
+  private pendingPrefill?: string;
+  private pendingFocus = false;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -78,18 +81,46 @@ export class Sidebar implements vscode.WebviewViewProvider, vscode.Disposable {
       this.ready = true;
       this.signature = undefined;
       await this.refresh();
+      this.flushPendingComposer();
       return;
     }
     await this.onAction(action);
   }
 
   post(message: WorkbenchHostMessage) {
+    if (message.type === 'task-created') this.composerDraftValue = '';
     if (this.view && this.ready) void this.view.webview.postMessage(message);
   }
 
   async focusComposer() {
+    this.pendingFocus = true;
     await vscode.commands.executeCommand('warden.task.focus');
-    this.post({ type: 'focus-composer' });
+    this.flushPendingComposer();
+  }
+
+  async prefillComposer(prompt: string) {
+    this.composerDraftValue = prompt;
+    this.pendingPrefill = prompt;
+    this.pendingFocus = false;
+    await vscode.commands.executeCommand('warden.task.focus');
+    this.flushPendingComposer();
+  }
+
+  get composerDraft(): string {
+    return this.composerDraftValue;
+  }
+
+  private flushPendingComposer() {
+    if (!this.view || !this.ready) return;
+    if (this.pendingPrefill !== undefined) {
+      const prompt = this.pendingPrefill;
+      this.pendingPrefill = undefined;
+      this.pendingFocus = false;
+      void this.view.webview.postMessage({ type: 'prefill-composer', prompt } satisfies WorkbenchHostMessage);
+    } else if (this.pendingFocus) {
+      this.pendingFocus = false;
+      void this.view.webview.postMessage({ type: 'focus-composer' } satisfies WorkbenchHostMessage);
+    }
   }
 
   private syncBadge(state: WorkbenchState) {

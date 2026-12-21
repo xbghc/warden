@@ -103,14 +103,15 @@ setupButton.type = 'button';
 setupButton.addEventListener('click', () => post({ type: 'configure-acp' }));
 setupCard.append(setupText, setupButton);
 
-// Ready view: compact top composer (with Option A Multi-Run icon toggle) + segmented status tabs + filtered panel
+// Ready view: compact top composer (two discrete heights, far-right scrollbar, constant-size Multi-Run pill) + segmented status tabs + filtered panel
 const composerCard = el('div', 'composer-card hidden');
 const composerInput = el('textarea', 'composer-input');
 composerInput.rows = 1;
 composerInput.setAttribute('aria-label', 'New task description');
+const composerActions = el('div', 'composer-actions');
 const composerMultiRun = el('button', 'composer-multirun');
 composerMultiRun.type = 'button';
-const composerMultiRunCount = el('span', 'composer-multirun__count hidden');
+const composerMultiRunCount = el('span', 'composer-multirun__count', 'N×');
 composerMultiRun.append(iconSpan('layers'), composerMultiRunCount);
 composerMultiRun.addEventListener('click', () => post({ type: 'toggle-multi-run' }));
 const composerSend = el('button', 'composer-send');
@@ -118,7 +119,8 @@ composerSend.type = 'button';
 composerSend.title = 'Start Task (Enter)';
 composerSend.setAttribute('aria-label', 'Start Task');
 composerSend.append(iconSpan('send'));
-composerCard.append(composerInput, composerMultiRun, composerSend);
+composerActions.append(composerMultiRun, composerSend);
+composerCard.append(composerInput, composerActions);
 
 const tabStrip = el('div', 'tab-strip hidden');
 tabStrip.setAttribute('role', 'tablist');
@@ -176,10 +178,31 @@ function syncComposerControls() {
   composerSend.disabled = !!pendingCreateId || !composerInput.value.trim();
 }
 
-function resizeComposer() {
-  composerInput.style.height = 'auto';
-  composerInput.style.height = `${Math.min(composerInput.scrollHeight, 128)}px`;
+function syncComposerLayout() {
+  const value = composerInput.value;
+  let multiline = value.includes('\n');
+  if (!multiline && value.length > 0 && !composerCard.classList.contains('hidden')) {
+    const savedScrollTop = composerInput.scrollTop;
+    composerCard.classList.remove('composer-card--multiline');
+    const singleLineHeight = composerInput.clientHeight || 24;
+    multiline = composerInput.scrollHeight > singleLineHeight + 4;
+    composerCard.classList.toggle('composer-card--multiline', multiline);
+    if (multiline) composerInput.scrollTop = savedScrollTop;
+  } else {
+    composerCard.classList.toggle('composer-card--multiline', multiline);
+  }
   syncComposerControls();
+}
+
+let lastComposerWidth = 0;
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver((entries) => {
+    const width = Math.round(entries[0]?.contentRect.width ?? 0);
+    if (width > 0 && width !== lastComposerWidth) {
+      lastComposerWidth = width;
+      syncComposerLayout();
+    }
+  }).observe(composerCard);
 }
 
 function submitComposer() {
@@ -191,7 +214,7 @@ function submitComposer() {
   post({ type: 'create-task', requestId, prompt });
 }
 
-composerInput.addEventListener('input', resizeComposer);
+composerInput.addEventListener('input', syncComposerLayout);
 composerInput.addEventListener('keydown', (event) => {
   if (event.isComposing) return;
   if (event.key === 'Enter' && (!event.shiftKey || event.metaKey || event.ctrlKey)) {
@@ -635,17 +658,14 @@ function render() {
   composerInput.placeholder = state.branch ? `New task on ${state.branch}…` : 'New task…';
   const configuredCount = state.multiRunCount ?? 0;
   const multiOn = Boolean(state.multiRunEnabled && configuredCount > 0);
+  composerMultiRunCount.textContent = configuredCount > 0 ? `${configuredCount}×` : 'N×';
   composerMultiRun.classList.toggle('composer-multirun--on', multiOn);
   composerMultiRun.setAttribute('aria-pressed', String(multiOn));
   if (multiOn) {
-    composerMultiRunCount.textContent = `${configuredCount}×`;
-    composerMultiRunCount.classList.remove('hidden');
     const label = `Multi-Run ON (${configuredCount} parallel candidates) — click for single agent`;
     composerMultiRun.title = label;
     composerMultiRun.setAttribute('aria-label', label);
   } else {
-    composerMultiRunCount.textContent = '';
-    composerMultiRunCount.classList.add('hidden');
     const label =
       configuredCount > 0
         ? `Enable Multi-Run (${configuredCount} configured candidates)`
@@ -653,7 +673,7 @@ function render() {
     composerMultiRun.title = label;
     composerMultiRun.setAttribute('aria-label', label);
   }
-  syncComposerControls();
+  syncComposerLayout();
 
   const counts = computeWorkbenchTabCounts(state);
   for (const spec of TABS) {
@@ -745,7 +765,7 @@ window.addEventListener('message', (event: MessageEvent<WorkbenchHostMessage>) =
   } else if (message.type === 'task-created' && message.requestId === pendingCreateId) {
     pendingCreateId = undefined;
     composerInput.value = '';
-    resizeComposer();
+    syncComposerLayout();
     if (activeTab !== 'active') {
       activeTab = 'active';
       render();
@@ -755,6 +775,16 @@ window.addEventListener('message', (event: MessageEvent<WorkbenchHostMessage>) =
     syncComposerControls();
   } else if (message.type === 'focus-composer') {
     composerInput.focus();
+  } else if (message.type === 'prefill-composer') {
+    composerInput.value = message.prompt;
+    if (activeTab !== 'active') {
+      activeTab = 'active';
+      render();
+    }
+    syncComposerLayout();
+    composerInput.focus();
+    composerInput.setSelectionRange(composerInput.value.length, composerInput.value.length);
+    composerInput.scrollTop = composerInput.scrollHeight;
   }
 });
 

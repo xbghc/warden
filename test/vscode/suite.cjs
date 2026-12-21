@@ -270,7 +270,7 @@ exports.run = async () => {
   );
   assert.equal(await read(readme), 'Proposed\n', 'deleting a task leaves the user files alone');
 
-  console.log('Checking that clicking Implement with Warden on a TODO starts execution immediately');
+  console.log('Checking that clicking Implement with Warden on a TODO pre-fills the sidebar composer instead of starting immediately');
   const source = path.join(fixture.root, 'greet.js');
   await fs.writeFile(source, 'const TODO = 1;\n// TODO: greet by name\n');
   const document = await vscode.workspace.openTextDocument(source);
@@ -283,9 +283,16 @@ exports.run = async () => {
     'only the comment gets the action',
   );
   await vscode.commands.executeCommand(lenses[0].command.command, ...lenses[0].command.arguments);
+  assert.equal(workbench.tasks.length, 1, 'clicking Implement with Warden pre-fills the composer without starting a task automatically');
+  assert.equal(
+    workbench.sidebar.composerDraft,
+    'Propose edits that implement the TODO comment at greet.js:2 and remove the comment:\n\n// TODO: greet by name',
+  );
+  await sendViewAction({ type: 'create-task', requestId: 'req-todo', prompt: workbench.sidebar.composerDraft });
+  assert.equal(workbench.sidebar.composerDraft, '', 'submitting the composer clears the stored composer draft');
   const todoTask = workbench.tasks.at(-1);
   assert.equal(todoTask.title, 'greet by name');
-  await eventually(() => workbench.state().reviewing.includes(todoTask.id), 'the TODO task to submit edits automatically');
+  await eventually(() => workbench.state().reviewing.includes(todoTask.id), 'the submitted TODO task to reach review');
   assert.equal(await read(source), 'const TODO = 1;\n// TODO: greet by name\n', 'submitting changes no file before acceptance');
   await sendViewAction({ type: 'accept-edits', taskId: todoTask.id });
   await eventually(() => workbench.tasks.find((row) => row.id === todoTask.id)?.status === 'applied', 'the TODO task to apply');
@@ -294,6 +301,7 @@ exports.run = async () => {
   await eventually(() => vscode.workspace.openTextDocument(source).then((row) => row.getText() === 'const TODO = 1;\n'), 'the reloaded file');
   await vscode.commands.executeCommand(lenses[0].command.command, ...lenses[0].command.arguments);
   assert.equal(workbench.tasks.length, 2, 'a stale lens creates nothing');
+  assert.equal(workbench.sidebar.composerDraft, '', 'a stale lens leaves the composer untouched');
   assert.match(workbench.state().errors[0]?.message ?? '', /no TODO on this line/);
 
   console.log('Checking that tasks follow the checked-out branch');
@@ -415,46 +423,36 @@ exports.run = async () => {
   await sendViewAction({ type: 'toggle-multi-run' });
   assert.equal((await model()).multiRunEnabled, false);
 
-  console.log('Checking direct Multi-Run CodeLens on TODO comments regardless of sidebar composer toggle state');
+  console.log('Checking TODO prefill into the sidebar composer followed by toggling Multi-Run ON and submitting');
   await fs.writeFile(source, 'const TODO = 1;\n// TODO: greet by name\n');
   await eventually(
     () => vscode.workspace.openTextDocument(source).then((row) => row.getText() === 'const TODO = 1;\n// TODO: greet by name\n'),
     'the restored TODO file',
   );
   const todoDoc = await vscode.workspace.openTextDocument(source);
-  const offLenses = (await vscode.commands.executeCommand('vscode.executeCodeLensProvider', todoDoc.uri)).filter((lens) =>
+  const singleLenses = (await vscode.commands.executeCommand('vscode.executeCodeLensProvider', todoDoc.uri)).filter((lens) =>
     lens.command?.command?.startsWith('warden.implementTodo'),
   );
   assert.deepEqual(
-    offLenses.map((lens) => [lens.command.command, lens.command.title]),
-    [
-      ['warden.implementTodo', 'Implement with Warden'],
-      ['warden.implementTodoMulti', 'Multi-Run (3×)'],
-    ],
-    'configured multiRunAgents offers a direct Multi-Run (N×) CodeLens beside Implement with Warden',
+    singleLenses.map((lens) => [lens.command.command, lens.command.title]),
+    [['warden.implementTodo', 'Implement with Warden']],
+    'TODO comments keep a single Implement with Warden CodeLens that pre-fills the composer',
   );
 
-  await sendViewAction({ type: 'toggle-multi-run' });
-  const onLenses = (await vscode.commands.executeCommand('vscode.executeCodeLensProvider', todoDoc.uri)).filter((lens) =>
-    lens.command?.command?.startsWith('warden.implementTodo'),
+  await vscode.commands.executeCommand(singleLenses[0].command.command, ...singleLenses[0].command.arguments);
+  assert.equal(
+    workbench.sidebar.composerDraft,
+    'Propose edits that implement the TODO comment at greet.js:2 and remove the comment:\n\n// TODO: greet by name',
   );
-  assert.deepEqual(
-    onLenses.map((lens) => [lens.command.command, lens.command.title]),
-    [
-      ['warden.implementTodo', 'Implement with Warden (3×)'],
-      ['warden.implementTodo', 'Single Run'],
-    ],
-    'toggling Multi-Run ON updates the primary TODO CodeLens label live and offers Single Run',
-  );
-
   await sendViewAction({ type: 'toggle-multi-run' });
-  assert.equal((await model()).multiRunEnabled, false);
-  await vscode.commands.executeCommand(offLenses[1].command.command, ...offLenses[1].command.arguments);
+  assert.equal((await model()).multiRunEnabled, true);
+  await sendViewAction({ type: 'create-task', requestId: 'req-todo-multi', prompt: workbench.sidebar.composerDraft });
   const multiTodoTask = workbench.tasks.at(-1);
+  assert.equal(multiTodoTask.title, 'greet by name');
   await eventually(async () => {
     const card = (await model()).cards.find((row) => row.id === multiTodoTask.id);
     return card?.candidates?.length === 3 && card.candidates[0]?.status === 'review' && card.candidates[1]?.status === 'review';
-  }, 'clicking Multi-Run (3×) on a TODO to launch all 3 candidate agents even while the composer toggle is OFF');
+  }, 'submitting the pre-filled TODO prompt with Multi-Run ON to launch all 3 candidate agents');
 
   await sendViewAction({ type: 'accept-edits', taskId: multiTodoTask.id, runId: 'run-1' });
   await eventually(() => workbench.tasks.find((row) => row.id === multiTodoTask.id)?.status === 'applied', 'the Multi-Run TODO task to apply');

@@ -18,11 +18,13 @@ code --install-extension packages/vscode/warden-<version>.vsix
 The Warden sidebar (`warden.task`) renders structured task cards styled with VS Code's theme
 tokens. It shows no connection state and no settings once an agent is available.
 
-An inline composer card sits at the top (`New task on <branch>…`): **Enter** (**Ctrl+Enter** /
-**Cmd+Enter**) saves the task and starts its agent run immediately, and **Shift+Enter** adds a
-new line. Beside the send button sits the **Multi-Run** icon toggle (**Warden: Toggle Multi-Run** in
-the Command Palette): when toggled on (`N×`), creating a task from the composer, **Warden: New
-Task** or **Implement with Warden** launches all candidate slots configured in
+An inline composer card sits at the top (`New task on <branch>…`) with two discrete heights
+(single-line and multi-line, placing the vertical scrollbar flush against the right edge of the
+box): **Enter** (**Ctrl+Enter** / **Cmd+Enter**) saves the task and starts its agent run
+immediately, and **Shift+Enter** adds a new line. Beside the send button sits the fixed-width
+**Multi-Run (`N×`)** toggle (**Warden: Toggle Multi-Run** in the Command Palette): it keeps its
+`N×` label whether Multi-Run is off or on so toggling never shifts the layout, and when lit (`N×`),
+creating a task from the composer or **Warden: New Task** launches all candidate slots configured in
 `warden.multiRunAgents` in parallel inside a single task card. Clicking the toggle before
 `warden.multiRunAgents` is configured opens that setting in User settings.
 With a task card focused, **Alt+Up** and **Alt+Down** reorder tasks; order has no other meaning.
@@ -118,15 +120,12 @@ Warden reads the branch from the repository's `HEAD` file and runs no Git comman
 ### TODO comments
 
 While an agent is available, each `TODO` or `FIXME` comment in a file of the user's folder carries an
-**Implement with Warden** CodeLens. When `warden.multiRunAgents` is configured, a second
-**Multi-Run (`N×`)** CodeLens appears right beside it (or **Implement with Warden (`N×`) | Single
-Run** while the composer's Multi-Run toggle is on), so you can launch parallel candidate
-implementations directly from the comment without opening the sidebar first. It creates a task
-titled with the comment's words and immediately starts the agent run(s) instructing each agent to
-implement that comment and remove it. The marker must follow a comment opener (`//`, `#`, `/*`, `*`,
-`<!--`, `--`, `;`, `%`) and be upper case. Files over 500,000 characters get no CodeLens.
-**Warden: Implement TODO with Warden** and **Warden: Implement TODO with Multi-Run** do the same
-for the line under the cursor.
+**Implement with Warden** CodeLens. Clicking it focuses the Warden sidebar and pre-fills the task
+composer with instructions to implement that comment and remove it, so you can edit or add context,
+toggle **Multi-Run (`N×`)** if needed, and press **Enter** to start. The marker must follow a
+comment opener (`//`, `#`, `/*`, `*`, `<!--`, `--`, `;`, `%`) and be upper case. Files over 500,000
+characters get no CodeLens. **Warden: Implement TODO with Warden** does the same for the line under
+the cursor.
 
 ## Review
 

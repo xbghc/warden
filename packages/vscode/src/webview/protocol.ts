@@ -93,7 +93,8 @@ export type WorkbenchHostMessage =
   | { type: 'state'; state: WorkbenchViewModel }
   | { type: 'task-created'; requestId: string }
   | { type: 'task-create-failed'; requestId: string }
-  | { type: 'focus-composer' };
+  | { type: 'focus-composer' }
+  | { type: 'prefill-composer'; prompt: string };
 
 export type WorkbenchClientMessage =
   | { type: 'ready' }

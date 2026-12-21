@@ -18,7 +18,7 @@ import {
   resolveMultiRunLabels,
 } from '@warden/engine';
 import type { MultiRunSlot, PerformanceSpan } from '@warden/engine';
-import { DiagnosticLog, findTodos } from '@warden/shared';
+import { DiagnosticLog, deriveTaskTitle, findTodos, formatTodoPrompt } from '@warden/shared';
 import type { Task } from '@warden/shared';
 import { AcpConversations } from './acp/conversations.js';
 import type { CandidateRunSnapshot, TaskCandidateSpec } from './acp/conversations.js';
@@ -60,14 +60,7 @@ export class Workbench {
   private readonly conversations: AcpConversations;
   private readonly agentSetup: AcpAgentSetup;
   private readonly sidebar: Sidebar;
-  private readonly todos = new TodoLens(() => {
-    const multiRunCount = this.configuredMultiRunSlots().length;
-    return {
-      available: this.ready && !!this.store,
-      multiRunEnabled: this.multiRunPreference && multiRunCount > 0,
-      multiRunCount,
-    };
-  });
+  private readonly todos = new TodoLens(() => this.ready && !!this.store);
   private readonly extensionUri: vscode.Uri;
   private readonly workspaceState: vscode.Memento;
   private readonly errors = new Map<string, WorkbenchError>();
@@ -188,12 +181,7 @@ export class Workbench {
       cancelAgentCheck: () => this.agentSetup.disconnect(),
     };
     context.subscriptions.push(
-      vscode.commands.registerCommand('warden.implementTodo', (uri?: vscode.Uri, line?: number, forceMulti?: boolean) =>
-        this.run('tasks', () => this.implementTodo(uri, line, forceMulti)),
-      ),
-      vscode.commands.registerCommand('warden.implementTodoMulti', (uri?: vscode.Uri, line?: number) =>
-        this.run('tasks', () => this.implementTodo(uri, line, true)),
-      ),
+      vscode.commands.registerCommand('warden.implementTodo', (uri?: vscode.Uri, line?: number) => this.run('tasks', () => this.implementTodo(uri, line))),
       vscode.commands.registerCommand('warden.submitDiffComment', (reply?: vscode.CommentReply) =>
         this.run('tasks', async () => {
           if (!this.ready) {
@@ -581,17 +569,10 @@ export class Workbench {
     this.render();
   }
 
-  private buildMultiRunSpecs(prompt: string, forceMulti?: boolean): TaskCandidateSpec[] | undefined {
-    const useMulti = forceMulti ?? this.multiRunPreference;
-    if (!useMulti) return undefined;
+  private buildMultiRunSpecs(prompt: string): TaskCandidateSpec[] | undefined {
+    if (!this.multiRunPreference) return undefined;
     const slots = readMultiRunAgents();
-    if (slots.length === 0) {
-      if (forceMulti) {
-        void vscode.commands.executeCommand('workbench.action.openSettings', 'warden.multiRunAgents');
-        throw new Error('Configure warden.multiRunAgents in User settings to run multiple candidate agents on a TODO.');
-      }
-      return undefined;
-    }
+    if (slots.length === 0) return undefined;
     const profiles = slots.some((slot) => slot.agent !== 'anthropic') ? readAcpProfiles() : [];
     const profileMap = new Map(profiles.map((profile) => [profile.id, profile]));
     const labels = resolveMultiRunLabels(slots);
@@ -630,7 +611,7 @@ export class Workbench {
     if (!prompt) return undefined;
     const store = this.requireStore();
     const specs = this.buildMultiRunSpecs(prompt);
-    const title = prompt.replace(/\s+/g, ' ').slice(0, 200);
+    const title = deriveTaskTitle(prompt);
     const allAnthropic = specs?.length && specs.every((spec) => spec.target.kind === 'anthropic');
     const agent = allAnthropic
       ? { kind: 'anthropic' as const, model: (specs![0]!.target as { kind: 'anthropic'; model: string }).model }
@@ -653,8 +634,8 @@ export class Workbench {
     await this.startTaskFromPrompt(input);
   }
 
-  /** A TODO becomes a task and starts running immediately against that comment. */
-  private async implementTodo(uri?: vscode.Uri, line?: number, forceMulti?: boolean) {
+  /** Clicking Implement with Warden focuses the sidebar composer and pre-fills the TODO prompt. */
+  private async implementTodo(uri?: vscode.Uri, line?: number) {
     const store = this.requireStore();
     if (!this.ready) return this.configureAgents();
     const editor = vscode.window.activeTextEditor;
@@ -668,23 +649,15 @@ export class Workbench {
     if (!todo) throw new Error('There is no TODO on this line any more.');
     const relative = path.relative(store.folder, target.fsPath).split(path.sep).join('/');
     if (relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('This file is outside the folder Warden works in.');
-    const title = (todo.text || `${todo.marker} in ${relative}`).slice(0, 120);
-    const prompt = `Propose edits that implement the ${todo.marker} comment at ${relative}:${todo.line + 1} and remove the comment:\n\n${document.lineAt(todo.line).text.trim()}${document.isDirty ? '\n\n(The file has unsaved changes; read the saved file.)' : ''}`;
-    const specs = this.buildMultiRunSpecs(prompt, forceMulti);
-    const allAnthropic = specs?.length && specs.every((spec) => spec.target.kind === 'anthropic');
-    const agent = allAnthropic
-      ? { kind: 'anthropic' as const, model: (specs![0]!.target as { kind: 'anthropic'; model: string }).model }
-      : !specs && this.channel === 'anthropic'
-        ? { kind: 'anthropic' as const, model: this.model }
-        : { kind: 'acp' as const };
-    const task = await store.create({
-      title,
-      agent,
-      branch: (await checkedOut(store.folder)).branch,
+    const prompt = formatTodoPrompt({
+      marker: todo.marker,
+      relativePath: relative,
+      line: todo.line,
+      lineText: document.lineAt(todo.line).text,
+      dirty: document.isDirty,
     });
-    this.log.write('info', 'todo.task.created', { task: task.id, path: relative, line: todo.line + 1, unsaved: document.isDirty, multi: Boolean(specs) });
-    await this.refresh();
-    void this.conversations.start(store.folder, task.id, prompt, specs).catch(() => {});
+    this.log.write('info', 'todo.composer.prefilled', { path: relative, line: todo.line + 1, unsaved: document.isDirty });
+    await this.sidebar.prefillComposer(prompt);
   }
 
   private async stopTask(target?: TaskTarget, runId?: string) {

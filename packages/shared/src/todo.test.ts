@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { findTodos } from './todo.js';
+import { deriveTaskTitle, findTodos, formatTodoPrompt } from './todo.js';
 
 describe('findTodos', () => {
   it('finds markers behind the comment openers of common languages', () => {
@@ -28,5 +28,31 @@ describe('findTodos', () => {
   it('ignores identifiers, strings and lower-case mentions', () => {
     const text = ['const TODO = 1;', 'label("TODO: later")', '// todo: not a marker', '// TODOS are listed elsewhere', 'a - TODO'].join('\n');
     expect(findTodos(text)).toEqual([]);
+  });
+});
+
+describe('formatTodoPrompt and deriveTaskTitle', () => {
+  it('formats clean and dirty TODO prompts and derives concise card titles when submitted from the composer', () => {
+    const clean = formatTodoPrompt({
+      marker: 'TODO',
+      relativePath: 'src/greet.ts',
+      line: 4,
+      lineText: '  // TODO: greet by name  ',
+    });
+    expect(clean).toBe('Propose edits that implement the TODO comment at src/greet.ts:5 and remove the comment:\n\n// TODO: greet by name');
+    expect(deriveTaskTitle(clean)).toBe('greet by name');
+    expect(deriveTaskTitle(`${clean}\n\nKeep the function pure.`)).toBe('greet by name');
+
+    const bare = formatTodoPrompt({
+      marker: 'FIXME',
+      relativePath: 'src/index.ts',
+      line: 0,
+      lineText: '// FIXME',
+      dirty: true,
+    });
+    expect(bare).toContain('(The file has unsaved changes; read the saved file.)');
+    expect(deriveTaskTitle(bare)).toBe('FIXME in src/index.ts');
+
+    expect(deriveTaskTitle('  Refactor   retry\nbackoff  ')).toBe('Refactor retry backoff');
   });
 });

@@ -29,12 +29,12 @@ is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/
 
 ## The loop
 
-1. **Start a task.** Enter what should change in the sidebar composer (or run **New Task**), or
-   click **Implement with Warden** on a `TODO` or `FIXME` comment. Nothing is copied or branched,
-   and the agent begins working immediately in its own card. Toggle the **Multi-Run** icon in the
-   composer to run all candidate entries configured in `warden.multiRunAgents` in parallel inside a
-   single task card. Use **Stop** on a running card to stop it; if a run finishes without calling
-   `submit`, delete the card and create a clearer task.
+1. **Start a task.** Enter what should change in the sidebar composer (or click **Implement with
+   Warden** on a `TODO` or `FIXME` comment to pre-fill the composer) and press **Enter**. Nothing is
+   copied or branched, and the agent begins working immediately in its own card. Toggle the
+   **Multi-Run (`N×`)** button in the composer to run all candidate entries configured in
+   `warden.multiRunAgents` in parallel inside a single task card. Use **Stop** on a running card to
+   stop it; if a run finishes without calling `submit`, delete the card and create a clearer task.
 2. **Review.** When an agent submits, the card shows **Ready for Review** (with candidate tabs when
    Multi-Run is enabled) alongside the summary and changed files. Selecting a file opens a native
    diff of your current file against that candidate's proposed content.

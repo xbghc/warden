@@ -157,12 +157,6 @@
         "category": "Warden"
       },
       {
-        "command": "warden.implementTodoMulti",
-        "title": "Implement TODO with Multi-Run",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
-      },
-      {
         "command": "warden.moveTaskToBranch",
         "title": "Move Task to Current Branch",
         "category": "Warden",

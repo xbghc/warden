@@ -19,13 +19,13 @@ an autonomous coding agent: it runs no command and writes nothing on its own.
 
 ## The loop
 
-1. **Create and start a task.** Creating a task (from the sidebar composer, **New Task**, or
-   **Implement with Warden** on a `TODO` or `FIXME` comment) records the checked-out branch and
-   starts the agent immediately — or, when **Multi-Run** is toggled on (`--multi` in the CLI),
-   starts all candidate slots configured in `warden.multiRunAgents` in parallel inside that single
-   task. There is no chat panel. The task gets no directory, clone or branch of its own. Every
-   candidate reads, and accepting writes, the checked-out files; see
-   [Branches](vscode.md#branches).
+1. **Create and start a task.** Creating a task from the sidebar composer or **New Task** (clicking
+   **Implement with Warden** on a `TODO` or `FIXME` comment pre-fills the sidebar composer first)
+   records the checked-out branch and starts the agent immediately — or, when **Multi-Run (`N×`)**
+   is toggled on (`--multi` in the CLI), starts all candidate slots configured in
+   `warden.multiRunAgents` in parallel inside that single task. There is no chat panel. The task
+   gets no directory, clone or branch of its own. Every candidate reads, and accepting writes, the
+   checked-out files; see [Branches](vscode.md#branches).
 2. **Propose.** Each running agent reads the user's folder as it is, including saved edits the user
    makes meanwhile. It adds edits to its own isolated edit list; each edit is written against the
    user's file, never against another edit. While an agent runs, **Stop** on the card stops it. See
