@@ -1,11 +1,43 @@
 import { watch, type FSWatcher } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import path from 'node:path';
-import type { EditPreview } from './preview.js';
+import type { EditList } from '@warden/shared';
+import { previewEdits, type EditPreview } from './preview.js';
 import { resolveInRoot } from './session.js';
 
 export function previewSignature(preview: EditPreview): string {
   return preview.files.map((file) => `${file.path}\0${file.original ?? ''}\0${file.proposed ?? ''}`).join('\x1e');
+}
+
+function failureFingerprint(preview: EditPreview): string {
+  const filesPart = preview.files.map((file) => `${file.path}:${file.original?.length ?? -1}`).join('|');
+  const failsPart = preview.failures.map((item) => `${item.id}:${item.reason}`).join('|');
+  return `${filesPart}#${failsPart}`;
+}
+
+/**
+ * Preview an edit list during background disk-watcher reconciliation. In-place saves (`O_TRUNC`
+ * followed by `write`) briefly expose an empty or partial file to concurrent readers; when a
+ * background check observes unmatched edits, wait for the failure state on disk to settle across
+ * consecutive reads so non-conflicting saves never trigger a false conflict re-proposal.
+ */
+export async function previewEditsSettled(root: string, list: EditList, settleMs = 60): Promise<EditPreview> {
+  let current = await previewEdits(root, list);
+  if (current.failures.length === 0 || settleMs <= 0) return current;
+  let stableCount = 0;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, settleMs));
+    const next = await previewEdits(root, list);
+    if (next.failures.length === 0) return next;
+    if (failureFingerprint(next) === failureFingerprint(current)) {
+      stableCount += 1;
+      if (stableCount >= 2) return next;
+    } else {
+      stableCount = 0;
+    }
+    current = next;
+  }
+  return current;
 }
 
 /**

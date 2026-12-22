@@ -15,6 +15,7 @@ import {
   checkedOut,
   composeSlotPrompt,
   previewEdits,
+  previewEditsSettled,
   previewSignature,
   readEditList,
   resolveMultiRunLabels,
@@ -861,7 +862,7 @@ export class Workbench {
 
         const list = await readEditList(review.editsFile).catch(() => undefined);
         if (!list || list.records.length === 0) continue;
-        const preview = await previewEdits(folder, list);
+        const preview = await previewEditsSettled(folder, list);
 
         // Re-check checked-out branch after async reads so an in-progress git checkout never triggers false re-proposal.
         const headAfter = await checkedOut(folder);

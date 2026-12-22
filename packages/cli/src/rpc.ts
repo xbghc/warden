@@ -20,6 +20,7 @@ import {
   fileEditStore,
   formatReviewComments,
   previewEdits,
+  previewEditsSettled,
   previewSignature,
   readEditList,
   resolveAcpBinding,
@@ -935,7 +936,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
             const subId = run.review.submission.id;
             const list = await readEditList(run.editsFile).catch(() => undefined);
             if (!list || list.records.length === 0) continue;
-            const preview = await previewEdits(args.cwd, list);
+            const preview = await previewEditsSettled(args.cwd, list);
 
             const headAfter = await checkedOut(args.cwd);
             if (headAfter.branch !== activeBranch || !onBranch(task, headAfter.branch)) {

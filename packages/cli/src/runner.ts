@@ -17,6 +17,7 @@ import {
   composeSlotPrompt,
   fileEditStore,
   previewEdits,
+  previewEditsSettled,
   resolveAcpBinding,
   resolveInRoot,
   resolveMultiRunLabels,
@@ -417,7 +418,7 @@ async function runMultiTaskPrompt(
           for (let i = queue.length - 1; i >= 0; i--) {
             const entry = queue[i]!;
             if (entry.signal.aborted) continue;
-            const latest = await previewEdits(args.cwd, entry.slot.edits!.snapshot().list).catch(() => undefined);
+            const latest = await previewEditsSettled(args.cwd, entry.slot.edits!.snapshot().list).catch(() => undefined);
             if (!latest || latest.failures.length === 0) continue;
             const after = await checkedOut(args.cwd);
             if (task.branch !== null && after.branch !== task.branch) return;
@@ -433,7 +434,7 @@ async function runMultiTaskPrompt(
 
         const currentPrompt = activeMultiPrompt;
         if (currentPrompt && !currentPrompt.item.signal.aborted && !currentPrompt.abort.signal.aborted) {
-          const latest = await previewEdits(args.cwd, currentPrompt.item.slot.edits!.snapshot().list).catch(() => undefined);
+          const latest = await previewEditsSettled(args.cwd, currentPrompt.item.slot.edits!.snapshot().list).catch(() => undefined);
           if (latest && latest.failures.length > 0) {
             const after = await checkedOut(args.cwd);
             if (task.branch === null || after.branch === task.branch) {
@@ -869,7 +870,7 @@ async function runTaskPrompt(
           try {
             const now = await checkedOut(args.cwd);
             if (task.branch !== null && now.branch !== task.branch) return;
-            const latest = await previewEdits(args.cwd, edits.snapshot().list).catch(() => undefined);
+            const latest = await previewEditsSettled(args.cwd, edits.snapshot().list).catch(() => undefined);
             if (!latest || latest.failures.length === 0) return;
             const after = await checkedOut(args.cwd);
             if (task.branch !== null && after.branch !== task.branch) return;

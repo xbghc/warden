@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import Anthropic from '@anthropic-ai/sdk';
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AcpSession, EDIT_INSTRUCTIONS, EditAgent, EditSession, EditToolServer, ReviewFileWatcher, fileEditStore } from '@warden/engine';
+import { AcpSession, EDIT_INSTRUCTIONS, EditAgent, EditSession, EditToolServer, ReviewFileWatcher, fileEditStore, previewEditsSettled } from '@warden/engine';
 import type { AcpProfile, EditSubmission, EditVerdict } from '@warden/engine';
 import type { AcpBinding } from '@warden/shared';
 
@@ -592,5 +592,28 @@ describe('edit session', () => {
       { action: 'editing', path: 'src/c.ts', count: 2 },
       { action: 'removed', count: 1 },
     ]);
+  });
+
+  it('waits out transient O_TRUNC empty reads during non-conflicting saves while reporting persistent conflicts', async () => {
+    await writeFile(file('src/a.ts'), 'Header: v1\nBody: keep\nFooter: v1\n');
+    const f = edits();
+    await f.call('add_edit', { path: 'src/a.ts', old_text: 'Footer: v1', new_text: 'Footer: v2' });
+    const list = f.session.snapshot().list;
+
+    // Simulate O_TRUNC truncating the target file right before background reconciliation reads it,
+    // followed a few milliseconds later by the completed non-conflicting write.
+    await writeFile(file('src/a.ts'), '');
+    setTimeout(() => {
+      void writeFile(file('src/a.ts'), 'Header: v2\nBody: keep\nFooter: v1\n');
+    }, 10);
+    const settledNonConflict = await previewEditsSettled(primary, list, 60);
+    expect(settledNonConflict.failures).toEqual([]);
+    expect(settledNonConflict.files[0]?.proposed).toBe('Header: v2\nBody: keep\nFooter: v2\n');
+
+    // A genuine conflicting change still reports the unmatched edit after settling.
+    await writeFile(file('src/a.ts'), 'Header: v2\nBody: keep\nFooter: conflict\n');
+    const settledConflict = await previewEditsSettled(primary, list, 20);
+    expect(settledConflict.failures).toHaveLength(1);
+    expect(settledConflict.failures[0]?.id).toBe(1);
   });
 });
