@@ -1,6 +1,6 @@
 {
   "name": "@xbghc/warden",
-  "version": "1.13.0",
+  "version": "1.14.0",
   "description": "Stay in control of what an agent changes: run tasks from the terminal, review proposed edits as unified diffs, and apply nothing until you accept.",
   "license": "MIT",
   "repository": {
