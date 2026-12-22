@@ -91,10 +91,10 @@ code --install-extension packages/vscode/warden-1.13.0.vsix
 
 ## Keyboard
 
-Use the Command Palette for `Warden` actions. In the sidebar composer, **Enter** starts a task and
-**Shift+Enter** adds a line. In a proposed-content snapshot, **Ctrl+Alt+C** (**Cmd+Alt+C** on
-macOS) copies the file location or selected line range. With a task card focused, **Alt+Up** and
-**Alt+Down** reorder tasks.
+Use the Command Palette for `Warden` actions. In the sidebar composer, **Enter** starts a task,
+**Shift+Enter** adds a line, and **Up** / **Down** switches between previous task inputs. In a
+proposed-content snapshot, **Ctrl+Alt+C** (**Cmd+Alt+C** on macOS) copies the file location or
+selected line range. With a task card focused, **Alt+Up** and **Alt+Down** reorder tasks.
 
 ## Documentation
 

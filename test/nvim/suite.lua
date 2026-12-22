@@ -342,6 +342,64 @@ local ok, err = xpcall(function()
     return not warden.diff.is_open()
   end, "rejecting footer task closes review tabpage")
 
+  io.stdout:write("9. Checking <Up>/<Down> input history switching in mini prompt float\n")
+  warden.diff.record_input_history("task", "Multi-line step 1\nMulti-line step 2")
+  warden.diff.record_input_history("task", "Latest prompt")
+  local submitted_from_history
+  local hist_buf, hist_win = warden.diff.open_mini_input({
+    history = "task",
+    title = "New Warden Task",
+    start_insert = false,
+  }, function(text)
+    submitted_from_history = text
+  end)
+  local function feed_in_prompt(keys)
+    vim.api.nvim_set_current_win(hist_win)
+    local raw = vim.api.nvim_replace_termcodes(keys, true, false, true)
+    vim.api.nvim_feedkeys(raw, "mx", false)
+  end
+
+  -- Type an unsaved draft, then navigate Up through single-line and multi-line history and Down back to draft.
+  vim.api.nvim_buf_set_lines(hist_buf, 0, -1, false, { "unsaved draft" })
+  vim.api.nvim_win_set_cursor(hist_win, { 1, 13 })
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = hist_buf })
+
+  feed_in_prompt("<Up>")
+  assert_eq(vim.api.nvim_buf_get_lines(hist_buf, 0, -1, false), { "Latest prompt" }, "first <Up> recalls newest prompt")
+
+  feed_in_prompt("<Up>")
+  assert_eq(
+    vim.api.nvim_buf_get_lines(hist_buf, 0, -1, false),
+    { "Multi-line step 1", "Multi-line step 2" },
+    "second <Up> recalls multi-line prompt"
+  )
+
+  -- Consecutive <Up> steps straight past the multi-line prompt without getting stuck on line 2.
+  feed_in_prompt("<Up>")
+  assert_eq(vim.api.nvim_buf_get_lines(hist_buf, 0, -1, false), { "Edit footer line" }, "third <Up> steps past multi-line prompt to older :WardenNew prompt")
+
+  -- Step back Down to the multi-line prompt, move cursor horizontally to break chain, and verify line movement vs boundary history step.
+  feed_in_prompt("<Down>")
+  assert_eq(vim.api.nvim_buf_get_lines(hist_buf, 0, -1, false), { "Multi-line step 1", "Multi-line step 2" }, "<Down> returns to multi-line prompt")
+  vim.api.nvim_win_set_cursor(hist_win, { 2, 2 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = hist_buf })
+  feed_in_prompt("<Up>")
+  assert_eq(vim.api.nvim_win_get_cursor(hist_win)[1], 1, "<Up> on line 2 after cursor move steps to line 1 instead of switching history")
+  feed_in_prompt("<Up>")
+  assert_eq(vim.api.nvim_buf_get_lines(hist_buf, 0, -1, false), { "Edit footer line" }, "<Up> from line 1 switches to older history")
+
+  -- Step all the way Down back to the unsaved draft.
+  feed_in_prompt("<Down>")
+  feed_in_prompt("<Down>")
+  feed_in_prompt("<Down>")
+  assert_eq(vim.api.nvim_buf_get_lines(hist_buf, 0, -1, false), { "unsaved draft" }, "<Down> at end of history restores unsaved draft")
+
+  -- Recall Latest prompt and press <CR> to submit; confirm comment history bucket stays isolated.
+  feed_in_prompt("<Up>")
+  feed_in_prompt("<CR>")
+  assert_eq(submitted_from_history, "Latest prompt", "<CR> submits recalled history entry")
+  assert_eq(warden.diff.input_history.comment, {}, "comment history bucket remains separate from task history")
+
   warden.rpc.stop()
   io.stdout:write("All warden.nvim assertions passed.\n")
 end, debug.traceback)

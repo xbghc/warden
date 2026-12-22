@@ -3,8 +3,33 @@ local rpc = require("warden.rpc")
 
 local M = {
   session = nil, -- { tabpage, origin_tab, task_id, run_id, file_idx, left_win, right_win, left_buf, right_buf, left_is_scratch, sent_comments = {} }
+  input_history = { task = {}, comment = {} },
   ns = vim.api.nvim_create_namespace("warden_review_diff"),
 }
+
+local MAX_INPUT_HISTORY = 50
+
+function M.record_input_history(bucket, raw_text)
+  local trimmed = vim.trim(raw_text or "")
+  if trimmed == "" then
+    return
+  end
+  local key = bucket or "task"
+  local list = M.input_history[key]
+  if not list then
+    list = {}
+    M.input_history[key] = list
+  end
+  for i = #list, 1, -1 do
+    if list[i] == trimmed then
+      table.remove(list, i)
+    end
+  end
+  table.insert(list, trimmed)
+  while #list > MAX_INPUT_HISTORY do
+    table.remove(list, 1)
+  end
+end
 
 local function text_to_lines(text)
   if not text or text == "" then
@@ -136,6 +161,156 @@ function M.open_mini_input(opts, on_submit)
   local win = vim.api.nvim_open_win(buf, true, win_opts)
   vim.wo[win].wrap = true
 
+  local history_key = opts.history or "task"
+  if not M.input_history[history_key] then
+    M.input_history[history_key] = {}
+  end
+  local entries = M.input_history[history_key]
+  local hist_idx = #entries + 1
+  local draft = ""
+  local edits = {}
+  local chain_active = false
+  local applying_history = false
+  local expected_cursor = nil
+
+  local function buf_text()
+    return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+  end
+
+  local function save_current_value(cur)
+    if hist_idx > #entries then
+      draft = cur
+    elseif cur ~= entries[hist_idx] then
+      edits[hist_idx] = cur
+    else
+      edits[hist_idx] = nil
+    end
+  end
+
+  local function set_buf_text(text)
+    applying_history = true
+    local new_lines = vim.split(text, "\n", { plain = true })
+    if #new_lines == 0 then
+      new_lines = { "" }
+    end
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, new_lines)
+    local last_row = #new_lines
+    local last_col = #new_lines[last_row]
+    expected_cursor = { last_row, last_col }
+    if vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_set_cursor(win, { last_row, last_col })
+    end
+    applying_history = false
+  end
+
+  local function move_cursor_line(delta)
+    if not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local row, col = unpack(vim.api.nvim_win_get_cursor(win))
+    local target_row = row + delta
+    if target_row >= 1 and target_row <= #lines then
+      expected_cursor = nil
+      chain_active = false
+      vim.api.nvim_win_set_cursor(win, { target_row, math.min(col, #(lines[target_row] or "")) })
+    end
+  end
+
+  local function step_up()
+    if not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    local row = vim.api.nvim_win_get_cursor(win)[1]
+    if #entries == 0 or (not chain_active and row > 1) then
+      move_cursor_line(-1)
+      return
+    end
+    if hist_idx <= 1 then
+      if not chain_active then
+        move_cursor_line(-1)
+      end
+      return
+    end
+    save_current_value(buf_text())
+    hist_idx = hist_idx - 1
+    local next_val = edits[hist_idx]
+    if next_val == nil then
+      next_val = entries[hist_idx]
+    end
+    set_buf_text(next_val)
+    chain_active = true
+  end
+
+  local function step_down()
+    if not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    local line_count = vim.api.nvim_buf_line_count(buf)
+    local row = vim.api.nvim_win_get_cursor(win)[1]
+    if hist_idx > #entries or (not chain_active and row < line_count) then
+      move_cursor_line(1)
+      return
+    end
+    save_current_value(buf_text())
+    hist_idx = hist_idx + 1
+    if hist_idx > #entries then
+      hist_idx = #entries + 1
+      set_buf_text(draft)
+      expected_cursor = nil
+      chain_active = false
+      return
+    end
+    local next_val = edits[hist_idx]
+    if next_val == nil then
+      next_val = entries[hist_idx]
+    end
+    set_buf_text(next_val)
+    chain_active = true
+  end
+
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+    buffer = buf,
+    callback = function()
+      if applying_history then
+        return
+      end
+      expected_cursor = nil
+      chain_active = false
+      local cur = buf_text()
+      if hist_idx > #entries then
+        draft = cur
+      elseif cur == "" and draft == "" then
+        hist_idx = #entries + 1
+        edits = {}
+      elseif cur ~= entries[hist_idx] then
+        edits[hist_idx] = cur
+      else
+        edits[hist_idx] = nil
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+    buffer = buf,
+    callback = function()
+      if applying_history or not vim.api.nvim_win_is_valid(win) then
+        return
+      end
+      if expected_cursor then
+        local r, c = unpack(vim.api.nvim_win_get_cursor(win))
+        local mode = vim.api.nvim_get_mode().mode
+        local max_normal_col = math.max(0, expected_cursor[2] - 1)
+        if r == expected_cursor[1] and (c == expected_cursor[2] or (mode:sub(1, 1) == "n" and c == max_normal_col)) then
+          expected_cursor = nil
+          return
+        end
+        expected_cursor = nil
+      end
+      chain_active = false
+    end,
+  })
+
   local closed = false
   local function close_input()
     if closed then
@@ -157,11 +332,16 @@ function M.open_mini_input(opts, on_submit)
     end
     local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
     local text = vim.trim(table.concat(lines, "\n"))
+    if text ~= "" then
+      M.record_input_history(history_key, text)
+    end
     close_input()
     on_submit(text)
   end
 
   vim.keymap.set({ "i", "n" }, "<CR>", submit, { buffer = buf, nowait = true, silent = true })
+  vim.keymap.set({ "i", "n" }, "<Up>", step_up, { buffer = buf, nowait = true, silent = true })
+  vim.keymap.set({ "i", "n" }, "<Down>", step_down, { buffer = buf, nowait = true, silent = true })
   vim.keymap.set("i", "<C-j>", function()
     local row, col = unpack(vim.api.nvim_win_get_cursor(win))
     local line = vim.api.nvim_get_current_line()
@@ -539,6 +719,7 @@ local function attach_review_keymaps(buf)
       return
     end
     M.open_mini_input({
+      history = "comment",
       relative = "cursor",
       title = string.format("Comment (%s:%d · %s)", file.path, line, side),
       footer = "<CR>:Send/Queue  <C-j>:Newline  <Esc>:Cancel",
@@ -567,6 +748,7 @@ local function attach_review_keymaps(buf)
       return
     end
     M.open_mini_input({
+      history = "comment",
       relative = "cursor",
       title = string.format("Comment (%s:%d-%d · %s)", file.path, start_line, end_line, side),
       footer = "<CR>:Send/Queue  <C-j>:Newline  <Esc>:Cancel",

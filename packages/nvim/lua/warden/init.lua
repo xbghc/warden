@@ -23,15 +23,17 @@ end
 function M.new_task(prompt, opts)
   local use_multi = opts and opts.multi
   if prompt and vim.trim(prompt) ~= "" then
+    local trimmed = vim.trim(prompt)
+    diff.record_input_history("task", trimmed)
     rpc.request("createTask", {
-      prompt = vim.trim(prompt),
+      prompt = trimmed,
       multi = use_multi,
     }, function(err, res)
       if err then
         vim.notify("Warden: " .. err, vim.log.levels.ERROR)
         return
       end
-      vim.notify("Warden: started task — " .. ((res and res.title) or vim.trim(prompt)), vim.log.levels.INFO)
+      vim.notify("Warden: started task — " .. ((res and res.title) or trimmed), vim.log.levels.INFO)
     end)
     return
   end

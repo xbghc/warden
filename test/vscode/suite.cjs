@@ -555,4 +555,38 @@ exports.run = async () => {
   );
   await sendViewAction({ type: 'reject-edits', taskId: footerTaskId });
   await eventually(() => !workbench.tasks.some((row) => row.id === footerTaskId), 'Reject to clean up footer task');
+
+  console.log('Checking composer input history persistence and deduplication across composer, TODO prefill and New Task');
+  workbench.ask = async () => undefined;
+  await vscode.commands.executeCommand('warden.createTask');
+  workbench.ask = async () => '   ';
+  await vscode.commands.executeCommand('warden.createTask');
+  await vscode.workspace
+    .getConfiguration('warden')
+    .update('multiRunAgents', [{ agent: 'missing-profile', label: 'Broken' }], vscode.ConfigurationTarget.Global);
+  await sendViewAction({ type: 'toggle-multi-run' });
+  await sendViewAction({ type: 'create-task', requestId: 'req-fail-history', prompt: 'Uncreated broken multi-run prompt' });
+  await sendViewAction({ type: 'toggle-multi-run' });
+  await vscode.workspace.getConfiguration('warden').update('multiRunAgents', [], vscode.ConfigurationTarget.Global);
+
+  const expectedTail = [
+    'Multi-run greeting',
+    'Propose edits that implement the TODO comment at greet.js:2 and remove the comment:\n\n// TODO: greet by name',
+    'Long verbose prompt: please update the greeting line in README.md with a clean title',
+    'Edit footer line',
+  ];
+  const recordedHistory = (await model()).inputHistory;
+  assert(Array.isArray(recordedHistory) && recordedHistory.length >= expectedTail.length, 'ready view model exposes submitted input history');
+  assert.deepEqual(recordedHistory.slice(-expectedTail.length), expectedTail, 'recent composer and pre-filled TODO prompts are recorded in order');
+  assert(!recordedHistory.includes('Uncreated broken multi-run prompt'), 'failed task creations that never start a task do not pollute input history');
+  assert.equal(
+    recordedHistory.filter((entry) => entry === 'Branch task').length,
+    1,
+    're-submitting an identical prompt deduplicates it to its latest position',
+  );
+  assert.deepEqual(
+    workbench.workspaceState.get('warden.inputHistory'),
+    recordedHistory,
+    'input history persists in workspaceState for recall across window reloads',
+  );
 };

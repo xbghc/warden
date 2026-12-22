@@ -46,7 +46,8 @@ table.insert(opts.sections.lualine_x, require("warden").lualine_component())
 ### Mini task prompt (`<leader>wn` / `:WardenNew`)
 
 Opens a centered compact input float (`<CR>` starts the task immediately and closes the float,
-`<C-j>` adds a newline, `<M-m>` or `M` in Normal mode toggles Multi-Run `N×`, `<Esc>` cancels).
+`<C-j>` adds a newline, `<Up>` / `<Down>` switches between previous inputs while preserving any
+unsaved draft, `<M-m>` or `M` in Normal mode toggles Multi-Run `N×`, `<Esc>` cancels).
 `:Warden <prompt>` and `:WardenNew <prompt>` start immediately without opening an input window, and
 `:Warden! <prompt>` forces Multi-Run for that task.
 

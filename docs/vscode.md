@@ -21,7 +21,8 @@ tokens. It shows no connection state and no settings once an agent is available.
 An inline composer card sits at the top (`New task on <branch>…`) with two discrete heights
 (single-line and multi-line, placing the vertical scrollbar flush against the right edge of the
 box): **Enter** (**Ctrl+Enter** / **Cmd+Enter**) saves the task and starts its agent run
-immediately, and **Shift+Enter** adds a new line. Beside the send button sits the fixed-width
+immediately, **Shift+Enter** adds a new line, and **Up** / **Down** switches between previously
+submitted task inputs while preserving any unsaved draft. Beside the send button sits the fixed-width
 **Multi-Run (`N×`)** toggle (**Warden: Toggle Multi-Run** in the Command Palette): it keeps its
 `N×` label whether Multi-Run is off or on so toggling never shifts the layout, and when lit (`N×`),
 creating a task from the composer or **Warden: New Task** launches all candidate slots configured in

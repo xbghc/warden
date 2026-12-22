@@ -31,7 +31,7 @@ import { agentMenu, agentProblem, agentRemedy, processRow } from './agent-menu.j
 import type { AgentMenuAction } from './agent-menu.js';
 import { ReviewComments } from './review-comments.js';
 import { Sidebar, onBranch } from './sidebar.js';
-import type { TaskPreviewSummary, WorkbenchClientMessage } from './webview/protocol.js';
+import { appendInputHistory, sanitizeInputHistory, type TaskPreviewSummary, type WorkbenchClientMessage } from './webview/protocol.js';
 import { TodoLens } from './todo-lens.js';
 
 type TaskTarget = string | { id: string } | { task: { id: string }; path?: string } | undefined;
@@ -68,6 +68,7 @@ export class Workbench {
   private readonly errors = new Map<string, WorkbenchError>();
   private readonly contexts = new Map<string, unknown>();
   private multiRunPreference: boolean;
+  private inputHistory: string[];
   private store?: TaskStore;
   private tasks: Task[] = [];
   private branch: string | null = null;
@@ -101,6 +102,7 @@ export class Workbench {
     this.extensionUri = context.extensionUri;
     this.workspaceState = context.workspaceState;
     this.multiRunPreference = context.workspaceState.get<boolean>('warden.multiRunEnabled', false);
+    this.inputHistory = sanitizeInputHistory(context.workspaceState.get<unknown>('warden.inputHistory'));
     this.documents = new Documents(context);
     void this.documents.prune().catch((error) => this.log.write('warn', 'review.snapshots.prune.failed', { diagnostic: acpErrorDiagnostic(error) }));
     this.conversations = new AcpConversations(
@@ -323,6 +325,7 @@ export class Workbench {
       ready: this.ready,
       multiRunEnabled,
       multiRunCount,
+      ...(this.inputHistory.length > 0 ? { inputHistory: [...this.inputHistory] } : {}),
       reviewing,
       running,
       ...(naming.length > 0 ? { naming } : {}),
@@ -651,6 +654,8 @@ export class Workbench {
       agent,
       branch: (await checkedOut(store.folder)).branch,
     });
+    this.inputHistory = appendInputHistory(this.inputHistory, prompt);
+    void this.workspaceState.update('warden.inputHistory', this.inputHistory);
     await this.refresh();
     void this.conversations.start(store.folder, task.id, prompt, specs).catch(() => {});
     return task;

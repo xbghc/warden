@@ -26,6 +26,8 @@ export interface WorkbenchState {
   multiRunEnabled?: boolean;
   /** Number of candidate slots configured in `warden.multiRunAgents`. */
   multiRunCount?: number;
+  /** Previously submitted task prompts in chronological order for Up/Down recall in the composer. */
+  inputHistory?: string[];
   /** Tasks whose agent submitted edits and is waiting for the user (deduplicated task IDs). */
   reviewing: string[];
   /** Tasks currently connecting or running without a waiting submission. */

@@ -31,8 +31,8 @@ owner's process id. A waiter reclaims a lock whose owner has exited, or one that
 owner within two seconds, by renaming it away first, so two waiters cannot both reclaim it. A lock
 held by a live process is reported as `operation_locked` after five seconds.
 
-Review snapshots are window state in VS Code's own storage. Snapshots that no open tab refers to
-are removed at startup.
+Review snapshots and composer input history live in VS Code's own workspace storage. Snapshots that
+no open tab refers to are removed at startup.
 
 Active runs and waiting submissions live in the window that started the task and do not survive a
 window reload: when the window closes, its agent processes end, and reopening Warden resumes no

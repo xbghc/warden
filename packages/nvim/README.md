@@ -39,7 +39,7 @@ table.insert(opts.sections.lualine_x, require("warden").lualine_component())
 
 | Key / Command | Action |
 | --- | --- |
-| `<leader>wn` / `:WardenNew` | Open centered mini prompt float (`<CR>` starts immediately, `<M-m>` toggles Multi-Run `N×`) |
+| `<leader>wn` / `:WardenNew` | Open centered mini prompt float (`<CR>` starts immediately, `<Up>` / `<Down>` switches between previous inputs, `<M-m>` toggles Multi-Run `N×`) |
 | `<leader>wt` / `:WardenTodo` | Implement the `TODO` or `FIXME` comment on the cursor line |
 | `<leader>wT` / `:WardenTodos` | Pick any workspace `TODO` / `FIXME` via `vim.ui.select` (Telescope / fzf-lua / Snacks compatible) |
 | `<leader>ww` / `:Warden` | Toggle the centered dual-pane **Floating Cockpit** (tasks & Multi-Run candidates on the left, live unified diff preview on the right) |

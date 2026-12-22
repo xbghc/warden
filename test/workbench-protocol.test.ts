@@ -2,11 +2,15 @@ import { describe, expect, it } from 'vitest';
 import type { Task } from '@warden/shared';
 import type { WorkbenchState } from '../packages/vscode/src/model.js';
 import {
+  appendInputHistory,
   buildFileTree,
   buildWorkbenchViewModel,
+  ComposerHistory,
   cardsForTab,
   computeWorkbenchTabCounts,
+  MAX_INPUT_HISTORY,
   parseWorkbenchClientMessage,
+  sanitizeInputHistory,
   type TaskPreviewSummary,
   type WorkbenchClientMessage,
 } from '../packages/vscode/src/webview/protocol.js';
@@ -422,5 +426,164 @@ describe('workbench card view-model builder', () => {
       },
       { kind: 'file', name: 'README.md', path: 'README.md', create: false },
     ]);
+  });
+
+  it('exposes non-empty inputHistory in the ready view model', () => {
+    const withHistory = buildWorkbenchViewModel(
+      baseState({
+        inputHistory: ['First task', 'Second task'],
+      }),
+      { setupRequired: false, previews: new Map() },
+    );
+    expect(withHistory.inputHistory).toEqual(['First task', 'Second task']);
+
+    const emptyHistory = buildWorkbenchViewModel(baseState({ inputHistory: [] }), { setupRequired: false, previews: new Map() });
+    expect(emptyHistory.inputHistory).toBeUndefined();
+  });
+});
+
+describe('composer input history and Up/Down navigation', () => {
+  it('sanitizes stored history, deduplicates repeated prompts to the newest slot, and caps length', () => {
+    expect(sanitizeInputHistory(null)).toEqual([]);
+    expect(sanitizeInputHistory('not-an-array')).toEqual([]);
+    expect(sanitizeInputHistory(['  alpha  ', '', '   ', 42, 'bad\0nul', 'beta', 'alpha', 'x'.repeat(100_001)])).toEqual(['beta', 'alpha']);
+
+    let list: string[] = [];
+    for (let i = 1; i <= MAX_INPUT_HISTORY + 5; i++) {
+      list = appendInputHistory(list, `Task #${i}`);
+    }
+    expect(list).toHaveLength(MAX_INPUT_HISTORY);
+    expect(list[0]).toBe('Task #6');
+    expect(list.at(-1)).toBe(`Task #${MAX_INPUT_HISTORY + 5}`);
+
+    // Re-submitting an existing prompt moves it to the end instead of duplicating it.
+    list = appendInputHistory(list, '  Task #10  ');
+    expect(list).toHaveLength(MAX_INPUT_HISTORY);
+    expect(list.filter((item) => item === 'Task #10')).toEqual(['Task #10']);
+    expect(list.at(-1)).toBe('Task #10');
+
+    // Empty and invalid prompts are ignored.
+    expect(appendInputHistory(['Keep'], '   ')).toEqual(['Keep']);
+    expect(appendInputHistory(['Keep'], 'a\0b')).toEqual(['Keep']);
+  });
+
+  it('cycles through history with Up/Down while preserving an unsaved draft and ignoring active selections', () => {
+    const history = new ComposerHistory(['First prompt', 'Second prompt', 'Third prompt']);
+
+    // Empty history does nothing.
+    expect(new ComposerHistory().navigate('up', 'draft', 5, 5)).toEqual({ handled: false });
+    // Down at draft does nothing.
+    expect(history.navigate('down', 'wip draft', 9, 9)).toEqual({ handled: false });
+    // Active text selection lets native Shift+Arrow selection run.
+    expect(history.navigate('up', 'wip draft', 0, 3)).toEqual({ handled: false });
+
+    history.onInput('wip draft');
+
+    const up1 = history.navigate('up', 'wip draft', 9, 9);
+    expect(up1).toEqual({ handled: true, changed: true, value: 'Third prompt', cursor: 12 });
+
+    const up2 = history.navigate('up', 'Third prompt', 12, 12);
+    expect(up2).toEqual({ handled: true, changed: true, value: 'Second prompt', cursor: 13 });
+
+    const up3 = history.navigate('up', 'Second prompt', 13, 13);
+    expect(up3).toEqual({ handled: true, changed: true, value: 'First prompt', cursor: 12 });
+
+    // Clamps cleanly at the oldest entry without jumping cursor while chaining.
+    const upTop = history.navigate('up', 'First prompt', 12, 12);
+    expect(upTop).toEqual({ handled: true, changed: false });
+
+    const down1 = history.navigate('down', 'First prompt', 12, 12);
+    expect(down1).toEqual({ handled: true, changed: true, value: 'Second prompt', cursor: 13 });
+
+    const down2 = history.navigate('down', 'Second prompt', 13, 13);
+    expect(down2).toEqual({ handled: true, changed: true, value: 'Third prompt', cursor: 12 });
+
+    const downDraft = history.navigate('down', 'Third prompt', 12, 12);
+    expect(downDraft).toEqual({ handled: true, changed: true, value: 'wip draft', cursor: 9 });
+
+    // Once back at draft, another Down is ignored.
+    expect(history.navigate('down', 'wip draft', 9, 9)).toEqual({ handled: false });
+  });
+
+  it('steps smoothly across multi-line history entries when chaining, and respects line boundaries when editing', () => {
+    const todoPrompt = 'Propose edits that implement the TODO comment at greet.js:2:\n\n// TODO: greet by name';
+    const history = new ComposerHistory(['Initial setup', todoPrompt, 'Quick fix']);
+
+    // Consecutive Up presses step right past the 3-line TODO prompt without getting trapped on line 3.
+    const step1 = history.navigate('up', '', 0, 0);
+    expect(step1).toEqual({ handled: true, changed: true, value: 'Quick fix', cursor: 'Quick fix'.length });
+
+    const step2 = history.navigate('up', 'Quick fix', 9, 9);
+    expect(step2).toEqual({ handled: true, changed: true, value: todoPrompt, cursor: todoPrompt.length });
+
+    const step3 = history.navigate('up', todoPrompt, todoPrompt.length, todoPrompt.length);
+    expect(step3).toEqual({ handled: true, changed: true, value: 'Initial setup', cursor: 'Initial setup'.length });
+
+    // Step back down onto the multi-line TODO prompt, then move cursor manually (breaking the chain).
+    const backToTodo = history.navigate('down', 'Initial setup', 13, 13);
+    expect(backToTodo).toEqual({ handled: true, changed: true, value: todoPrompt, cursor: todoPrompt.length });
+
+    history.breakChain();
+    // Cursor on line 3: Up lets native textarea move cursor up to line 2; Down at last line advances to newer history.
+    expect(history.navigate('up', todoPrompt, todoPrompt.length, todoPrompt.length)).toEqual({ handled: false });
+    // Cursor on line 1 (offset 5): Down lets native textarea move cursor down to line 2; Up navigates to older history.
+    expect(history.navigate('down', todoPrompt, 5, 5)).toEqual({ handled: false });
+    expect(history.navigate('up', todoPrompt, 5, 5)).toEqual({
+      handled: true,
+      changed: true,
+      value: 'Initial setup',
+      cursor: 'Initial setup'.length,
+    });
+  });
+
+  it('preserves multi-line pre-filled TODO drafts, temporary session edits, clear-to-reset, and background state sync', () => {
+    const history = new ComposerHistory(['Task A', 'Task B']);
+
+    // Pre-filled multi-line TODO draft allows normal line navigation before entering history on line 1.
+    const prefilled = 'Line 1\nLine 2';
+    history.setDraft(prefilled);
+    expect(history.navigate('up', prefilled, prefilled.length, prefilled.length)).toEqual({ handled: false });
+    expect(history.navigate('up', prefilled, 2, 2)).toEqual({ handled: true, changed: true, value: 'Task B', cursor: 6 });
+
+    // Edit recalled Task B, peek at Task A, and confirm both the edited Task B and the pre-filled draft survive.
+    history.onInput('Task B (refined)');
+    expect(history.items).toEqual(['Task A', 'Task B']);
+    expect(history.navigate('up', 'Task B (refined)', 16, 16)).toEqual({ handled: true, changed: true, value: 'Task A', cursor: 6 });
+
+    // Background state updates with unchanged history must not disturb active history browsing or temporary edits.
+    history.syncEntries(['Task A', 'Task B']);
+    expect(history.navigate('down', 'Task A', 6, 6)).toEqual({
+      handled: true,
+      changed: true,
+      value: 'Task B (refined)',
+      cursor: 16,
+    });
+    expect(history.navigate('down', 'Task B (refined)', 16, 16)).toEqual({
+      handled: true,
+      changed: true,
+      value: prefilled,
+      cursor: prefilled.length,
+    });
+    // Landing back on the multi-line draft restores normal internal line navigation.
+    expect(history.navigate('up', prefilled, prefilled.length, prefilled.length)).toEqual({ handled: false });
+
+    // Submitting resets draft/edits and records the prompt so immediate Up recalls it.
+    history.recordSubmitted('Task B (refined)');
+    expect(history.items).toEqual(['Task A', 'Task B', 'Task B (refined)']);
+    expect(history.navigate('up', '', 0, 0)).toEqual({
+      handled: true,
+      changed: true,
+      value: 'Task B (refined)',
+      cursor: 16,
+    });
+
+    // Clearing a recalled entry to empty when starting from an empty draft resets to the end of history.
+    history.onInput('');
+    expect(history.navigate('up', '', 0, 0)).toEqual({
+      handled: true,
+      changed: true,
+      value: 'Task B (refined)',
+      cursor: 16,
+    });
   });
 });

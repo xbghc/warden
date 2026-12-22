@@ -1,6 +1,7 @@
 import {
   buildFileTree,
   cardsForTab,
+  ComposerHistory,
   computeWorkbenchTabCounts,
   type WorkbenchBranchGroup,
   type WorkbenchCandidateCard,
@@ -87,7 +88,9 @@ function extensionBadge(filePath: string): string {
 let currentState: WorkbenchViewModel = { mode: 'loading', branch: null, cards: [], applied: [], branches: [] };
 let activeTab: WorkbenchTab = 'active';
 let pendingCreateId: string | undefined;
+let pendingCreatePrompt: string | undefined;
 let hoveredTaskId: string | undefined;
+const composerHistory = new ComposerHistory();
 const userSelectedCandidate = new Map<string, string>();
 const pinnedCandidate = new Map<string, string>();
 const autoClearedRejected = new Set<string>();
@@ -215,16 +218,54 @@ function submitComposer() {
   if (!prompt || pendingCreateId) return;
   const requestId = `req-${++nextRequest}`;
   pendingCreateId = requestId;
+  pendingCreatePrompt = prompt;
   syncComposerControls();
   post({ type: 'create-task', requestId, prompt });
 }
 
-composerInput.addEventListener('input', syncComposerLayout);
+composerInput.addEventListener('pointerdown', () => {
+  composerHistory.breakChain();
+});
+composerInput.addEventListener('input', () => {
+  composerHistory.onInput(composerInput.value);
+  syncComposerLayout();
+});
 composerInput.addEventListener('keydown', (event) => {
-  if (event.isComposing) return;
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.key === 'Enter' && (!event.shiftKey || event.metaKey || event.ctrlKey)) {
     event.preventDefault();
     submitComposer();
+    return;
+  }
+  if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+    if (pendingCreateId) return;
+    const step = composerHistory.navigate(
+      event.key === 'ArrowUp' ? 'up' : 'down',
+      composerInput.value,
+      composerInput.selectionStart ?? 0,
+      composerInput.selectionEnd ?? 0,
+    );
+    if (step.handled) {
+      event.preventDefault();
+      if (step.changed) {
+        composerInput.value = step.value;
+        syncComposerLayout();
+        composerInput.setSelectionRange(step.cursor, step.cursor);
+        composerInput.scrollTop = composerInput.scrollHeight;
+      }
+    }
+    return;
+  }
+  if (
+    event.key === 'ArrowLeft' ||
+    event.key === 'ArrowRight' ||
+    event.key === 'Home' ||
+    event.key === 'End' ||
+    event.key === 'PageUp' ||
+    event.key === 'PageDown' ||
+    ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey))
+  ) {
+    composerHistory.breakChain();
   }
 });
 composerSend.addEventListener('click', submitComposer);
@@ -846,21 +887,33 @@ window.addEventListener('message', (event: MessageEvent<WorkbenchHostMessage>) =
   if (!message || typeof message !== 'object') return;
   if (message.type === 'state') {
     currentState = message.state;
+    composerHistory.syncEntries(message.state.inputHistory);
     render();
   } else if (message.type === 'task-created' && message.requestId === pendingCreateId) {
     pendingCreateId = undefined;
+    const submitted = pendingCreatePrompt;
+    pendingCreatePrompt = undefined;
+    if (submitted) composerHistory.recordSubmitted(submitted);
     composerInput.value = '';
     syncComposerLayout();
     if (activeTab !== 'active') {
       activeTab = 'active';
       render();
     }
+    if (document.hasFocus() && (!document.activeElement || document.activeElement === document.body)) {
+      composerInput.focus();
+    }
   } else if (message.type === 'task-create-failed' && message.requestId === pendingCreateId) {
     pendingCreateId = undefined;
+    pendingCreatePrompt = undefined;
     syncComposerControls();
+    if (document.hasFocus() && (!document.activeElement || document.activeElement === document.body)) {
+      composerInput.focus();
+    }
   } else if (message.type === 'focus-composer') {
     composerInput.focus();
   } else if (message.type === 'prefill-composer') {
+    composerHistory.setDraft(message.prompt);
     composerInput.value = message.prompt;
     if (activeTab !== 'active') {
       activeTab = 'active';

@@ -395,6 +395,7 @@ function M.open_new_task_prompt(force_multi)
 
     local title, footer = prompt_titles()
     diff.open_mini_input({
+      history = "task",
       title = title,
       footer = footer,
       on_open = function(buf, win)

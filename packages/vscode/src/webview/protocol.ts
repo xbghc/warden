@@ -154,12 +154,166 @@ export interface WorkbenchTabCounts {
   branches: number;
 }
 
+export const MAX_INPUT_HISTORY = 50;
+
+export function sanitizeInputHistory(raw: unknown, limit = MAX_INPUT_HISTORY): string[] {
+  if (!Array.isArray(raw) || limit <= 0) return [];
+  const clean: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.includes('\0')) continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 100_000) continue;
+    const existing = clean.indexOf(trimmed);
+    if (existing >= 0) clean.splice(existing, 1);
+    clean.push(trimmed);
+  }
+  return clean.length > limit ? clean.slice(clean.length - limit) : clean;
+}
+
+export function appendInputHistory(history: readonly string[], prompt: string, limit = MAX_INPUT_HISTORY): string[] {
+  if (limit <= 0 || prompt.includes('\0')) return [...history];
+  const trimmed = prompt.trim();
+  if (!trimmed || trimmed.length > 100_000) return [...history];
+  const next = history.filter((entry) => entry !== trimmed);
+  next.push(trimmed);
+  return next.length > limit ? next.slice(next.length - limit) : next;
+}
+
+export type ComposerHistoryStep = { handled: false } | { handled: true; changed: false } | { handled: true; changed: true; value: string; cursor: number };
+
+/**
+ * Tracks Up/Down arrow history navigation for the task composer while preserving an unsaved draft,
+ * temporary edits to recalled entries, and normal cursor movement inside multi-line prompts.
+ */
+export class ComposerHistory {
+  private entries: string[] = [];
+  private index = 0;
+  private draft = '';
+  private readonly edits = new Map<number, string>();
+  private chainActive = false;
+
+  constructor(initial: readonly string[] = []) {
+    this.entries = sanitizeInputHistory(initial);
+    this.index = this.entries.length;
+  }
+
+  get items(): readonly string[] {
+    return this.entries;
+  }
+
+  syncEntries(incoming: readonly string[] | undefined): void {
+    const next = sanitizeInputHistory(incoming ?? []);
+    if (next.length === this.entries.length && next.every((entry, idx) => entry === this.entries[idx])) {
+      return;
+    }
+    const wasAtDraft = this.index >= this.entries.length;
+    const viewedEntry = !wasAtDraft ? this.entries[this.index] : undefined;
+    this.entries = next;
+    this.edits.clear();
+    if (wasAtDraft) {
+      this.index = this.entries.length;
+      this.chainActive = false;
+    } else {
+      const relocated = viewedEntry !== undefined ? this.entries.lastIndexOf(viewedEntry) : -1;
+      this.index = relocated >= 0 ? relocated : this.entries.length;
+      if (relocated < 0) this.chainActive = false;
+    }
+  }
+
+  recordSubmitted(prompt: string): void {
+    this.entries = appendInputHistory(this.entries, prompt);
+    this.index = this.entries.length;
+    this.draft = '';
+    this.edits.clear();
+    this.chainActive = false;
+  }
+
+  setDraft(value: string): void {
+    this.draft = value;
+    this.index = this.entries.length;
+    this.edits.clear();
+    this.chainActive = false;
+  }
+
+  onInput(value: string): void {
+    this.chainActive = false;
+    if (this.index >= this.entries.length) {
+      this.draft = value;
+      return;
+    }
+    if (value === '' && this.draft === '') {
+      this.index = this.entries.length;
+      this.edits.clear();
+      return;
+    }
+    if (value !== this.entries[this.index]) {
+      this.edits.set(this.index, value);
+    } else {
+      this.edits.delete(this.index);
+    }
+  }
+
+  breakChain(): void {
+    this.chainActive = false;
+  }
+
+  navigate(direction: 'up' | 'down', value: string, selectionStart: number, selectionEnd: number): ComposerHistoryStep {
+    if (this.entries.length === 0 || selectionStart !== selectionEnd) {
+      return { handled: false };
+    }
+    const cursor = Math.max(0, Math.min(selectionStart, value.length));
+    if (direction === 'up') {
+      const onFirstLine = !value.slice(0, cursor).includes('\n');
+      if (!this.chainActive && !onFirstLine) {
+        return { handled: false };
+      }
+      if (this.index <= 0) {
+        return this.chainActive ? { handled: true, changed: false } : { handled: false };
+      }
+      this.saveCurrentValue(value);
+      this.index -= 1;
+      const nextValue = this.edits.get(this.index) ?? this.entries[this.index]!;
+      this.chainActive = true;
+      return { handled: true, changed: true, value: nextValue, cursor: nextValue.length };
+    }
+
+    if (this.index >= this.entries.length) {
+      return { handled: false };
+    }
+    const onLastLine = !value.slice(cursor).includes('\n');
+    if (!this.chainActive && !onLastLine) {
+      return { handled: false };
+    }
+    this.saveCurrentValue(value);
+    this.index += 1;
+    if (this.index >= this.entries.length) {
+      this.index = this.entries.length;
+      this.chainActive = false;
+      return { handled: true, changed: true, value: this.draft, cursor: this.draft.length };
+    }
+    const nextValue = this.edits.get(this.index) ?? this.entries[this.index]!;
+    this.chainActive = true;
+    return { handled: true, changed: true, value: nextValue, cursor: nextValue.length };
+  }
+
+  private saveCurrentValue(value: string): void {
+    if (this.index >= this.entries.length) {
+      this.draft = value;
+    } else if (value !== this.entries[this.index]) {
+      this.edits.set(this.index, value);
+    } else {
+      this.edits.delete(this.index);
+    }
+  }
+}
+
 export interface WorkbenchViewModel {
   mode: 'loading' | 'setup' | 'ready';
   branch: string | null;
   bannerError?: string;
   multiRunEnabled?: boolean;
   multiRunCount?: number;
+  inputHistory?: string[];
   cards: WorkbenchTaskCard[];
   applied: WorkbenchAppliedRow[];
   branches: WorkbenchBranchGroup[];
@@ -610,6 +764,7 @@ export function buildWorkbenchViewModel(
     ...(bannerError ? { bannerError } : {}),
     ...(state.multiRunEnabled !== undefined ? { multiRunEnabled: state.multiRunEnabled } : {}),
     ...(state.multiRunCount !== undefined ? { multiRunCount: state.multiRunCount } : {}),
+    ...(state.inputHistory && state.inputHistory.length > 0 ? { inputHistory: [...state.inputHistory] } : {}),
     cards,
     applied,
     branches,

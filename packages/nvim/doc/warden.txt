@@ -53,7 +53,7 @@ KEYMAPS                                                       *warden-keymaps*
 
 Global defaults (disable with `keymaps = false`):
   `<leader>ww`   Toggle Floating Cockpit
-  `<leader>wn`   Open mini New Task prompt float (`<M-m>` toggles Multi-Run)
+  `<leader>wn`   Open mini New Task prompt float (`<Up>`/`<Down>` history, `<M-m>` Multi-Run)
   `<leader>wr`   Open fullscreen native dual-pane Review Diff
   `<leader>wt`   Implement `TODO` / `FIXME` under cursor
   `<leader>wT`   Pick workspace `TODO` / `FIXME`
