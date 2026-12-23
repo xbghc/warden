@@ -333,9 +333,20 @@ exports.run = async () => {
   console.log('Checking that tasks follow the checked-out branch');
   assert.equal(workbench.state().branch, null, 'a folder without a repository has no branch');
   const checkout = async (branch) => {
-    await fs.mkdir(path.join(fixture.root, '.git'), { recursive: true });
-    await fs.writeFile(path.join(fixture.root, '.git', 'HEAD.lock'), `ref: refs/heads/${branch}\n`);
-    await fs.rename(path.join(fixture.root, '.git', 'HEAD.lock'), path.join(fixture.root, '.git', 'HEAD'));
+    const gitDir = path.join(fixture.root, '.git');
+    const lock = path.join(gitDir, 'HEAD.lock');
+    const head = path.join(gitDir, 'HEAD');
+    await fs.mkdir(gitDir, { recursive: true });
+    await fs.writeFile(lock, `ref: refs/heads/${branch}\n`);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.rename(lock, head);
+        break;
+      } catch (error) {
+        if (attempt + 1 >= 6 || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code ?? '')) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
+      }
+    }
   };
   await checkout('main');
   await sendViewAction({ type: 'create-task', requestId: 'req-branch', prompt: 'Branch task' });
