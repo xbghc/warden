@@ -60,6 +60,17 @@ function targetTaskId(target: TaskTarget): string | undefined {
   return undefined;
 }
 
+/** Normalizes a filesystem path through VS Code's URI rules (lowercasing drive letters on Windows). */
+function normalizeFsPath(filePath: string): string {
+  const normalized = vscode.Uri.file(path.resolve(filePath)).fsPath;
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function isPathInsideDirectory(directory: string, target: string): boolean {
+  const rel = path.relative(normalizeFsPath(directory), normalizeFsPath(target));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 /**
  * The workbench: an ordered task list for the open folder, one immediate agent run per created
  * task, and the user's decision on each submitted edit list. It never edits files itself; an
@@ -190,7 +201,7 @@ export class Workbench {
       vscode.workspace.onDidSaveTextDocument((doc) => {
         if (doc.uri.scheme === 'file') {
           this.reviewWatcher.poke();
-          if (this.plans && path.resolve(doc.uri.fsPath).startsWith(path.resolve(this.plans.plansDirectory))) {
+          if (this.plans && isPathInsideDirectory(this.plans.plansDirectory, doc.uri.fsPath)) {
             void this.refresh();
           }
         }
@@ -1180,8 +1191,8 @@ export class Workbench {
     }
     const preview = await this.preview(task, review.runId);
     // Applying writes the saved file; an unsaved editor would then conflict with what was just reviewed.
-    const targets = new Set(preview.files.map((file) => file.absolute));
-    const dirty = vscode.workspace.textDocuments.filter((doc) => doc.isDirty && doc.uri.scheme === 'file' && targets.has(doc.uri.fsPath));
+    const targets = new Set(preview.files.map((file) => normalizeFsPath(file.absolute)));
+    const dirty = vscode.workspace.textDocuments.filter((doc) => doc.isDirty && doc.uri.scheme === 'file' && targets.has(normalizeFsPath(doc.uri.fsPath)));
     if (dirty.length) throw new Error(`Save or revert ${dirty.map((doc) => path.basename(doc.uri.fsPath)).join(', ')} before accepting.`);
     this.log.write('info', 'review.accepted', { task: task.id, run: review.runId, submission: review.submission.id, stale: preview.failures.length });
     review.decide({ decision: 'accept' });
