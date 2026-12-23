@@ -16,7 +16,10 @@ code --install-extension packages/vscode/warden-<version>.vsix
 ## Workbench
 
 The Warden sidebar (`warden.task`) renders structured task cards styled with VS Code's theme
-tokens. It shows no connection state and no settings once an agent is available.
+tokens. It shows no connection state and no settings once an agent is available. A single flip
+icon in the sidebar title bar (**Switch to Plan View** / **Switch to Tasks View**, or **Warden:
+Toggle Plan View** in the Command Palette) flips the sidebar between its **Tasks** face and its
+**Plan** face; Warden never switches faces automatically when tasks or plan reviews finish.
 
 An inline composer card sits at the top (`New task on <branch>…`) with two discrete heights
 (single-line and multi-line, placing the vertical scrollbar flush against the right edge of the
@@ -55,6 +58,25 @@ clearer prompt. Accepted tasks move into the **Applied** tab, and tasks created 
 branches appear under the **Branches** tab. The view badge, the **Review** tab counter and a status
 bar item count the submissions waiting for review. The list refreshes itself; **Warden: Refresh** in
 the Command Palette reads it again on request.
+
+### Plan view
+
+Flipping the sidebar to the **Plan** face gives the checked-out branch a dedicated planning surface
+backed by an external Markdown document (`warden:plan.md`), keeping `git status` clean:
+
+- **Plan composer** (`Plan on <branch>…`): shares the **Multi-Run (`N×`)** toggle and keeps its own
+  **Up** / **Down** prompt history separate from the task composer. Submitting starts a planning
+  task whose running or **Ready for Review** card renders directly on the Plan face.
+- **Native Markdown diff review**: clicking `Plan (<branch>)` on a review card opens VS Code's
+  native diff editor with `.md` syntax highlighting and full inline diff commenting (`+` in the
+  gutter) so you can ask the agent to split, reorder or refine steps before clicking **Accept**.
+- **Interactive checklist**: once accepted (or edited directly via **Warden: Open Plan in Editor**
+  / the pencil button, which refreshes the Plan view on save), the sheet shows completion progress
+  (`X/Y complete`), section bands and checklist steps. Clicking **Start** on an unchecked step
+  starts a task for that step in the background without flipping views, updating the row's leading
+  status indicator (`running` → `review` with a **Review** button that opens its diff → `done` when
+  accepted). **Warden: Clear Plan…** (trash button) removes the current branch's saved plan after
+  confirmation.
 
 ### Agent menu
 

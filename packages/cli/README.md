@@ -53,6 +53,12 @@ warden "Extract duplicate retry logic into a helper"
 # Launch all parallel candidate slots configured in multiRunAgents for one task
 warden --multi "Extract duplicate retry logic into a helper"
 
+# Draft, inspect, run a step from, or clear the current branch's external Markdown plan
+warden plan "Plan migrating session tokens to short-lived JWTs"
+warden plan
+warden plan --step 1
+warden plan --clear
+
 # Run a task from a TODO or FIXME comment at path:line (1-based)
 warden todo src/client.ts:42
 

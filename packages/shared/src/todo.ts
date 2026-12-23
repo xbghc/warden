@@ -1,3 +1,5 @@
+import { extractPlanStepTitle } from './plan.js';
+
 export interface TodoComment {
   /** Zero-based line of the marker. */
   line: number;
@@ -35,6 +37,8 @@ export function formatTodoPrompt(input: { marker: 'TODO' | 'FIXME'; relativePath
 /** Derives a concise task title from a prompt, preserving clean TODO comment titles when submitted from the composer. */
 export function deriveTaskTitle(rawPrompt: string): string {
   const prompt = rawPrompt.trim();
+  const planStepTitle = extractPlanStepTitle(prompt);
+  if (planStepTitle) return planStepTitle;
   const match = todoPromptHeader.exec(prompt);
   if (match) {
     const [, marker, relativePath, commentLine] = match;

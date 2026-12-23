@@ -6,7 +6,9 @@ import { readFile, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import {
+  PLAN_INSTRUCTIONS,
   PerformanceLog,
+  PlanStore,
   ReviewFileWatcher,
   TaskStore,
   WardenError,
@@ -18,10 +20,21 @@ import {
   previewEditsSettled,
   previewSignature,
   readEditList,
+  readPlanFileContent,
   resolveMultiRunLabels,
 } from '@warden/engine';
 import type { EditPreview, MultiRunSlot, PerformanceSpan } from '@warden/engine';
-import { DiagnosticLog, deriveTaskTitle, findTodos, formatTodoPrompt } from '@warden/shared';
+import {
+  DiagnosticLog,
+  deriveTaskTitle,
+  findNewlyCheckedPlanSteps,
+  findTodos,
+  formatPlanLabel,
+  formatPlanStepPrompt,
+  formatTodoPrompt,
+  isPlanPath,
+  normalizePlanStepKey,
+} from '@warden/shared';
 import type { Task } from '@warden/shared';
 import { AcpConversations } from './acp/conversations.js';
 import type { CandidateRunSnapshot, TaskCandidateSpec } from './acp/conversations.js';
@@ -69,8 +82,14 @@ export class Workbench {
   private readonly errors = new Map<string, WorkbenchError>();
   private readonly contexts = new Map<string, unknown>();
   private multiRunPreference: boolean;
+  private viewFace: 'tasks' | 'plan';
   private inputHistory: string[];
+  private planInputHistory: string[];
+  private readonly planTaskIds = new Set<string>();
+  private readonly stepTaskKeys = new Map<string, string>();
   private store?: TaskStore;
+  private plans?: PlanStore;
+  private planMarkdown?: string;
   private tasks: Task[] = [];
   private branch: string | null = null;
   private head?: { directory: string; watcher: FSWatcher };
@@ -103,7 +122,9 @@ export class Workbench {
     this.extensionUri = context.extensionUri;
     this.workspaceState = context.workspaceState;
     this.multiRunPreference = context.workspaceState.get<boolean>('warden.multiRunEnabled', false);
+    this.viewFace = context.workspaceState.get<string>('warden.viewFace') === 'plan' ? 'plan' : 'tasks';
     this.inputHistory = sanitizeInputHistory(context.workspaceState.get<unknown>('warden.inputHistory'));
+    this.planInputHistory = sanitizeInputHistory(context.workspaceState.get<unknown>('warden.planInputHistory'));
     this.documents = new Documents(context);
     void this.documents.prune().catch((error) => this.log.write('warn', 'review.snapshots.prune.failed', { diagnostic: acpErrorDiagnostic(error) }));
     this.conversations = new AcpConversations(
@@ -130,6 +151,7 @@ export class Workbench {
       },
       editsApplied: () => {
         this.reviewWatcher.poke();
+        void this.refresh();
       },
       sessionEnded: (folder, taskId, runId) => {
         this.reviewComments.clearTask(folder, taskId, runId);
@@ -166,7 +188,12 @@ export class Workbench {
       vscode.workspace.registerTextDocumentContentProvider('warden-review', this.documents),
       vscode.workspace.onDidCloseTextDocument((doc) => this.documents.remove(doc.uri)),
       vscode.workspace.onDidSaveTextDocument((doc) => {
-        if (doc.uri.scheme === 'file') this.reviewWatcher.poke();
+        if (doc.uri.scheme === 'file') {
+          this.reviewWatcher.poke();
+          if (this.plans && path.resolve(doc.uri.fsPath).startsWith(path.resolve(this.plans.plansDirectory))) {
+            void this.refresh();
+          }
+        }
       }),
       vscode.workspace.onDidCreateFiles(() => this.reviewWatcher.poke()),
       vscode.workspace.onDidDeleteFiles(() => this.reviewWatcher.poke()),
@@ -198,6 +225,11 @@ export class Workbench {
       showOutput: () => this.output.show(true),
       configureAgents: () => this.configureAgents(),
       toggleMultiRun: () => this.toggleMultiRun(),
+      togglePlanView: () => this.setViewFace(this.viewFace === 'plan' ? 'tasks' : 'plan'),
+      showPlanView: () => this.setViewFace('plan'),
+      showTasksView: () => this.setViewFace('tasks'),
+      openPlan: () => this.openPlanInEditor(),
+      clearPlan: () => this.clearCurrentPlan(),
       checkAgent: () => (this.conversations.configuration().status === 'configured' ? this.agentSetup.check() : this.configureAgents()),
       cancelAgentCheck: () => this.agentSetup.disconnect(),
     };
@@ -258,6 +290,10 @@ export class Workbench {
     if (!this.store) throw new Error('Open a folder first.');
     return this.store;
   }
+  private requirePlans() {
+    if (!this.plans) throw new Error('Open a folder first.');
+    return this.plans;
+  }
 
   private isAgentSetupRequired(state: WorkbenchState): boolean {
     return state.channel === 'acp' && !state.loading && !state.ready && (state.agentConfiguration.status !== 'configured' || !this.agentSetup.connecting);
@@ -314,6 +350,8 @@ export class Workbench {
     }
     const multiRunCount = this.configuredMultiRunSlots().length;
     const multiRunEnabled = this.multiRunPreference && multiRunCount > 0;
+    const stepTasks: Record<string, string> = {};
+    for (const [taskId, stepKey] of this.stepTaskKeys) stepTasks[taskId] = stepKey;
     return {
       folder,
       branch: this.branch,
@@ -324,9 +362,14 @@ export class Workbench {
       agentConfiguration: this.conversations.configuration(),
       agentReadiness: this.agentSetup.readiness.snapshot(),
       ready: this.ready,
+      face: this.viewFace,
+      ...(this.planMarkdown ? { planMarkdown: this.planMarkdown } : {}),
       multiRunEnabled,
       multiRunCount,
       ...(this.inputHistory.length > 0 ? { inputHistory: [...this.inputHistory] } : {}),
+      ...(this.planInputHistory.length > 0 ? { planInputHistory: [...this.planInputHistory] } : {}),
+      ...(this.planTaskIds.size > 0 ? { planTasks: [...this.planTaskIds] } : {}),
+      ...(Object.keys(stepTasks).length > 0 ? { stepTasks } : {}),
       reviewing,
       running,
       ...(naming.length > 0 ? { naming } : {}),
@@ -352,6 +395,7 @@ export class Workbench {
     this.publish('warden.agentReadiness', state.agentReadiness.status);
     this.publish('warden.agentReady', state.ready);
     this.publish('warden.loading', state.loading);
+    this.publish('warden.viewFace', this.viewFace);
     // A connection in progress needs nothing from the user; setup is offered only once it does.
     this.publish('warden.agentSetupRequired', this.isAgentSetupRequired(state));
     if (state.reviewing.length) {
@@ -403,7 +447,9 @@ export class Workbench {
       try {
         if (this.store) {
           this.observe(await checkedOut(this.store.folder));
-          this.tasks = (await this.store.load()).tasks;
+          const [loaded, planMarkdown] = await Promise.all([this.store.load(), this.plans?.read(this.branch)]);
+          this.tasks = loaded.tasks;
+          this.planMarkdown = planMarkdown;
           for (const task of this.tasks) {
             if (onBranch(task, this.branch)) this.conversations.flushQueuedComments(this.store.folder, task.id);
           }
@@ -460,7 +506,10 @@ export class Workbench {
     const span = this.activation ?? this.performance.start('activation');
     this.activation = undefined;
     const folder = this.folder;
-    if (folder) this.store = new TaskStore(folder, undefined, this.log);
+    if (folder) {
+      this.store = new TaskStore(folder, undefined, this.log);
+      this.plans = new PlanStore(folder, this.store.directory, this.log);
+    }
     this.log.write('info', 'workbench.open', { folder: !!folder, directory: this.store?.directory, channel: this.channel });
     await this.refresh();
     this.loading = false;
@@ -490,7 +539,9 @@ export class Workbench {
       return;
     }
     if (!this.ready) {
-      if (action.type === 'create-task') this.sidebar.post({ type: 'task-create-failed', requestId: action.requestId });
+      if (action.type === 'create-task' || action.type === 'create-plan-task') {
+        this.sidebar.post({ type: 'task-create-failed', requestId: action.requestId });
+      }
       await this.run('agent', () => this.configureAgents());
       return;
     }
@@ -501,6 +552,20 @@ export class Workbench {
         this.sidebar.post({ type: created ? 'task-created' : 'task-create-failed', requestId: action.requestId });
         return;
       }
+      case 'create-plan-task': {
+        const created = await this.run('tasks', () => this.startTaskFromPrompt(action.prompt, { isPlanTask: true }));
+        this.sidebar.post({ type: created ? 'task-created' : 'task-create-failed', requestId: action.requestId });
+        return;
+      }
+      case 'start-plan-step':
+        await this.run('tasks', () => this.startPlanStep(action.stepText));
+        return;
+      case 'open-plan-editor':
+        await this.run('tasks', () => this.openPlanInEditor());
+        return;
+      case 'clear-plan':
+        await this.run('tasks', () => this.clearCurrentPlan());
+        return;
       case 'stop-task':
         await this.run(taskScope(action.taskId, action.runId), () => this.stopTask(action.taskId, action.runId));
         return;
@@ -638,7 +703,45 @@ export class Workbench {
     });
   }
 
-  private async startTaskFromPrompt(rawPrompt: string): Promise<Task | undefined> {
+  private async setViewFace(next: 'tasks' | 'plan') {
+    if (this.viewFace === next) return;
+    this.viewFace = next;
+    await this.workspaceState.update('warden.viewFace', next);
+    this.log.write('info', 'workbench.face.switched', { face: next });
+    this.render();
+  }
+
+  private async openPlanInEditor() {
+    const plans = this.requirePlans();
+    const { branch } = await checkedOut(plans.folder);
+    const file = await plans.ensureFile(branch);
+    await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: false });
+  }
+
+  private async clearCurrentPlan() {
+    const plans = this.requirePlans();
+    const { branch } = await checkedOut(plans.folder);
+    const existing = await plans.read(branch);
+    if (!existing) return;
+    const label = branch ? `branch “${branch}”` : 'this folder';
+    if (!(await this.confirm(`Clear plan on ${label}?`, 'The saved branch planning document is removed. Your project files are not changed.', 'Clear Plan'))) {
+      return;
+    }
+    await plans.clear(branch);
+    await this.refresh();
+  }
+
+  private async startPlanStep(stepText: string) {
+    const cleaned = stepText.trim();
+    if (!cleaned) return;
+    const prompt = formatPlanStepPrompt(cleaned);
+    await this.startTaskFromPrompt(prompt, { stepKey: normalizePlanStepKey(cleaned), recordHistory: false });
+  }
+
+  private async startTaskFromPrompt(
+    rawPrompt: string,
+    options?: { isPlanTask?: boolean; stepKey?: string; recordHistory?: boolean },
+  ): Promise<Task | undefined> {
     const prompt = rawPrompt.trim();
     if (!prompt) return undefined;
     const store = this.requireStore();
@@ -655,10 +758,21 @@ export class Workbench {
       agent,
       branch: (await checkedOut(store.folder)).branch,
     });
-    this.inputHistory = appendInputHistory(this.inputHistory, prompt);
-    void this.workspaceState.update('warden.inputHistory', this.inputHistory);
+    if (options?.isPlanTask) {
+      this.planTaskIds.add(task.id);
+      if (options.recordHistory !== false) {
+        this.planInputHistory = appendInputHistory(this.planInputHistory, prompt);
+        void this.workspaceState.update('warden.planInputHistory', this.planInputHistory);
+      }
+    } else if (options?.recordHistory !== false) {
+      this.inputHistory = appendInputHistory(this.inputHistory, prompt);
+      void this.workspaceState.update('warden.inputHistory', this.inputHistory);
+    }
+    if (options?.stepKey) {
+      this.stepTaskKeys.set(task.id, options.stepKey);
+    }
     await this.refresh();
-    void this.conversations.start(store.folder, task.id, prompt, specs).catch(() => {});
+    void this.conversations.start(store.folder, task.id, prompt, specs, options?.isPlanTask ? { instructions: PLAN_INSTRUCTIONS } : undefined).catch(() => {});
     return task;
   }
 
@@ -691,6 +805,7 @@ export class Workbench {
       dirty: document.isDirty,
     });
     this.log.write('info', 'todo.composer.prefilled', { path: relative, line: todo.line + 1, unsaved: document.isDirty });
+    if (this.viewFace !== 'tasks') await this.setViewFace('tasks');
     await this.sidebar.prefillComposer(prompt);
   }
 
@@ -718,6 +833,8 @@ export class Workbench {
     const release = await this.conversations.prepareDeletion(store.folder, taskId);
     try {
       await store.remove(taskId);
+      this.planTaskIds.delete(taskId);
+      this.stepTaskKeys.delete(taskId);
       await this.conversations.forgetTask(store.folder, taskId);
       const editsDir = path.join(store.directory, 'edits');
       const entries = await readdir(editsDir).catch(() => [] as string[]);
@@ -795,9 +912,13 @@ export class Workbench {
     return this.conversations.editsFile(store.folder, taskId, runId) ?? path.join(store.directory, 'edits', `${taskId}.json`);
   }
 
+  private planFileForTask(task: Task): string {
+    return this.requirePlans().filePath(task.branch);
+  }
+
   private async preview(task: Task, runId?: string) {
     const list = await readEditList(this.editsFile(task.id, runId));
-    return list ? previewEdits(this.requireStore().folder, list) : { files: [], failures: [] };
+    return list ? previewEdits(this.requireStore().folder, list, { planFile: this.planFileForTask(task) }) : { files: [], failures: [] };
   }
 
   private async previewSummary(task: Task, runId?: string): Promise<TaskPreviewSummary> {
@@ -807,9 +928,12 @@ export class Workbench {
       if (review && preview.failures.length === 0 && !this.reviewPreviewSignatures.has(review.submission.id)) {
         this.reviewPreviewSignatures.set(review.submission.id, previewSignature(preview));
       }
+      const planEntry = preview.files.find((file) => isPlanPath(file.path));
+      const checkedPlanSteps = planEntry ? [...findNewlyCheckedPlanSteps(planEntry.original, planEntry.proposed)] : [];
       return {
         notices: preview.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`),
         files: preview.files.map((file) => ({ path: file.path, create: file.original === undefined })),
+        ...(checkedPlanSteps.length > 0 ? { checkedPlanSteps } : {}),
       };
     } catch (error) {
       this.log.write('error', 'edits.preview.failed', { task: task.id, ...(runId ? { run: runId } : {}), diagnostic: acpErrorDiagnostic(error) });
@@ -821,11 +945,19 @@ export class Workbench {
     if (this.closing || !this.store) return;
     const folder = this.store.folder;
     const paths = new Set<string>();
+    const planFiles = new Set<string>();
+    const tasksById = new Map(this.tasks.map((task) => [task.id, task]));
     for (const review of this.conversations.reviews()) {
       if (review.binding.folder !== folder) continue;
-      for (const record of review.submission.records) paths.add(record.path);
+      const task = tasksById.get(review.binding.taskId);
+      for (const record of review.submission.records) {
+        paths.add(record.path);
+        if (isPlanPath(record.path) && this.plans) {
+          planFiles.add(this.plans.filePath(task ? task.branch : this.branch));
+        }
+      }
     }
-    await this.reviewWatcher.sync(folder, paths);
+    await this.reviewWatcher.sync(folder, paths, { planFiles });
   }
 
   /**
@@ -862,7 +994,7 @@ export class Workbench {
 
         const list = await readEditList(review.editsFile).catch(() => undefined);
         if (!list || list.records.length === 0) continue;
-        const preview = await previewEditsSettled(folder, list);
+        const preview = await previewEditsSettled(folder, list, 60, { planFile: this.planFileForTask(task) });
 
         // Re-check checked-out branch after async reads so an in-progress git checkout never triggers false re-proposal.
         const headAfter = await checkedOut(folder);
@@ -971,7 +1103,9 @@ export class Workbench {
       const diskContents = new Map<string, string>();
       await Promise.all(
         [...untouchedPaths].map(async (rel) => {
-          const text = await readFile(path.join(folder, rel), 'utf8').catch(() => '');
+          const text = isPlanPath(rel)
+            ? ((await readPlanFileContent(this.planFileForTask(task)).catch(() => undefined)) ?? '')
+            : await readFile(path.join(folder, rel), 'utf8').catch(() => '');
           diskContents.set(rel, text);
         }),
       );
@@ -994,13 +1128,15 @@ export class Workbench {
       throw new Error(
         'These edits no longer match your files. Click Accept to ask the agent to repair them against the current content, or Reject to discard this result.',
       );
-    const name = path.posix.basename(file.path);
+    const isPlan = isPlanPath(file.path);
+    const name = isPlan ? 'plan.md' : path.posix.basename(file.path);
+    const displayPath = isPlan ? formatPlanLabel(task.branch) : file.path;
     const left =
       file.original === undefined
         ? await this.documents.add(name, '', file.path, { folder, taskId: task.id, runId: effectiveRunId, side: 'base' })
         : vscode.Uri.file(file.absolute);
     const right = await this.documents.add(name, file.proposed, file.path, { folder, taskId: task.id, runId: effectiveRunId, side: 'proposed' });
-    const diffTitle = candLabel ? `${file.path} (${task.title} · ${candLabel})` : `${file.path} (${task.title})`;
+    const diffTitle = candLabel ? `${displayPath} (${task.title} · ${candLabel})` : `${displayPath} (${task.title})`;
     await vscode.commands.executeCommand('vscode.diff', left, right, diffTitle, { preview: true });
   }
 

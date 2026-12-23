@@ -49,6 +49,10 @@ describe('workbench webview client message validation', () => {
     { type: 'configure-acp' },
     { type: 'toggle-multi-run' },
     { type: 'create-task', requestId: 'req-1', prompt: 'Validate session tokens' },
+    { type: 'create-plan-task', requestId: 'req-plan-1', prompt: 'Design token rotation steps' },
+    { type: 'start-plan-step', line: 6, stepText: 'Extract token parser into src/auth/token.ts' },
+    { type: 'open-plan-editor' },
+    { type: 'clear-plan' },
     { type: 'stop-task', taskId: 't-1' },
     { type: 'stop-task', taskId: 't-1', runId: 'run-2' },
     { type: 'accept-edits', taskId: 't-1' },
@@ -84,6 +88,11 @@ describe('workbench webview client message validation', () => {
     { type: 'create-task', requestId: '', prompt: 'valid' },
     { type: 'create-task', requestId: 'r', prompt: 'a\0b' },
     { type: 'create-task', requestId: 'r', prompt: 'x'.repeat(100_001) },
+    { type: 'create-plan-task', requestId: 'r', prompt: '   ' },
+    { type: 'create-plan-task', requestId: '', prompt: 'valid' },
+    { type: 'start-plan-step', line: 0, stepText: 'Step' },
+    { type: 'start-plan-step', line: 2, stepText: '   ' },
+    { type: 'start-plan-step', line: 2, stepText: 'a\0b' },
     { type: 'stop-task', taskId: '' },
     { type: 'stop-task', taskId: 't-1', runId: '' },
     { type: 'accept-edits', taskId: 't-1', runId: 'a\0b' },
@@ -371,6 +380,24 @@ describe('workbench card view-model builder', () => {
 
   it('groups changed diff files into a sorted folder tree and compacts single-child folder chains', () => {
     expect(buildFileTree([{ path: 'README.md', create: false }])).toEqual([{ kind: 'file', name: 'README.md', path: 'README.md', create: false }]);
+    expect(
+      buildFileTree(
+        [
+          { path: 'src/index.ts', create: false },
+          { path: 'warden:plan.md', create: true },
+        ],
+        'feat/plan',
+      ),
+    ).toEqual([
+      { kind: 'file', name: 'Plan (feat/plan)', path: 'warden:plan.md', create: true },
+      {
+        kind: 'folder',
+        name: 'src',
+        folderPath: 'src',
+        fileCount: 1,
+        children: [{ kind: 'file', name: 'index.ts', path: 'src/index.ts', create: false }],
+      },
+    ]);
 
     const tree = buildFileTree([
       { path: 'README.md', create: false },
@@ -439,6 +466,100 @@ describe('workbench card view-model builder', () => {
 
     const emptyHistory = buildWorkbenchViewModel(baseState({ inputHistory: [] }), { setupRequired: false, previews: new Map() });
     expect(emptyHistory.inputHistory).toBeUndefined();
+  });
+
+  it('builds two-sided plan state, planCards and live step statuses without mixing task and plan input histories', () => {
+    const planMarkdown = [
+      '# Auth Rollout',
+      '',
+      'Stage token validation before rotating signing keys.',
+      '',
+      '## Phase 1',
+      '- [x] Audit session middleware',
+      '- [ ] Add expiry check in `src/auth.ts`',
+      '- [ ] Rotate signing keys',
+      '- [ ] Remove legacy fallback',
+    ].join('\n');
+
+    const model = buildWorkbenchViewModel(
+      baseState({
+        face: 'plan',
+        planMarkdown,
+        inputHistory: ['Task prompt'],
+        planInputHistory: ['Plan auth rollout'],
+        planTasks: ['t-plan-run'],
+        stepTasks: {
+          't-step-run': 'Rotate signing keys',
+        },
+        tasks: [
+          task('t-plan-run', 'Refine phase 2'),
+          task('t-plan-only-review', 'Draft initial plan'),
+          task('t-step-review', 'Add expiry check in src/auth.ts'),
+          task('t-step-run', 'Rotate signing keys'),
+        ],
+        running: ['t-plan-run', 't-step-run'],
+        reviewing: ['t-plan-only-review', 't-step-review'],
+        activity: {
+          't-plan-run': 'Running',
+          't-step-run': 'Running',
+        },
+        progress: {
+          't-plan-run': { activeAction: 'editing', activeFile: 'warden:plan.md', editCount: 1 },
+        },
+        details: {
+          't-plan-only-review': 'Proposed rollout checklist',
+          't-step-review': 'Validate expiry and check off step',
+        },
+      }),
+      {
+        setupRequired: false,
+        previews: new Map<string, TaskPreviewSummary>([
+          [
+            't-plan-only-review',
+            {
+              notices: [],
+              files: [{ path: 'warden:plan.md', create: false }],
+            },
+          ],
+          [
+            't-step-review',
+            {
+              notices: [],
+              files: [
+                { path: 'warden:plan.md', create: false },
+                { path: 'src/auth.ts', create: false },
+              ],
+              checkedPlanSteps: ['Add expiry check in `src/auth.ts`'],
+            },
+          ],
+        ]),
+      },
+    );
+
+    expect(model.face).toBe('plan');
+    expect(model.inputHistory).toEqual(['Task prompt']);
+    expect(model.planInputHistory).toEqual(['Plan auth rollout']);
+    expect(model.planCards?.map((card) => ({ id: card.id, status: card.status, statusLabel: card.statusLabel }))).toEqual([
+      { id: 't-plan-run', status: 'running', statusLabel: 'Editing branch plan' },
+      { id: 't-plan-only-review', status: 'review', statusLabel: 'Ready for Review' },
+    ]);
+    expect(model.plan).toEqual({
+      title: 'Auth Rollout',
+      summary: 'Stage token validation before rotating signing keys.',
+      totalSteps: 4,
+      completedSteps: 1,
+      sections: [
+        {
+          heading: 'Phase 1',
+          steps: [
+            { line: 6, text: 'Audit session middleware', status: 'done' },
+            { line: 7, text: 'Add expiry check in `src/auth.ts`', status: 'review', taskId: 't-step-review' },
+            { line: 8, text: 'Rotate signing keys', status: 'running', taskId: 't-step-run' },
+            { line: 9, text: 'Remove legacy fallback', status: 'todo' },
+          ],
+        },
+      ],
+    });
   });
 });
 

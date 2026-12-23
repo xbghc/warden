@@ -27,8 +27,10 @@ describe('ACP deterministic tool permissions', () => {
       { kind: 'other' as const, name: 'warden/remove_edit' },
       { kind: 'other' as const, name: 'warden:submit' },
       { kind: 'other' as const, name: 'mcp__warden__set_title' },
+      { kind: 'read' as const, name: 'mcp__warden__read_plan' },
       { kind: 'edit' as const, title: 'warden: add_edit' },
       { kind: 'other' as const, title: 'warden: set_title' },
+      { kind: 'other' as const, title: 'warden: read_plan' },
     ]) {
       expect(decidePermission(request(toolCall), [])).toEqual({
         decision: 'own_tool',
@@ -39,6 +41,10 @@ describe('ACP deterministic tool permissions', () => {
 
   it('never treats execute or diff/terminal requests as Warden edit tools', () => {
     expect(decidePermission(request({ kind: 'execute', name: 'add_edit' }), ['*'])).toEqual({
+      decision: 'declined_mutation',
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
+    expect(decidePermission(request({ kind: 'execute', name: 'read_plan' }), ['*'])).toEqual({
       decision: 'declined_mutation',
       outcome: { outcome: 'selected', optionId: 'reject' },
     });

@@ -10,11 +10,14 @@ import {
   EDIT_INSTRUCTIONS,
   EditSession,
   EditToolServer,
+  PLAN_INSTRUCTIONS,
+  PlanStore,
   ReviewFileWatcher,
   TaskStore,
   acpErrorMessage,
   checkedOut,
   composeSlotPrompt,
+  dataDirectory,
   fileEditStore,
   previewEdits,
   previewEditsSettled,
@@ -24,7 +27,7 @@ import {
   validateAcpBinding,
 } from '@warden/engine';
 import type { EditSubmission, EditVerdict } from '@warden/engine';
-import { DiagnosticLog, findTodos } from '@warden/shared';
+import { DiagnosticLog, findTodos, formatPlanLabel, formatPlanStepPrompt, isPlanPath, parsePlanDocument } from '@warden/shared';
 import type { Task, TodoComment } from '@warden/shared';
 import { formatUsage, parseCliArgs, type ParsedCliArgs } from './args.js';
 import { loadCliConfig, resolveAcpProfile, type LoadCliConfigOptions } from './config.js';
@@ -221,9 +224,11 @@ async function runCheckCommand(args: ParsedCliArgs, configOpts: LoadCliConfigOpt
   }
 }
 
+const openTaskStore = (cwd: string, io: CliIo) => new TaskStore(cwd, dataDirectory(cwd, io.env ?? process.env));
+
 async function runListCommand(args: ParsedCliArgs, io: CliIo): Promise<number> {
   await ensureFolder(args.cwd);
-  const store = new TaskStore(args.cwd);
+  const store = openTaskStore(args.cwd, io);
   const [{ tasks }, current] = await Promise.all([store.load(), checkedOut(args.cwd)]);
   if (args.json) {
     io.stdout.write(`${JSON.stringify({ folder: args.cwd, branch: current.branch, tasks }, null, 2)}\n`);
@@ -245,7 +250,7 @@ async function runListCommand(args: ParsedCliArgs, io: CliIo): Promise<number> {
 
 async function runDeleteCommand(args: ParsedCliArgs, taskIdQuery: string, io: CliIo): Promise<number> {
   await ensureFolder(args.cwd);
-  const store = new TaskStore(args.cwd);
+  const store = openTaskStore(args.cwd, io);
   const { tasks } = await store.load();
   const target = resolveTaskByIdOrPrefix(tasks, taskIdQuery);
   const editsDir = path.join(store.directory, 'edits');
@@ -262,7 +267,7 @@ async function runDeleteCommand(args: ParsedCliArgs, taskIdQuery: string, io: Cl
 
 async function runMoveBranchCommand(args: ParsedCliArgs, taskIdQuery: string, io: CliIo): Promise<number> {
   await ensureFolder(args.cwd);
-  const store = new TaskStore(args.cwd);
+  const store = openTaskStore(args.cwd, io);
   const [{ tasks }, current] = await Promise.all([store.load(), checkedOut(args.cwd)]);
   const target = resolveTaskByIdOrPrefix(tasks, taskIdQuery);
   await store.setBranch(target.id, current.branch);
@@ -304,6 +309,7 @@ async function runMultiTaskPrompt(
   prompt: string,
   explicitTitle: string | undefined,
   io: CliIo,
+  instructions = EDIT_INSTRUCTIONS,
 ): Promise<number> {
   await ensureFolder(args.cwd);
   const config = await loadCliConfig(configOpts);
@@ -341,8 +347,10 @@ async function runMultiTaskPrompt(
     };
   });
 
-  const store = new TaskStore(args.cwd);
+  const store = openTaskStore(args.cwd, io);
+  const plans = new PlanStore(args.cwd, store.directory);
   const current = await checkedOut(args.cwd);
+  const planFile = plans.filePath(current.branch);
   const title = deriveTitle(prompt, explicitTitle);
   const allAnthropic = resolvedSlots.every((slot) => slot.target.kind === 'anthropic');
   const task = await store.create({
@@ -395,11 +403,15 @@ async function runMultiTaskPrompt(
   const multiWatcher = new ReviewFileWatcher(() => triggerMultiDiskCheck());
   const syncMultiWatcher = () => {
     const paths = new Set<string>();
+    const planFiles = new Set<string>();
     const pendingItems = [...(activeMultiPrompt ? [activeMultiPrompt.item] : []), ...readyQueue, ...deferredQueue];
     for (const entry of pendingItems) {
-      for (const rec of entry.submission.records) paths.add(rec.path);
+      for (const rec of entry.submission.records) {
+        paths.add(rec.path);
+        if (isPlanPath(rec.path)) planFiles.add(planFile);
+      }
     }
-    void multiWatcher.sync(args.cwd, paths);
+    void multiWatcher.sync(args.cwd, paths, { planFiles });
   };
   triggerMultiDiskCheck = () => {
     void (async () => {
@@ -418,7 +430,7 @@ async function runMultiTaskPrompt(
           for (let i = queue.length - 1; i >= 0; i--) {
             const entry = queue[i]!;
             if (entry.signal.aborted) continue;
-            const latest = await previewEditsSettled(args.cwd, entry.slot.edits!.snapshot().list).catch(() => undefined);
+            const latest = await previewEditsSettled(args.cwd, entry.slot.edits!.snapshot().list, undefined, { planFile }).catch(() => undefined);
             if (!latest || latest.failures.length === 0) continue;
             const after = await checkedOut(args.cwd);
             if (task.branch !== null && after.branch !== task.branch) return;
@@ -434,7 +446,7 @@ async function runMultiTaskPrompt(
 
         const currentPrompt = activeMultiPrompt;
         if (currentPrompt && !currentPrompt.item.signal.aborted && !currentPrompt.abort.signal.aborted) {
-          const latest = await previewEditsSettled(args.cwd, currentPrompt.item.slot.edits!.snapshot().list).catch(() => undefined);
+          const latest = await previewEditsSettled(args.cwd, currentPrompt.item.slot.edits!.snapshot().list, undefined, { planFile }).catch(() => undefined);
           if (latest && latest.failures.length > 0) {
             const after = await checkedOut(args.cwd);
             if (task.branch === null || after.branch === task.branch) {
@@ -518,6 +530,7 @@ async function runMultiTaskPrompt(
   const launchSlot = async (slot: RuntimeSlot): Promise<void> => {
     slot.edits = new EditSession({
       root: args.cwd,
+      planFile,
       store: fileEditStore(slot.editsFile),
       log,
       titled: (newTitle) => applySlotTitle(slot.runId, newTitle),
@@ -580,6 +593,7 @@ async function runMultiTaskPrompt(
           binding,
           model: slot.target.model,
           edits: slot.edits,
+          instructions,
           client: io.client ?? (() => new Anthropic()),
           validate,
           changed: () => {},
@@ -596,7 +610,7 @@ async function runMultiTaskPrompt(
           binding,
           validate,
           tools: {
-            instructions: EDIT_INSTRUCTIONS,
+            instructions,
             mcpServers: [tools.descriptor()],
             turnStarted: () => {
               slot.edits!.turnStarted();
@@ -665,9 +679,9 @@ async function runMultiTaskPrompt(
       if (!current) continue;
       const activeReview = current;
       const { slot, submission, signal } = activeReview;
-      const preview = await previewEdits(args.cwd, slot.edits!.snapshot().list);
+      const preview = await previewEdits(args.cwd, slot.edits!.snapshot().list, { planFile });
       const headerLine = `[Candidate ${slot.index + 1}/${runtimeSlots.length}: ${slot.label} (${slot.agentDisplay})]${slot.promptNote ? ` — "${slot.promptNote}"` : ''}`;
-      io.stdout.write(`\n${headerLine}\n${formatSubmissionReview(preview, submission, { color: args.color })}\n\n`);
+      io.stdout.write(`\n${headerLine}\n${formatSubmissionReview(preview, submission, { color: args.color, branch: task.branch })}\n\n`);
 
       while (!signal.aborted && !stopped && !acceptedSlot) {
         const hasOtherCandidates =
@@ -794,16 +808,19 @@ async function runTaskPrompt(
   prompt: string,
   explicitTitle: string | undefined,
   io: CliIo,
+  instructions = EDIT_INSTRUCTIONS,
 ): Promise<number> {
-  if (args.multi) return runMultiTaskPrompt(args, configOpts, prompt, explicitTitle, io);
+  if (args.multi) return runMultiTaskPrompt(args, configOpts, prompt, explicitTitle, io, instructions);
   await ensureFolder(args.cwd);
   const config = await loadCliConfig(configOpts);
   const channel = args.channel ?? config.channel;
   const model = args.model ?? config.anthropicModel;
   const profile = channel === 'acp' ? resolveAcpProfile(config, args.profileId) : undefined;
 
-  const store = new TaskStore(args.cwd);
+  const store = openTaskStore(args.cwd, io);
+  const plans = new PlanStore(args.cwd, store.directory);
   const current = await checkedOut(args.cwd);
+  const planFile = plans.filePath(current.branch);
   const title = deriveTitle(prompt, explicitTitle);
   const task = await store.create({
     title,
@@ -851,12 +868,13 @@ async function runTaskPrompt(
   };
   const edits = new EditSession({
     root: args.cwd,
+    planFile,
     store: fileEditStore(editsFile),
     log,
     titled: (newTitle) => applyAgentTitle(newTitle, true),
     review: async (submission, signal): Promise<EditVerdict> => {
-      const preview = await previewEdits(args.cwd, edits.snapshot().list);
-      io.stdout.write(`\n${formatSubmissionReview(preview, submission, { color: args.color })}\n\n`);
+      const preview = await previewEdits(args.cwd, edits.snapshot().list, { planFile });
+      io.stdout.write(`\n${formatSubmissionReview(preview, submission, { color: args.color, branch: task.branch })}\n\n`);
 
       const promptAbort = new AbortController();
       const onOuterAbort = () => promptAbort.abort();
@@ -870,7 +888,7 @@ async function runTaskPrompt(
           try {
             const now = await checkedOut(args.cwd);
             if (task.branch !== null && now.branch !== task.branch) return;
-            const latest = await previewEditsSettled(args.cwd, edits.snapshot().list).catch(() => undefined);
+            const latest = await previewEditsSettled(args.cwd, edits.snapshot().list, undefined, { planFile }).catch(() => undefined);
             if (!latest || latest.failures.length === 0) return;
             const after = await checkedOut(args.cwd);
             if (task.branch !== null && after.branch !== task.branch) return;
@@ -885,6 +903,7 @@ async function runTaskPrompt(
       await watcher.sync(
         args.cwd,
         submission.records.map((record) => record.path),
+        { planFiles: submission.records.some((record) => isPlanPath(record.path)) ? [planFile] : [] },
       );
       if (preview.failures.length > 0) watcher.poke();
 
@@ -950,6 +969,7 @@ async function runTaskPrompt(
         binding,
         model,
         edits,
+        instructions,
         client: io.client ?? (() => new Anthropic()),
         validate,
         changed: () => {},
@@ -966,7 +986,7 @@ async function runTaskPrompt(
         binding,
         validate,
         tools: {
-          instructions: EDIT_INSTRUCTIONS,
+          instructions,
           mcpServers: [tools.descriptor()],
           turnStarted: () => {
             edits.turnStarted();
@@ -1037,6 +1057,76 @@ async function runTaskPrompt(
   }
 }
 
+async function runPlanCommand(
+  args: ParsedCliArgs,
+  configOpts: LoadCliConfigOptions,
+  command: Extract<ParsedCliArgs['command'], { kind: 'plan' }>,
+  io: CliIo,
+): Promise<number> {
+  await ensureFolder(args.cwd);
+  const store = openTaskStore(args.cwd, io);
+  const plans = new PlanStore(args.cwd, store.directory);
+  const current = await checkedOut(args.cwd);
+  const filePath = plans.filePath(current.branch);
+
+  if (command.clear) {
+    await plans.clear(current.branch);
+    if (args.json) {
+      io.stdout.write(`${JSON.stringify({ folder: args.cwd, branch: current.branch, filePath, cleared: true }, null, 2)}\n`);
+    } else {
+      io.stdout.write(`Cleared ${formatPlanLabel(current.branch)}.\n`);
+    }
+    return 0;
+  }
+
+  if (command.step !== undefined) {
+    const existing = await plans.read(current.branch);
+    if (!existing) {
+      throw new Error(`No plan saved for ${current.branch ? `branch "${current.branch}"` : 'this folder'}. Create one with: warden plan "<goal>"`);
+    }
+    const parsed = parsePlanDocument(existing);
+    const steps = parsed.sections.flatMap((section) => section.steps);
+    const step = steps[command.step - 1];
+    if (!step) {
+      throw new Error(`Plan has ${steps.length} ${steps.length === 1 ? 'step' : 'steps'}; step #${command.step} does not exist.`);
+    }
+    const stepPrompt = formatPlanStepPrompt(step.text);
+    const stepTitle = command.title ?? step.text.slice(0, 200);
+    return runTaskPrompt(args, configOpts, stepPrompt, stepTitle, io, EDIT_INSTRUCTIONS);
+  }
+
+  if (command.prompt) {
+    return runTaskPrompt(args, configOpts, command.prompt, command.title, io, PLAN_INSTRUCTIONS);
+  }
+
+  const existing = await plans.read(current.branch);
+  if (args.json) {
+    io.stdout.write(
+      `${JSON.stringify(
+        {
+          folder: args.cwd,
+          branch: current.branch,
+          filePath,
+          exists: Boolean(existing),
+          ...(existing ? { markdown: existing, parsed: parsePlanDocument(existing) } : {}),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return 0;
+  }
+
+  if (!existing) {
+    io.stdout.write(`No plan saved for ${args.cwd}${current.branch ? ` (branch: ${current.branch})` : ''}.\nFile: ${filePath}\n`);
+    return 0;
+  }
+
+  const parsed = parsePlanDocument(existing);
+  io.stdout.write(`${formatPlanLabel(current.branch)} — ${parsed.completedSteps}/${parsed.totalSteps} complete\nFile: ${filePath}\n\n${existing.trimEnd()}\n`);
+  return 0;
+}
+
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
   const env = io.env ?? process.env;
   const defaultColor = Boolean(io.isTTY) && !('NO_COLOR' in env) && env.TERM !== 'dumb';
@@ -1076,6 +1166,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         return await runMoveBranchCommand(args, args.command.taskId, io);
       case 'todos':
         return await runTodosCommand(args, args.command.subpath, io);
+      case 'plan':
+        return await runPlanCommand(args, configOpts, args.command, io);
       case 'todo': {
         await ensureFolder(args.cwd);
         const { filePart, lineNumber } = parseTodoLocation(args.command.target);

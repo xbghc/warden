@@ -7,6 +7,7 @@ export interface ApiSessionOptions {
   binding: AcpBinding;
   model: string;
   edits: EditSession;
+  instructions?: string;
   /** Created on first use, so a missing credential is reported on the task that needs it. */
   client(): Anthropic;
   validate(): Promise<void>;
@@ -59,6 +60,7 @@ export class ApiSession {
       model: this.options.model,
       root: this.options.binding.folder,
       session: this.options.edits,
+      ...(this.options.instructions ? { instructions: this.options.instructions } : {}),
       log: this.options.log,
       onText: (delta) => {
         if (this.reply.length < MAX_REPLY) this.reply = (this.reply + delta).slice(0, MAX_REPLY);

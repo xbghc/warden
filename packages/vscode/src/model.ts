@@ -26,8 +26,18 @@ export interface WorkbenchState {
   multiRunEnabled?: boolean;
   /** Number of candidate slots configured in `warden.multiRunAgents`. */
   multiRunCount?: number;
+  /** User-selected face of the Workbench sidebar (`tasks` front or `plan` back). Never auto-flipped. */
+  face?: 'tasks' | 'plan';
+  /** Saved Markdown plan for the checked-out branch, if non-empty. */
+  planMarkdown?: string;
   /** Previously submitted task prompts in chronological order for Up/Down recall in the composer. */
   inputHistory?: string[];
+  /** Previously submitted plan prompts in chronological order for Up/Down recall on the Plan face. */
+  planInputHistory?: string[];
+  /** IDs of tasks created from the Plan face composer so they render in place on the Plan face. */
+  planTasks?: string[];
+  /** Normalized step key (`normalizePlanStepKey`) for tasks launched via a plan step's Start action. */
+  stepTasks?: Record<string, string>;
   /** Tasks whose agent submitted edits and is waiting for the user (deduplicated task IDs). */
   reviewing: string[];
   /** Tasks currently connecting or running without a waiting submission. */

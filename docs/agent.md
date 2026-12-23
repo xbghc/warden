@@ -11,7 +11,7 @@ instructions Warden gives every agent say so, and each channel enforces as much 
 | --- | --- | --- |
 | Model reached through | An ACP agent process configured in `warden.acpAgents` | The Anthropic Messages API, called by Warden |
 | Model and session options | `model`, `mode`, `thoughtLevel` and `configOptions` in the `warden.acpAgents` profile | `warden.anthropicModel` |
-| Tools the model has | The agent's own, plus Warden's four edit tools over MCP | Seven supplied by Warden: read, list, search and the four edit tools |
+| Tools the model has | The agent's own, plus Warden's MCP tools (`add_edit`, `add_file`, `remove_edit`, `submit`, `set_title`, `read_plan`) | Nine supplied by Warden: read, list, search and the six task/plan tools |
 | Can the model write or run commands | Only if the agent does so without asking; requests are declined | No such tool exists |
 | Permission prompts | None: configured tools are approved once and all others declined | None |
 | How long `submit` may wait | Until the agent's MCP tool timeout | Without limit |
@@ -76,9 +76,9 @@ A relay that cannot reach Warden exits with the reason on its stderr, prefixed `
 There are no interactive permission prompts. Warden answers every `session/request_permission`
 immediately in this order:
 
-1. Warden's own four MCP edit tools (`add_edit`, `add_file`, `remove_edit`, `submit`), when carrying
-   no diff or terminal content and not of kind `execute`, get the offered unique `allow_once`
-   option.
+1. Warden's own six MCP tools (`add_edit`, `add_file`, `remove_edit`, `submit`, `set_title`,
+   `read_plan`), when carrying no diff or terminal content and not of kind `execute`, get the
+   offered unique `allow_once` option.
 2. A request of kind `edit`, `delete`, `move` or `execute`, or one carrying a diff or terminal
    content, gets the offered `reject_once` option, or is cancelled when none is offered.
 3. Every other request is matched against the profile's `allowedTools`, or `warden.acpAllowedTools`

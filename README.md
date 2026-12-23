@@ -68,14 +68,16 @@ code --install-extension packages/vscode/warden-1.14.1.vsix
 
 ## The loop
 
-1. **Start a task.** Enter what should change in the sidebar composer (or click **Implement with
-   Warden** on a `TODO` or `FIXME` comment to pre-fill the composer), toggle **Multi-Run (`N×`)** if
-   desired (or pass `-M` / `--multi` in the CLI), and press **Enter**. Nothing is copied or
-   branched, and the agent starts immediately in its own card — or launches all candidate slots
-   configured in `warden.multiRunAgents` in parallel for the same task, using different ACP
-   profiles, Anthropic models or per-slot instructions without worktrees. Use **Stop** on the card
-   to stop a running task or candidate; if a run finishes without calling `submit`, delete the card
-   and create a clearer task.
+1. **Start a task (or plan steps first).** Enter what should change in the sidebar composer (or
+   click **Implement with Warden** on a `TODO` or `FIXME` comment to pre-fill the composer), toggle
+   **Multi-Run (`N×`)** if desired (or pass `-M` / `--multi` in the CLI), and press **Enter** — or
+   flip the sidebar title bar to **Plan View** (`warden plan "<goal>"` in the CLI) to draft and
+   review a branch-scoped Markdown checklist outside your repo and **Start** steps one by one.
+   Nothing is copied or branched, and the agent starts immediately in its own card — or launches
+   all candidate slots configured in `warden.multiRunAgents` in parallel for the same task, using
+   different ACP profiles, Anthropic models or per-slot instructions without worktrees. Use **Stop**
+   on the card to stop a running task or candidate; if a run finishes without calling `submit`,
+   delete the card and create a clearer task.
 2. **Review.** When an agent submits, the task card shows **Ready for Review** (with candidate tabs
    when Multi-Run is enabled) alongside the summary and changed files. Selecting a file opens a
    native diff of your current file against that candidate's proposed content.

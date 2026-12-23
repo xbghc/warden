@@ -1,5 +1,8 @@
+import { formatPlanLabel, isPlanPath, normalizePlanStepKey, parsePlanDocument } from '@warden/shared';
 import type { Task } from '@warden/shared';
 import type { WorkbenchState } from '../model.js';
+
+export type WorkbenchFace = 'tasks' | 'plan';
 
 export interface WorkbenchFileItem {
   path: string;
@@ -31,7 +34,7 @@ function compareTreeNames(a: string, b: string): number {
  * Group a flat list of changed files into a sorted directory tree, compacting single-child
  * directory chains (e.g. `packages/vscode/src/webview`) so narrow sidebars show full filenames.
  */
-export function buildFileTree(files: readonly WorkbenchFileItem[]): WorkbenchFileTreeNode[] {
+export function buildFileTree(files: readonly WorkbenchFileItem[], branch: string | null = null): WorkbenchFileTreeNode[] {
   interface DirBuilder {
     name: string;
     folderPath: string;
@@ -39,9 +42,19 @@ export function buildFileTree(files: readonly WorkbenchFileItem[]): WorkbenchFil
     files: WorkbenchFileTreeFile[];
   }
 
+  const planNodes: WorkbenchFileTreeFile[] = [];
   const root: DirBuilder = { name: '', folderPath: '', dirs: new Map(), files: [] };
 
   for (const item of files) {
+    if (isPlanPath(item.path)) {
+      planNodes.push({
+        kind: 'file',
+        name: formatPlanLabel(branch),
+        path: item.path,
+        create: item.create,
+      });
+      continue;
+    }
     const normalized = item.path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
     if (!normalized) continue;
     const segments = normalized.split('/').filter(Boolean);
@@ -94,7 +107,7 @@ export function buildFileTree(files: readonly WorkbenchFileItem[]): WorkbenchFil
     return { nodes: [...folderNodes, ...sortedFiles], fileCount: totalFiles };
   };
 
-  return finalize(root).nodes;
+  return [...planNodes, ...finalize(root).nodes];
 }
 
 export type WorkbenchCardStatus = 'review' | 'running' | 'stopping' | 'stopped' | 'rejected' | 'no_submission' | 'failed' | 'idle';
@@ -307,13 +320,40 @@ export class ComposerHistory {
   }
 }
 
+export type WorkbenchPlanStepStatus = 'done' | 'review' | 'running' | 'todo';
+
+export interface WorkbenchPlanStepItem {
+  line: number;
+  text: string;
+  status: WorkbenchPlanStepStatus;
+  taskId?: string;
+}
+
+export interface WorkbenchPlanSectionView {
+  heading?: string;
+  notes?: string;
+  steps: WorkbenchPlanStepItem[];
+}
+
+export interface WorkbenchPlanView {
+  title: string;
+  summary?: string;
+  totalSteps: number;
+  completedSteps: number;
+  sections: WorkbenchPlanSectionView[];
+}
+
 export interface WorkbenchViewModel {
   mode: 'loading' | 'setup' | 'ready';
+  face?: WorkbenchFace;
   branch: string | null;
   bannerError?: string;
   multiRunEnabled?: boolean;
   multiRunCount?: number;
   inputHistory?: string[];
+  planInputHistory?: string[];
+  plan?: WorkbenchPlanView;
+  planCards?: WorkbenchTaskCard[];
   cards: WorkbenchTaskCard[];
   applied: WorkbenchAppliedRow[];
   branches: WorkbenchBranchGroup[];
@@ -335,6 +375,7 @@ export function cardsForTab(model: WorkbenchViewModel, tab: 'active' | 'review')
 export interface TaskPreviewSummary {
   files: WorkbenchFileItem[];
   notices: string[];
+  checkedPlanSteps?: readonly string[];
 }
 
 export type WorkbenchHostMessage =
@@ -349,6 +390,10 @@ export type WorkbenchClientMessage =
   | { type: 'configure-acp' }
   | { type: 'toggle-multi-run' }
   | { type: 'create-task'; requestId: string; prompt: string }
+  | { type: 'create-plan-task'; requestId: string; prompt: string }
+  | { type: 'start-plan-step'; line: number; stepText: string }
+  | { type: 'open-plan-editor' }
+  | { type: 'clear-plan' }
   | { type: 'stop-task'; taskId: string; runId?: string }
   | { type: 'accept-edits'; taskId: string; runId?: string }
   | { type: 'reject-edits'; taskId: string; runId?: string }
@@ -379,12 +424,22 @@ export function parseWorkbenchClientMessage(value: unknown): WorkbenchClientMess
     case 'ready':
     case 'configure-acp':
     case 'toggle-multi-run':
+    case 'open-plan-editor':
+    case 'clear-plan':
       return { type: raw.type };
-    case 'create-task': {
+    case 'create-task':
+    case 'create-plan-task': {
       const prompt = raw.prompt;
       if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 100_000 || prompt.includes('\0'))
         throw new Error('Task descriptions must contain 1–100,000 characters.');
-      return { type: 'create-task', requestId: id('requestId'), prompt: prompt.trim() };
+      return { type: raw.type, requestId: id('requestId'), prompt: prompt.trim() };
+    }
+    case 'start-plan-step': {
+      const line = raw.line;
+      const stepText = raw.stepText;
+      if (!Number.isSafeInteger(line) || (line as number) < 1) throw new Error('Invalid plan step line.');
+      if (typeof stepText !== 'string' || !stepText.trim() || stepText.length > 10_000 || stepText.includes('\0')) throw new Error('Invalid plan step text.');
+      return { type: 'start-plan-step', line: line as number, stepText: stepText.trim() };
     }
     case 'stop-task':
     case 'accept-edits':
@@ -409,6 +464,7 @@ export function parseWorkbenchClientMessage(value: unknown): WorkbenchClientMess
 }
 
 function compactRunningPath(relativePath: string): string {
+  if (isPlanPath(relativePath)) return 'branch plan';
   if (relativePath.length <= 32) return relativePath;
   const parts = relativePath.split('/');
   return parts.length >= 2 ? parts.slice(-2).join('/') : relativePath.slice(-32);
@@ -758,13 +814,79 @@ export function buildWorkbenchViewModel(
       }),
   }));
 
+  const planTaskSet = new Set(state.planTasks ?? []);
+  const isPlanOnlyFiles = (files: readonly WorkbenchFileItem[]) => files.length > 0 && files.every((item) => isPlanPath(item.path));
+  const planCards = cards.filter((card) => {
+    if (planTaskSet.has(card.id)) return true;
+    if (card.candidates?.length) {
+      const ready = card.candidates.filter((cand) => cand.status === 'review');
+      return ready.length > 0 && ready.every((cand) => isPlanOnlyFiles(cand.files));
+    }
+    return card.status === 'review' && isPlanOnlyFiles(card.files);
+  });
+
+  let plan: WorkbenchPlanView | undefined;
+  if (state.planMarkdown && state.planMarkdown.trim().length > 0) {
+    const parsed = parsePlanDocument(state.planMarkdown);
+    const stepLive = new Map<string, { status: 'review' | 'running'; taskId: string }>();
+    const recordStepState = (stepKey: string, status: 'review' | 'running', taskId: string) => {
+      const existing = stepLive.get(stepKey);
+      if (!existing || (existing.status === 'running' && status === 'review')) {
+        stepLive.set(stepKey, { status, taskId });
+      }
+    };
+
+    for (const card of cards) {
+      const linkedStep = state.stepTasks?.[card.id];
+      if (linkedStep) {
+        if (card.status === 'review') recordStepState(linkedStep, 'review', card.id);
+        else if (card.status === 'running' || card.status === 'stopping') recordStepState(linkedStep, 'running', card.id);
+      }
+      if (card.status === 'review') {
+        if (card.candidates?.length) {
+          for (const cand of card.candidates) {
+            if (cand.status !== 'review') continue;
+            for (const key of options.candidatePreviews?.get(`${card.id}:${cand.runId}`)?.checkedPlanSteps ?? []) {
+              recordStepState(key, 'review', card.id);
+            }
+          }
+        } else {
+          for (const key of options.previews.get(card.id)?.checkedPlanSteps ?? []) {
+            recordStepState(key, 'review', card.id);
+          }
+        }
+      }
+    }
+
+    plan = {
+      title: parsed.title,
+      ...(parsed.summary ? { summary: parsed.summary } : {}),
+      totalSteps: parsed.totalSteps,
+      completedSteps: parsed.completedSteps,
+      sections: parsed.sections.map((section) => ({
+        ...(section.heading ? { heading: section.heading } : {}),
+        ...(section.notes ? { notes: section.notes } : {}),
+        steps: section.steps.map((step) => {
+          if (step.checked) return { line: step.line, text: step.text, status: 'done' as const };
+          const live = stepLive.get(normalizePlanStepKey(step.text));
+          if (live) return { line: step.line, text: step.text, status: live.status, taskId: live.taskId };
+          return { line: step.line, text: step.text, status: 'todo' as const };
+        }),
+      })),
+    };
+  }
+
   return {
     mode: 'ready',
+    ...(state.face ? { face: state.face } : {}),
     branch: state.branch,
     ...(bannerError ? { bannerError } : {}),
     ...(state.multiRunEnabled !== undefined ? { multiRunEnabled: state.multiRunEnabled } : {}),
     ...(state.multiRunCount !== undefined ? { multiRunCount: state.multiRunCount } : {}),
     ...(state.inputHistory && state.inputHistory.length > 0 ? { inputHistory: [...state.inputHistory] } : {}),
+    ...(state.planInputHistory && state.planInputHistory.length > 0 ? { planInputHistory: [...state.planInputHistory] } : {}),
+    ...(plan ? { plan } : {}),
+    ...(planCards.length > 0 ? { planCards } : {}),
     cards,
     applied,
     branches,

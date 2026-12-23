@@ -18,6 +18,8 @@ exports.run = async () => {
   assert(extension, 'extension is installed');
   const viewTitleCommands = (extension.packageJSON.contributes?.menus?.['view/title'] ?? []).map((entry) => entry.command);
   assert(!viewTitleCommands.includes('warden.createTask'), 'the sidebar view title omits the redundant + New Task button');
+  assert(viewTitleCommands.includes('warden.showPlanView'), 'the sidebar view title contributes Switch to Plan View');
+  assert(viewTitleCommands.includes('warden.showTasksView'), 'the sidebar view title contributes Switch to Tasks View');
   const workbench = await extension.activate();
   const readme = path.join(fixture.root, 'README.md');
   const added = path.join(fixture.root, 'notes', 'new.txt');
@@ -589,4 +591,111 @@ exports.run = async () => {
     recordedHistory,
     'input history persists in workspaceState for recall across window reloads',
   );
+
+  console.log(
+    'Checking Two-Sided Workbench: user-controlled flipping, Plan view composer, native Markdown diff & comments, step dispatch, editor sync and branch isolation',
+  );
+  assert.equal((await model()).face, 'tasks', 'Workbench starts on the Tasks face by default');
+  assert.equal((await model()).plan, undefined, 'no plan exists on the checked-out branch initially');
+
+  await vscode.commands.executeCommand('warden.showPlanView');
+  assert.equal((await model()).face, 'plan', 'Switch to Plan View flips to the Plan face');
+  assert.equal(workbench.workspaceState.get('warden.viewFace'), 'plan', 'selected face persists in workspaceState');
+
+  // Creating a plan task from the Plan composer keeps the user on the Plan face, records planInputHistory separately, and renders in planCards.
+  await sendViewAction({ type: 'create-plan-task', requestId: 'req-plan-1', prompt: 'Plan greeting rollout' });
+  const planTask = workbench.tasks.at(-1);
+  await eventually(() => workbench.state().reviewing.includes(planTask.id), 'the plan task to submit warden:plan.md for review');
+  const planReviewModel = await model();
+  assert.equal(planReviewModel.face, 'plan', 'plan submission never auto-flips away from the Plan face');
+  assert.deepEqual(planReviewModel.planInputHistory, ['Plan greeting rollout'], 'plan composer history is stored independently');
+  assert(!planReviewModel.inputHistory?.includes('Plan greeting rollout'), 'plan prompts do not pollute task composer history');
+  assert.equal(planReviewModel.planCards?.length, 1, 'active/reviewing plan card renders directly on the Plan face');
+  assert.deepEqual(planReviewModel.planCards[0].files, [{ path: 'warden:plan.md', create: true }]);
+
+  // Opening diff on warden:plan.md opens native vscode.diff on .md and supports inline diff comments!
+  await sendViewAction({ type: 'open-diff', taskId: planTask.id, path: 'warden:plan.md' });
+  const planDiff = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+  assert(planDiff instanceof vscode.TabInputTextDiff, 'plan review uses VS Code native diff editor');
+  assert.match(planDiff.modified.path, /\/plan\.md$/, 'plan diff snapshot uses .md extension for Markdown highlighting');
+  assert.match((await vscode.workspace.openTextDocument(planDiff.modified)).getText(), /# Release Plan/);
+
+  const planCommentThread = workbench.reviewComments.createThread(planDiff.modified, new vscode.Range(5, 0, 5, 10));
+  await vscode.commands.executeCommand('warden.submitDiffComment', { thread: planCommentThread, text: 'Add third step' });
+  await eventually(
+    async () =>
+      workbench.state().reviewing.includes(planTask.id) &&
+      (await vscode.workspace.openTextDocument(planDiff.modified)).getText().includes('Verify release notes'),
+    'inline diff comment on warden:plan.md to revise the proposed plan in place',
+  );
+
+  // Accepting the plan writes the external branch plan without touching workspace files and without flipping faces.
+  await sendViewAction({ type: 'accept-edits', taskId: planTask.id });
+  await eventually(() => workbench.tasks.find((row) => row.id === planTask.id)?.status === 'applied', 'the plan task to apply');
+  assert.equal(await exists(path.join(fixture.root, 'plan.md')), false, 'external branch plan never creates plan.md inside the user folder');
+
+  const activePlanModel = await model();
+  assert.equal(activePlanModel.face, 'plan', 'accepting a plan keeps the user on the Plan face');
+  assert.equal(activePlanModel.plan?.title, 'Release Plan');
+  assert.equal(activePlanModel.plan?.totalSteps, 3);
+  assert.equal(activePlanModel.plan?.completedSteps, 0);
+  assert.equal(activePlanModel.plan?.sections[0]?.steps[0]?.text, 'Update greeting header');
+  assert.equal(activePlanModel.plan?.sections[0]?.steps[0]?.status, 'todo');
+
+  // Starting a planned step launches a background task without flipping faces, tracks step status, and updates code + plan atomically on accept.
+  const firstStep = activePlanModel.plan.sections[0].steps[0];
+  await sendViewAction({ type: 'start-plan-step', line: firstStep.line, stepText: firstStep.text });
+  const stepTask = workbench.tasks.at(-1);
+  assert.equal(stepTask.title, 'Update greeting header');
+  assert.equal((await model()).face, 'plan', 'starting a step never auto-flips to the Tasks face');
+
+  await eventually(() => workbench.state().reviewing.includes(stepTask.id), 'the planned step task to reach review');
+  const stepReviewModel = await model();
+  assert.equal(stepReviewModel.face, 'plan', 'a step reaching Ready for Review never auto-flips faces');
+  assert.deepEqual(
+    stepReviewModel.plan?.sections[0]?.steps.map((s) => [s.text, s.status, s.taskId]),
+    [
+      ['Update greeting header', 'review', stepTask.id],
+      ['Add rollout note', 'todo', undefined],
+      ['Verify release notes', 'todo', undefined],
+    ],
+  );
+
+  await sendViewAction({ type: 'accept-edits', taskId: stepTask.id });
+  await eventually(() => workbench.tasks.find((row) => row.id === stepTask.id)?.status === 'applied', 'the planned step task to apply');
+  assert.equal(await read(path.join(fixture.root, 'notes', 'planned-step.txt')), 'Completed: Update greeting header\n');
+  const afterStepModel = await model();
+  assert.equal(afterStepModel.plan?.completedSteps, 1);
+  assert.equal(afterStepModel.plan?.sections[0]?.steps[0]?.status, 'done');
+
+  // Opening the branch plan directly in the editor and saving edits refreshes the structured Plan view live.
+  await sendViewAction({ type: 'open-plan-editor' });
+  const planEditor = vscode.window.activeTextEditor;
+  assert(planEditor?.document.uri.fsPath.endsWith('.md'), 'open-plan-editor opens the external Markdown plan file');
+  await planEditor.edit((eb) => eb.replace(new vscode.Range(0, 0, 0, '# Release Plan'.length), '# Edited Release Plan'));
+  await planEditor.document.save();
+  await eventually(async () => (await model()).plan?.title === 'Edited Release Plan', 'saving the plan file in VS Code to refresh the Plan view live');
+
+  // Branch checkouts isolate branch plans automatically.
+  await checkout('other');
+  await eventually(
+    async () => workbench.state().branch === 'other' && (await model()).plan === undefined,
+    'checking out another branch to show its own empty plan',
+  );
+  await checkout('feature');
+  await eventually(
+    async () => workbench.state().branch === 'feature' && (await model()).plan?.title === 'Edited Release Plan',
+    'returning to the branch to restore its plan',
+  );
+
+  // Clear Plan removes the branch plan after confirmation; Toggle Plan View flips back to Tasks cleanly.
+  workbench.confirm = async () => false;
+  await sendViewAction({ type: 'clear-plan' });
+  assert.equal((await model()).plan?.title, 'Edited Release Plan', 'declining Clear Plan keeps the branch plan');
+  workbench.confirm = async () => true;
+  await sendViewAction({ type: 'clear-plan' });
+  await eventually(async () => (await model()).plan === undefined, 'confirming Clear Plan removes the branch plan');
+
+  await vscode.commands.executeCommand('warden.togglePlanView');
+  assert.equal((await model()).face, 'tasks', 'Toggle Plan View flips back to the Tasks face');
 };

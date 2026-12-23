@@ -314,4 +314,54 @@ describe('Warden stdio JSON-RPC server (warden rpc)', () => {
       await rpc.close();
     }
   });
+
+  it('supports branch-scoped planning (getPlan, createPlanTask, startPlanStep, clearPlan) over JSON-RPC', async () => {
+    await mkdir(path.join(projectDir, '.git', 'refs', 'heads'), { recursive: true });
+    await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+
+    const rpc = startRpcSession();
+    try {
+      await rpc.call('initialize');
+
+      const initialPlan = await rpc.call<{ branch: string | null; filePath: string; exists: boolean }>('getPlan');
+      expect(initialPlan.branch).toBe('main');
+      expect(initialPlan.exists).toBe(false);
+      expect(initialPlan.filePath.startsWith(dataDir)).toBe(true);
+
+      const planTask = await rpc.call<{ taskId: string }>('createPlanTask', { prompt: 'Plan greeting rollout' });
+      const reviewPlanState = await rpc.waitForState((s) => s.tasks.some((t) => t.id === planTask.taskId && t.status === 'review'));
+      const planCard = reviewPlanState.tasks.find((t) => t.id === planTask.taskId)!;
+      expect(planCard.files).toHaveLength(1);
+      expect(planCard.files[0]?.path).toBe('warden:plan.md');
+      expect(planCard.files[0]?.absolute).toBe(initialPlan.filePath);
+      expect(planCard.files[0]?.unifiedDiff).toContain('Plan (main)');
+
+      const acceptedPlan = await rpc.call<{ applied: boolean; files: string[] }>('acceptEdits', { taskId: planTask.taskId });
+      expect(acceptedPlan).toEqual({ applied: true, files: ['warden:plan.md'] });
+
+      const activePlan = await rpc.call<{
+        exists: boolean;
+        markdown: string;
+        plan: { title: string; totalSteps: number; completedSteps: number };
+      }>('getPlan');
+      expect(activePlan.exists).toBe(true);
+      expect(activePlan.plan).toMatchObject({ title: 'Release Plan', totalSteps: 2, completedSteps: 0 });
+
+      const stepTask = await rpc.call<{ taskId: string }>('startPlanStep', { stepText: 'Update greeting header' });
+      await rpc.waitForState((s) => s.tasks.some((t) => t.id === stepTask.taskId && t.status === 'review'));
+      const acceptedStep = await rpc.call<{ applied: boolean; files: string[] }>('acceptEdits', { taskId: stepTask.taskId });
+      expect(acceptedStep.applied).toBe(true);
+      expect(await readFile(path.join(projectDir, 'notes', 'planned-step.txt'), 'utf8')).toBe('Completed: Update greeting header\n');
+
+      const updatedPlan = await rpc.call<{ plan: { totalSteps: number; completedSteps: number } }>('getPlan');
+      expect(updatedPlan.plan).toMatchObject({ totalSteps: 2, completedSteps: 1 });
+
+      const cleared = await rpc.call<{ ok: boolean; branch: string | null }>('clearPlan');
+      expect(cleared).toEqual({ ok: true, branch: 'main' });
+      expect((await rpc.call<{ exists: boolean }>('getPlan')).exists).toBe(false);
+    } finally {
+      await rpc.close();
+    }
+  });
 });

@@ -29,8 +29,10 @@ is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/
 
 ## The loop
 
-1. **Start a task.** Enter what should change in the sidebar composer (or click **Implement with
-   Warden** on a `TODO` or `FIXME` comment to pre-fill the composer) and press **Enter**. Nothing is
+1. **Start a task (or plan steps first).** Enter what should change in the sidebar composer (or
+   click **Implement with Warden** on a `TODO` or `FIXME` comment to pre-fill the composer) and
+   press **Enter** — or click **Switch to Plan View** in the sidebar title bar to draft and review a
+   branch-scoped Markdown plan outside your repository and **Start** steps one by one. Nothing is
    copied or branched, and the agent begins working immediately in its own card. Toggle the
    **Multi-Run (`N×`)** button in the composer to run all candidate entries configured in
    `warden.multiRunAgents` in parallel inside a single task card. Use **Stop** on a running card to

@@ -386,4 +386,67 @@ describe('Warden CLI integration', () => {
     expect(listed.tasks[0]?.title).toBe('Multi-run greeting');
     expect(listed.tasks[0]?.status).toBe('applied');
   });
+
+  it('creates, inspects, executes steps from, and clears branch-scoped plans via warden plan without polluting workspace files', async () => {
+    await mkdir(path.join(projectDir, '.git', 'refs', 'heads'), { recursive: true });
+    await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+
+    const empty = await invokeCli(['plan']);
+    expect(empty.code).toBe(0);
+    expect(empty.stdout).toContain('No plan saved for');
+    expect(empty.stdout).toContain('(branch: main)');
+
+    const drafted = await invokeCli(['plan', '--config', configPath, 'Plan release rollout'], {
+      stdinLines: ['Add third step', 'y'],
+    });
+    expect(drafted.code).toBe(0);
+    expect(drafted.stdout).toContain('diff --warden a/Plan (main) b/Plan (main) (new file)');
+    expect(drafted.stdout).toContain('+# Release Plan');
+    expect(drafted.stdout).toContain('+- [ ] Verify release notes');
+    expect(drafted.stdout).toContain('Applied (1 file written).');
+
+    // Workspace contains no plan.md file.
+    await expect(readFile(path.join(projectDir, 'plan.md'), 'utf8')).rejects.toThrow();
+
+    const inspected = JSON.parse((await invokeCli(['plan', '--json'])).stdout) as {
+      branch: string;
+      exists: boolean;
+      filePath: string;
+      parsed: { title: string; totalSteps: number; completedSteps: number };
+    };
+    expect(inspected.branch).toBe('main');
+    expect(inspected.exists).toBe(true);
+    expect(inspected.filePath.startsWith(dataDir)).toBe(true);
+    expect(inspected.parsed).toMatchObject({ title: 'Release Plan', totalSteps: 3, completedSteps: 0 });
+
+    const outOfBounds = await invokeCli(['plan', '--config', configPath, '--step', '9']);
+    expect(outOfBounds.code).toBe(1);
+    expect(outOfBounds.stderr).toContain('Plan has 3 steps; step #9 does not exist.');
+
+    const stepRun = await invokeCli(['plan', '--config', configPath, '--step', '1'], {
+      stdinLines: ['y'],
+    });
+    expect(stepRun.code).toBe(0);
+    expect(stepRun.stdout).toContain('Ready for Review · 2 files');
+    expect(stepRun.stdout).toContain('-- [ ] Update greeting header');
+    expect(stepRun.stdout).toContain('+- [x] Update greeting header');
+    expect(await readFile(path.join(projectDir, 'notes', 'planned-step.txt'), 'utf8')).toBe('Completed: Update greeting header\n');
+
+    const afterStep = JSON.parse((await invokeCli(['plan', '--json'])).stdout) as {
+      parsed: { totalSteps: number; completedSteps: number };
+    };
+    expect(afterStep.parsed).toMatchObject({ totalSteps: 3, completedSteps: 1 });
+
+    // Switching branches isolates plans cleanly.
+    await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/feat-other\n');
+    const otherBranch = JSON.parse((await invokeCli(['plan', '--json'])).stdout) as { exists: boolean };
+    expect(otherBranch.exists).toBe(false);
+
+    await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    const cleared = await invokeCli(['plan', '--clear']);
+    expect(cleared.code).toBe(0);
+    expect(cleared.stdout).toContain('Cleared Plan (main).');
+    expect((JSON.parse((await invokeCli(['plan', '--json'])).stdout) as { exists: boolean }).exists).toBe(false);
+  });
 });

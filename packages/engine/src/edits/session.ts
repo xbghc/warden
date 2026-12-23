@@ -2,7 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { replaceFile } from '../atomic.js';
-import { addEdit, addFile, DiagnosticLog, EditError, editSummary, emptyEditList, parseEditList, planEdits, removeEdit } from '@warden/shared';
+import {
+  addEdit,
+  addFile,
+  DiagnosticLog,
+  EditError,
+  editSummary,
+  emptyEditList,
+  isPlanPath,
+  parseEditList,
+  planEdits,
+  removeEdit,
+  WARDEN_PLAN_PATH,
+} from '@warden/shared';
 import type { EditList, EditRecord } from '@warden/shared';
 
 export interface EditSubmission {
@@ -22,6 +34,8 @@ export interface EditStore {
 export interface EditSessionOptions {
   /** The user's folder. Edits are matched against, and applied to, the files in it. */
   root: string;
+  /** Optional external Markdown file holding the checked-out branch's planning document (`warden:plan.md`). */
+  planFile?: string;
   store: EditStore;
   /** Resolves when the user decides. The signal aborts when the agent stops waiting. */
   review(submission: EditSubmission, signal: AbortSignal): Promise<EditVerdict>;
@@ -73,6 +87,12 @@ export const EDIT_TOOL_SPECS: { name: string; description: string; properties: R
     description: 'Set a short, specific title for this task (3-8 words, in the same language as the request). Call this early once you understand the change.',
     properties: { title: string },
     required: ['title'],
+  },
+  {
+    name: 'read_plan',
+    description: 'Read the current branch Markdown planning document (path "warden:plan.md") as saved by Warden, without your pending edits.',
+    properties: {},
+    required: [],
   },
 ];
 
@@ -172,6 +192,16 @@ export class EditSession {
         this.log.write('info', 'edits.title.set', { length: cleanTitle.length });
         return { result: { text: `Task title set to "${cleanTitle}".`, isError: false } };
       }
+      if (name === 'read_plan') {
+        const plan = await this.readPlan();
+        this.log.write('debug', 'edits.plan.read', { exists: plan !== undefined });
+        return {
+          result: {
+            text: plan ?? `No plan exists for this branch yet. Use add_file with path "${WARDEN_PLAN_PATH}" to propose one.`,
+            isError: false,
+          },
+        };
+      }
       if (name === 'submit') return { result: this.submit(args, signal).catch(fail) };
       if (name === 'remove_edit') {
         if (!Number.isSafeInteger(args.id)) throw new EditError('invalid_input', 'id must be an edit number.');
@@ -201,15 +231,15 @@ export class EditSession {
     if (this.failures >= this.maxFailures)
       throw new EditError('retry_limit', `${this.maxFailures} edits in a row were rejected. Stop adding edits and tell the user what went wrong.`);
     try {
-      const file = await this.resolve(args.path);
+      const file = await this.resolveTarget(args.path);
       if (name === 'add_file') {
         if (typeof args.content !== 'string') throw new EditError('invalid_input', 'content must be a string.');
-        const exists = !!(await lstat(file.absolute).catch(missing));
+        const exists = file.isPlan ? (await this.readPlan()) !== undefined : !!(await lstat(file.absolute).catch(missing));
         await this.replace(addFile(this.list, exists, { path: file.relative, content: args.content }).list);
       } else {
         if (typeof args.old_text !== 'string' || typeof args.new_text !== 'string')
           throw new EditError('invalid_input', 'old_text and new_text must be strings.');
-        const original = await this.read(file.absolute);
+        const original = file.isPlan ? await this.readPlan() : await this.read(file.absolute);
         await this.replace(addEdit(this.list, original, { path: file.relative, oldText: args.old_text, newText: args.new_text }).list);
       }
       this.options.editActivity?.({ action: 'editing', path: file.relative, count: this.list.records.length });
@@ -266,11 +296,15 @@ export class EditSession {
 
   /** Read every target, match all records again, then write. A failed match writes nothing. */
   private async apply(submission: EditSubmission): Promise<EditToolResult> {
-    const files = new Map<string, { absolute: string; content: string | undefined }>();
+    const files = new Map<string, { absolute: string; isPlan: boolean; content: string | undefined }>();
     for (const row of this.list.records) {
       if (files.has(row.path)) continue;
-      const { absolute } = await this.resolve(row.path);
-      files.set(row.path, { absolute, content: await this.read(absolute) });
+      const target = await this.resolveTarget(row.path);
+      files.set(row.path, {
+        absolute: target.absolute,
+        isPlan: target.isPlan,
+        content: target.isPlan ? await this.readPlan() : await this.read(target.absolute),
+      });
     }
     const plan = planEdits(this.list, (file) => files.get(file)!.content);
     if (!plan.ok) {
@@ -286,12 +320,16 @@ export class EditSession {
     const written: string[] = [];
     try {
       for (const write of plan.writes) {
-        const { absolute } = files.get(write.path)!;
-        if (write.create) await mkdir(path.dirname(absolute), { recursive: true });
-        // wx: a file that appeared since the check above is the user's and must not be replaced.
-        await writeFile(absolute, write.content, { flag: write.create ? 'wx' : 'w' });
+        const { absolute, isPlan } = files.get(write.path)!;
+        if (isPlan) {
+          await replaceFile(absolute, write.content);
+        } else {
+          if (write.create) await mkdir(path.dirname(absolute), { recursive: true });
+          // wx: a file that appeared since the check above is the user's and must not be replaced.
+          await writeFile(absolute, write.content, { flag: write.create ? 'wx' : 'w' });
+        }
         written.push(write.path);
-        this.log.write('debug', 'edits.apply.written', { submission: submission.id, created: write.create });
+        this.log.write('debug', 'edits.apply.written', { submission: submission.id, created: write.create, plan: isPlan });
       }
     } catch (error) {
       this.log.write('error', 'edits.apply.failed', { submission: submission.id, written: written.length, total: plan.writes.length });
@@ -313,7 +351,18 @@ export class EditSession {
     return readFile(absolute, 'utf8');
   }
 
-  private resolve(input: unknown) {
-    return resolveInRoot(this.options.root, input);
+  private async readPlan(): Promise<string | undefined> {
+    if (!this.options.planFile) throw new EditError('invalid_input', 'Branch planning is not configured for this session.');
+    const saved = await this.read(this.options.planFile);
+    return saved !== undefined && saved.trim().length > 0 ? saved : undefined;
+  }
+
+  private async resolveTarget(input: unknown): Promise<{ absolute: string; relative: string; isPlan: boolean }> {
+    if (isPlanPath(input)) {
+      if (!this.options.planFile) throw new EditError('invalid_input', 'Branch planning is not configured for this session.');
+      return { absolute: this.options.planFile, relative: WARDEN_PLAN_PATH, isPlan: true };
+    }
+    const resolved = await resolveInRoot(this.options.root, input);
+    return { ...resolved, isPlan: false };
   }
 }

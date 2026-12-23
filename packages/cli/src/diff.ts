@@ -1,8 +1,10 @@
 import type { EditPreview, EditSubmission } from '@warden/engine';
+import { formatPlanLabel, isPlanPath } from '@warden/shared';
 
 export interface DiffFormatOptions {
   color?: boolean;
   contextLines?: number;
+  branch?: string | null;
 }
 
 type DiffOp = { type: 'equal' | 'delete' | 'insert'; line: string; oldLine: number; newLine: number };
@@ -233,11 +235,12 @@ export function formatSubmissionReview(preview: EditPreview, submission: EditSub
   }
 
   for (const file of preview.files) {
+    const label = isPlanPath(file.path) ? formatPlanLabel(options.branch ?? null) : file.path;
     out.push('');
     if (file.proposed !== undefined) {
-      out.push(formatUnifiedDiff(file.path, file.original, file.proposed, options));
+      out.push(formatUnifiedDiff(label, file.original, file.proposed, options));
     } else {
-      out.push(paint(color, '33', `${file.path}: preview unavailable until stale edits are repaired.`));
+      out.push(paint(color, '33', `${label}: preview unavailable until stale edits are repaired.`));
     }
   }
   return out.join('\n');

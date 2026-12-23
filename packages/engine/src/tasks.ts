@@ -9,8 +9,8 @@ import { WardenError } from './errors.js';
 import { withFileLock } from './lock.js';
 
 /** Warden's records live outside the user's folder, one directory per folder. */
-export function dataDirectory(folder: string): string {
-  const base = process.env.XDG_DATA_HOME?.trim() ? process.env.XDG_DATA_HOME : path.join(os.homedir(), '.local', 'share');
+export function dataDirectory(folder: string, env: NodeJS.ProcessEnv = process.env): string {
+  const base = env.XDG_DATA_HOME?.trim() ? env.XDG_DATA_HOME : path.join(os.homedir(), '.local', 'share');
   return path.join(base, 'warden', createHash('sha1').update(folder).digest('hex').slice(0, 12));
 }
 

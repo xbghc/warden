@@ -56,6 +56,24 @@ an autonomous coding agent: it runs no command and writes nothing on its own.
      same file keep the submission waiting and refresh open review diffs in place; unsaved editor
      buffers and branch checkouts never trigger re-proposal.
 
+## Branch plans
+
+When you want an agent to think through what to do next before changing code, flip the Workbench to
+its **Plan** face (`warden plan` in the CLI). Each branch keeps at most one Markdown planning
+document outside the project folder (`warden:plan.md` in the edit tools, read via `read_plan`), so
+planning never creates untracked files in `git status`.
+
+Planning uses the same task loop rather than a chat panel:
+
+- A task started from the **Plan** composer (`warden plan "<goal>"`) inspects the repository and
+  current branch plan, proposes creating or updating `warden:plan.md`, and waits in **Ready for
+  Review**. You review the Markdown diff, leave inline diff comments to refine steps, and click
+  **Accept** to save the branch plan.
+- Clicking **Start** on an unchecked checklist item (`warden plan --step <n>`) launches a normal
+  task for that step; the agent reads `read_plan` for context and proposes checking off `- [x]` in
+  `warden:plan.md` together with the code edits in one atomic submission. You can also open the
+  plan directly in the editor (**Warden: Open Plan in Editor**) and edit or check off items by hand.
+
 Tasks are independent, and their order is the user's own arrangement: it schedules nothing. Two
 tasks may propose changes to the same file. Whichever is accepted second is matched against the file
 as the first left it, and is not applied if its text is gone. Matching compares text, not meaning:

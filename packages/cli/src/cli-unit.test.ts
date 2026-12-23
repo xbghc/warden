@@ -156,6 +156,36 @@ describe('CLI argument parser', () => {
     expect(parseCliArgs(['rpc'], cwd, false).command).toEqual({
       kind: 'rpc',
     });
+    expect(parseCliArgs(['plan'], cwd, false).command).toEqual({
+      kind: 'plan',
+    });
+    expect(parseCliArgs(['plan', '--json'], cwd, false)).toMatchObject({
+      json: true,
+      command: { kind: 'plan' },
+    });
+    expect(parseCliArgs(['plan', '--title', 'Auth roadmap', 'Design', 'OAuth', 'rollout'], cwd, false).command).toEqual({
+      kind: 'plan',
+      prompt: 'Design OAuth rollout',
+      title: 'Auth roadmap',
+    });
+    expect(parseCliArgs(['plan', '--clear'], cwd, false).command).toEqual({
+      kind: 'plan',
+      clear: true,
+    });
+    expect(parseCliArgs(['plan', '--step', '2'], cwd, false).command).toEqual({
+      kind: 'plan',
+      step: 2,
+    });
+    expect(parseCliArgs(['plan', '--step=3'], cwd, false).command).toEqual({
+      kind: 'plan',
+      step: 3,
+    });
+    expect(() => parseCliArgs(['--clear', 'run', 'task'], cwd, false)).toThrow(/only valid with "warden plan"/);
+    expect(() => parseCliArgs(['--step', '1', 'run', 'task'], cwd, false)).toThrow(/only valid with "warden plan"/);
+    expect(() => parseCliArgs(['plan', '--clear', 'Design rollout'], cwd, false)).toThrow(/Cannot combine --clear/);
+    expect(() => parseCliArgs(['plan', '--clear', '--step', '1'], cwd, false)).toThrow(/Cannot combine --clear/);
+    expect(() => parseCliArgs(['plan', '--step', '1', 'Design rollout'], cwd, false)).toThrow(/Cannot combine --step/);
+    expect(() => parseCliArgs(['plan', '--step', '0'], cwd, false)).toThrow(/positive 1-based step number/);
     expect(() => parseCliArgs(['--unknown'], cwd, false)).toThrow(/Unknown option/);
     expect(() => parseCliArgs(['--channel', 'invalid', 'task'], cwd, false)).toThrow(/Invalid --channel/);
   });
@@ -187,5 +217,16 @@ describe('CLI unified diff formatter', () => {
     expect(stale).toContain('Ready for Review · 1 file');
     expect(stale).toContain('! Edit #1 cannot be applied: old_text was not found');
     expect(stale).toContain('src/math.ts: preview unavailable until stale edits are repaired.');
+
+    const planReview = formatSubmissionReview(
+      {
+        files: [{ path: 'warden:plan.md', absolute: '/xdg/warden/plans/abc/main.md', proposed: '# Plan\n- [ ] Step 1\n' }],
+        failures: [],
+      },
+      { id: 'sub-plan', summary: 'Create branch plan', records: [] },
+      { branch: 'main' },
+    );
+    expect(planReview).toContain('diff --warden a/Plan (main) b/Plan (main) (new file)');
+    expect(planReview).toContain('+# Plan');
   });
 });

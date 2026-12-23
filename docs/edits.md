@@ -21,6 +21,7 @@ feedback from a submission decision arrives.
 | Tool | Input | Result |
 | --- | --- | --- |
 | `set_title` | `title` | Sets a concise task title (3 to 8 words, in the language of the request) |
+| `read_plan` | none | Current branch Markdown plan, or a notice when no plan exists yet |
 | `add_edit` | `path`, `old_text`, `new_text` | Current edits, one line each: number, path, first line of the original text |
 | `add_file` | `path`, `content` | Current edits; fails if the path exists |
 | `remove_edit` | `id` | Current edits; removes either kind of record |
@@ -40,7 +41,7 @@ The edit list does not depend on how the model is reached. `EditSession` takes t
 either of two transports.
 
 **Messages API.** `EditAgent` calls the Anthropic Messages API and runs the loop itself. The model
-has eight tools and nothing else: `read_file`, `list_files`, `search_files` and the five above.
+has nine tools and nothing else: `read_file`, `list_files`, `search_files` and the six above.
 It cannot write a file or run a command, because no such tool exists. `submit` is an ordinary
 awaited call with no timeout. Accepting a submission ends the loop without another request.
 `ApiSession` runs one task turn for the workbench, and `scripts/edit-agent.ts` runs the agent from
@@ -51,7 +52,7 @@ named in `session/new`. `EditToolServer` listens on a local socket inside a dire
 the user (a randomly named pipe on Windows) and offers the agent a stdio MCP entry that relays
 bytes to that socket. `AcpSessionOptions.tools` passes the entry and the instructions to a session.
 
-Warden approves its own five MCP edit tools and any non-mutating tools matched by
+Warden approves its own six MCP tools and any non-mutating tools matched by
 `warden.acpAllowedTools` (or the profile's `allowedTools`), and answers permission requests for
 edits, deletions, moves and commands with the one-time rejection the agent offers, or cancels them
 when it offers none. That stops an agent that asks before writing. It does not stop one configured
@@ -59,13 +60,18 @@ to write without asking, so the agent's read-only or ask-first mode still has to
 long an agent waits for an MCP tool result is the agent's setting too: a waiting `submit` can time
 out there unless that limit is raised.
 
-Paths are relative to the user's folder. Paths that leave it, pass through a symlink that leaves
-it, or name Git metadata are refused. The list is saved after every change and validated when
-loaded. Accepted edits are written directly to the files on disk.
+Paths are relative to the user's folder, except the reserved virtual path `warden:plan.md`, which
+targets the external Markdown plan for the task's branch (`PlanStore`) so planning and checking off
+`- [x]` steps share the same atomic review and apply rules without writing untracked files into the
+repository. Paths that leave the user's folder, pass through a symlink that leaves it, or name Git
+metadata are refused. The list is saved after every change and validated when loaded. Accepted edits
+are written directly to the target files on disk.
 
 | Layer | Responsibility |
 | --- | --- |
 | `packages/shared/src/edits.ts` | Records, matching, overlap checks, summary and the all-or-nothing plan |
+| `packages/shared/src/plan.ts` | `warden:plan.md` helpers and fence-aware GFM checklist parsing |
+| `packages/engine/src/plan-store.ts` | External branch-scoped Markdown plan storage under lock |
 | `packages/engine/src/edits/session.ts` | Tool definitions, file access, persistence, the retry limit, review hand-off and applying |
 | `packages/engine/src/edits/agent.ts` | Messages API loop and the read tools |
 | `packages/engine/src/edits/api-session.ts` | One-turn Messages API task session for the workbench and CLI |

@@ -40,6 +40,7 @@ export interface EditAgentOptions {
   model: string;
   root: string;
   session: EditSession;
+  instructions?: string;
   onText?(delta: string): void;
   onTool?(event: { name: string; input: unknown; result: EditToolResult }): void;
   log?: DiagnosticLog;
@@ -82,7 +83,7 @@ export class EditAgent {
           {
             model: this.options.model,
             max_tokens: this.options.maxTokens ?? 32_000,
-            system: EDIT_INSTRUCTIONS,
+            system: this.options.instructions ?? EDIT_INSTRUCTIONS,
             tools: AGENT_TOOLS,
             cache_control: { type: 'ephemeral' },
             messages: this.messages,

@@ -1,8 +1,8 @@
 import { watch, type FSWatcher } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import path from 'node:path';
-import type { EditList } from '@warden/shared';
-import { previewEdits, type EditPreview } from './preview.js';
+import { isPlanPath, type EditList } from '@warden/shared';
+import { previewEdits, type EditPreview, type PreviewEditsOptions } from './preview.js';
 import { resolveInRoot } from './session.js';
 
 export function previewSignature(preview: EditPreview): string {
@@ -21,13 +21,13 @@ function failureFingerprint(preview: EditPreview): string {
  * background check observes unmatched edits, wait for the failure state on disk to settle across
  * consecutive reads so non-conflicting saves never trigger a false conflict re-proposal.
  */
-export async function previewEditsSettled(root: string, list: EditList, settleMs = 60): Promise<EditPreview> {
-  let current = await previewEdits(root, list);
+export async function previewEditsSettled(root: string, list: EditList, settleMs = 60, options?: PreviewEditsOptions): Promise<EditPreview> {
+  let current = await previewEdits(root, list, options);
   if (current.failures.length === 0 || settleMs <= 0) return current;
   let stableCount = 0;
   for (let attempt = 0; attempt < 4; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, settleMs));
-    const next = await previewEdits(root, list);
+    const next = await previewEdits(root, list, options);
     if (next.failures.length === 0) return next;
     if (failureFingerprint(next) === failureFingerprint(current)) {
       stableCount += 1;
@@ -67,28 +67,39 @@ export class ReviewFileWatcher {
   }
 
   /** Sync active directory watchers to the target relative paths of all waiting submissions. */
-  async sync(root: string, relativePaths: Iterable<string>): Promise<void> {
+  async sync(root: string, relativePaths: Iterable<string>, options?: { planFiles?: Iterable<string> }): Promise<void> {
     if (this.closed) return;
     const gen = ++this.syncGen;
     const normalizedRoot = path.resolve(root);
     const neededDirs = new Set<string>();
 
+    const addNearestExistingDir = async (absoluteTarget: string, minRoot?: string) => {
+      let dir = path.dirname(path.resolve(absoluteTarget));
+      while (!minRoot || dir.length >= minRoot.length) {
+        const info = await lstat(dir).catch(() => undefined);
+        if (info?.isDirectory()) {
+          neededDirs.add(dir);
+          break;
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+    };
+
     for (const rel of relativePaths) {
+      if (isPlanPath(rel)) continue;
       try {
         const { absolute } = await resolveInRoot(normalizedRoot, rel);
-        let dir = path.dirname(absolute);
-        while (dir.length >= normalizedRoot.length) {
-          const info = await lstat(dir).catch(() => undefined);
-          if (info?.isDirectory()) {
-            neededDirs.add(dir);
-            break;
-          }
-          const parent = path.dirname(dir);
-          if (parent === dir) break;
-          dir = parent;
-        }
+        await addNearestExistingDir(absolute, normalizedRoot);
       } catch {
         // Invalid paths are rejected earlier by EditSession; skip here.
+      }
+    }
+
+    if (options?.planFiles) {
+      for (const planFile of options.planFiles) {
+        await addNearestExistingDir(planFile);
       }
     }
 

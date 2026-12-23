@@ -295,6 +295,68 @@ async function handleWorkbenchPrompt(id, text) {
       answer(id, 'Submitted branch note');
       return;
     }
+    if (text.startsWith('Plan ')) {
+      const planRead = await mcp.call('read_plan', {});
+      const currentPlan = planRead.result?.content?.[0]?.text ?? '';
+      let planEditId = 1;
+      if (currentPlan.startsWith('No plan exists')) {
+        await mcp.call('add_file', {
+          path: 'warden:plan.md',
+          content: '# Release Plan\n\nCoordinate greeting rollout.\n\n## Steps\n- [ ] Update greeting header\n- [ ] Add rollout note\n',
+        });
+      } else {
+        const added = await mcp.call('add_edit', {
+          path: 'warden:plan.md',
+          old_text: '- [ ] Add rollout note',
+          new_text: '- [ ] Add rollout note\n- [ ] Verify release notes',
+        });
+        const match = /#(\d+)\s+warden:plan\.md/.exec(added.result?.content?.[0]?.text ?? '');
+        if (match) planEditId = Number(match[1]);
+      }
+      let reply = await mcp.call('submit', { summary: 'Propose branch release plan' });
+      while (reply.result.isError || reply.result.content[0].text.includes('Their feedback:')) {
+        const feedback = reply.result.content[0].text;
+        appendFileSync(`${journal}.submits`, `${JSON.stringify(feedback)}\n`);
+        await mcp.call('remove_edit', { id: planEditId });
+        const latestPlan = (await mcp.call('read_plan', {})).result?.content?.[0]?.text ?? '';
+        if (latestPlan.startsWith('No plan exists')) {
+          const added = await mcp.call('add_file', {
+            path: 'warden:plan.md',
+            content: feedback.includes('Add third step')
+              ? '# Release Plan\n\nCoordinate greeting rollout.\n\n## Steps\n- [ ] Update greeting header\n- [ ] Add rollout note\n- [ ] Verify release notes\n'
+              : '# Release Plan\n\nCoordinate greeting rollout (revised).\n\n## Steps\n- [ ] Update greeting header\n- [ ] Add rollout note\n',
+          });
+          const match = /#(\d+)\s+warden:plan\.md/.exec(added.result?.content?.[0]?.text ?? '');
+          if (match) planEditId = Number(match[1]);
+        } else {
+          const lastLine = latestPlan.trimEnd().split('\n').at(-1) ?? '';
+          const added = await mcp.call('add_edit', {
+            path: 'warden:plan.md',
+            old_text: lastLine,
+            new_text: `${lastLine}\n- [ ] Follow-up check`,
+          });
+          const match = /#(\d+)\s+warden:plan\.md/.exec(added.result?.content?.[0]?.text ?? '');
+          if (match) planEditId = Number(match[1]);
+        }
+        reply = await mcp.call('submit', { summary: 'Revised branch release plan' });
+      }
+      answer(id, 'Updated branch plan');
+      return;
+    }
+    if (text.startsWith('Implement this planned step and mark it complete ([x]) in warden:plan.md:')) {
+      const stepMatch = /-\s+\[\s\]\s+([^\r\n]+)/.exec(text);
+      const stepText = stepMatch ? stepMatch[1].trim() : 'Update greeting header';
+      await mcp.call('read_plan', {});
+      await mcp.call('add_file', { path: 'notes/planned-step.txt', content: `Completed: ${stepText}\n` });
+      await mcp.call('add_edit', {
+        path: 'warden:plan.md',
+        old_text: `- [ ] ${stepText}`,
+        new_text: `- [x] ${stepText}`,
+      });
+      await mcp.call('submit', { summary: `Implement ${stepText}` });
+      answer(id, `Completed step: ${stepText}`);
+      return;
+    }
   } finally {
     mcp.close();
   }

@@ -8,6 +8,7 @@ import {
   EDIT_INSTRUCTIONS,
   EditSession,
   EditToolServer,
+  PlanStore,
   TaskStore,
   acpErrorMessage,
   fileEditStore,
@@ -202,7 +203,7 @@ export class AcpConversations {
     return store;
   }
 
-  private async createCandidate(group: TaskGroup, spec: TaskCandidateSpec): Promise<CandidateRun> {
+  private async createCandidate(group: TaskGroup, spec: TaskCandidateSpec, planFile: string, instructions: string): Promise<CandidateRun> {
     const { folder, taskId, store, binding, multi } = group;
     const editsFile =
       !multi && spec.runId === 'run-1'
@@ -244,6 +245,7 @@ export class AcpConversations {
 
     candidate.edits = new EditSession({
       root: folder,
+      planFile,
       store: fileEditStore(editsFile),
       titled: (newTitle) => applyAgentTitle(newTitle),
       editActivity: (event) => {
@@ -358,6 +360,7 @@ export class AcpConversations {
         binding,
         model: spec.target.model,
         edits: candidate.edits,
+        instructions,
         client: this.client,
         validate,
         changed,
@@ -383,7 +386,7 @@ export class AcpConversations {
       candidate.session = new AcpSession({
         binding,
         validate,
-        tools: { instructions: EDIT_INSTRUCTIONS, mcpServers: [tools.descriptor()], turnStarted },
+        tools: { instructions, mcpServers: [tools.descriptor()], turnStarted },
         allowedTools: () => readAllowedTools(),
         changed,
         sessionTitle: (newTitle) => void applyAgentTitle(newTitle, true),
@@ -396,11 +399,18 @@ export class AcpConversations {
     return candidate;
   }
 
-  private async createGroup(folder: string, taskId: string, prompt: string, candidateSpecs?: readonly TaskCandidateSpec[]): Promise<TaskGroup> {
+  private async createGroup(
+    folder: string,
+    taskId: string,
+    prompt: string,
+    candidateSpecs?: readonly TaskCandidateSpec[],
+    instructions = EDIT_INSTRUCTIONS,
+  ): Promise<TaskGroup> {
     const store = this.store(folder);
     const task = await store.task(taskId);
     if (task.status === 'applied') throw new Error('This task is finished. Its edits were applied.');
     const binding = await resolveAcpBinding(store, taskId);
+    const planFile = new PlanStore(folder, store.directory, this.log).filePath(task.branch);
 
     const specs: TaskCandidateSpec[] =
       candidateSpecs && candidateSpecs.length > 0
@@ -437,7 +447,7 @@ export class AcpConversations {
     };
 
     for (const spec of specs) {
-      const created = await this.createCandidate(group, spec);
+      const created = await this.createCandidate(group, spec, planFile, instructions);
       group.runs.set(spec.runId, created);
     }
     return group;
@@ -495,12 +505,12 @@ export class AcpConversations {
   }
 
   /** Starts one or more parallel candidate runs for a newly created task and closes each session when done. */
-  start(folder: string, taskId: string, prompt: string, candidateSpecs?: readonly TaskCandidateSpec[]): Promise<void> {
+  start(folder: string, taskId: string, prompt: string, candidateSpecs?: readonly TaskCandidateSpec[], options?: { instructions?: string }): Promise<void> {
     if (this.closed || !vscode.workspace.isTrusted) return Promise.reject(new Error('Open and trust a workspace first.'));
     const key = this.key(folder, taskId);
     if (this.deleting.has(key) || this.entries.has(key) || this.opening.has(key)) return Promise.reject(new Error('This task has already started.'));
 
-    const creating = this.createGroup(folder, taskId, prompt, candidateSpecs)
+    const creating = this.createGroup(folder, taskId, prompt, candidateSpecs, options?.instructions ?? EDIT_INSTRUCTIONS)
       .then((group) => {
         if (this.stopping.has(key) || this.deleting.has(key) || this.closed) {
           for (const run of group.runs.values()) run.stopped = true;

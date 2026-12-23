@@ -8,6 +8,7 @@ import {
   type WorkbenchClientMessage,
   type WorkbenchFileTreeNode,
   type WorkbenchHostMessage,
+  type WorkbenchPlanView,
   type WorkbenchTab,
   type WorkbenchTaskCard,
   type WorkbenchViewModel,
@@ -26,6 +27,8 @@ const SVG = {
   spinner: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5.5" stroke-opacity="0.24"/><path d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5" stroke-linecap="round"/></svg>`,
   check: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m3 8.5 3.2 3.2L13 5"/></svg>`,
   passFilled: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none"><circle cx="8" cy="8" r="6.3" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.3"/><path d="m5.2 8.2 2 2 3.8-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  stepTodo: `<svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="8" cy="8" r="5.6"/></svg>`,
+  stepReview: `<svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.8"/><circle cx="8" cy="8" r="2.3" fill="currentColor" stroke="none"/></svg>`,
   stop: `<svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/></svg>`,
   warn: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.2 14.3 13.5H1.7L8 2.2Z" stroke-linejoin="round"/><path d="M8 6.3v3.5" stroke-linecap="round"/><circle cx="8" cy="11.7" r="0.7" fill="currentColor" stroke="none"/></svg>`,
   slash: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.8"/><path d="m4.2 11.8 7.6-7.6"/></svg>`,
@@ -85,12 +88,26 @@ function extensionBadge(filePath: string): string {
   return ext.length <= 4 ? ext : ext.slice(0, 3);
 }
 
+function appendInlineCodeText(parent: HTMLElement, text: string) {
+  const codePattern = /`([^`\n]+)`/g;
+  let lastIndex = 0;
+  let match = codePattern.exec(text);
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      parent.append(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    parent.append(el('code', undefined, match[1]!));
+    lastIndex = match.index + match[0].length;
+    match = codePattern.exec(text);
+  }
+  if (lastIndex < text.length) {
+    parent.append(document.createTextNode(text.slice(lastIndex)));
+  }
+}
+
 let currentState: WorkbenchViewModel = { mode: 'loading', branch: null, cards: [], applied: [], branches: [] };
 let activeTab: WorkbenchTab = 'active';
-let pendingCreateId: string | undefined;
-let pendingCreatePrompt: string | undefined;
 let hoveredTaskId: string | undefined;
-const composerHistory = new ComposerHistory();
 const userSelectedCandidate = new Map<string, string>();
 const pinnedCandidate = new Map<string, string>();
 const autoClearedRejected = new Set<string>();
@@ -98,7 +115,169 @@ const collapsedBranches = new Set<string>();
 const collapsedFolders = new Set<string>();
 let nextRequest = 0;
 
-// Persistent root elements so typing in the composer is never interrupted by background card updates.
+interface ComposerController {
+  readonly card: HTMLDivElement;
+  readonly input: HTMLTextAreaElement;
+  readonly multiRun: HTMLButtonElement;
+  readonly multiRunCount: HTMLSpanElement;
+  readonly send: HTMLButtonElement;
+  readonly history: ComposerHistory;
+  pendingRequestId?: string;
+  pendingPrompt?: string;
+  syncLayout(): void;
+  syncMultiRun(multiOn: boolean, configuredCount: number): void;
+  completeCreated(): boolean;
+  completeFailed(): void;
+}
+
+function createComposerController(options: { ariaLabel: string; sendTitle: string; actionType: 'create-task' | 'create-plan-task' }): ComposerController {
+  const card = el('div', 'composer-card hidden');
+  const input = el('textarea', 'composer-input');
+  input.rows = 1;
+  input.setAttribute('aria-label', options.ariaLabel);
+  const actions = el('div', 'composer-actions');
+  const multiRun = el('button', 'composer-multirun');
+  multiRun.type = 'button';
+  const multiRunCount = el('span', 'composer-multirun__count', 'N×');
+  multiRun.append(iconSpan('layers'), multiRunCount);
+  multiRun.addEventListener('click', () => post({ type: 'toggle-multi-run' }));
+  const send = el('button', 'composer-send');
+  send.type = 'button';
+  send.title = options.sendTitle;
+  send.setAttribute('aria-label', options.sendTitle);
+  send.append(iconSpan('send'));
+  actions.append(multiRun, send);
+  card.append(input, actions);
+
+  const history = new ComposerHistory();
+  const controller: ComposerController = {
+    card,
+    input,
+    multiRun,
+    multiRunCount,
+    send,
+    history,
+    syncLayout() {
+      const value = input.value;
+      let multiline = value.includes('\n');
+      if (!multiline && value.length > 0 && !card.classList.contains('hidden')) {
+        const savedScrollTop = input.scrollTop;
+        card.classList.remove('composer-card--multiline');
+        const singleLineHeight = input.clientHeight || 24;
+        multiline = input.scrollHeight > singleLineHeight + 4;
+        card.classList.toggle('composer-card--multiline', multiline);
+        if (multiline) input.scrollTop = savedScrollTop;
+      } else {
+        card.classList.toggle('composer-card--multiline', multiline);
+      }
+      const busy = !!controller.pendingRequestId;
+      input.disabled = busy;
+      multiRun.disabled = busy;
+      send.disabled = busy || !input.value.trim();
+    },
+    syncMultiRun(multiOn, configuredCount) {
+      multiRunCount.textContent = configuredCount > 0 ? `${configuredCount}×` : 'N×';
+      multiRun.classList.toggle('composer-multirun--on', multiOn);
+      multiRun.setAttribute('aria-pressed', String(multiOn));
+      if (multiOn) {
+        const label = `Multi-Run ON (${configuredCount} parallel candidates) — click for single agent`;
+        multiRun.title = label;
+        multiRun.setAttribute('aria-label', label);
+      } else {
+        const label =
+          configuredCount > 0
+            ? `Enable Multi-Run (${configuredCount} configured candidates)`
+            : 'Configure warden.multiRunAgents to run multiple candidates per task';
+        multiRun.title = label;
+        multiRun.setAttribute('aria-label', label);
+      }
+    },
+    completeCreated() {
+      controller.pendingRequestId = undefined;
+      const submitted = controller.pendingPrompt;
+      controller.pendingPrompt = undefined;
+      if (submitted) history.recordSubmitted(submitted);
+      input.value = '';
+      controller.syncLayout();
+      if (document.hasFocus() && (!document.activeElement || document.activeElement === document.body)) {
+        input.focus();
+      }
+      return true;
+    },
+    completeFailed() {
+      controller.pendingRequestId = undefined;
+      controller.pendingPrompt = undefined;
+      controller.syncLayout();
+      if (document.hasFocus() && (!document.activeElement || document.activeElement === document.body)) {
+        input.focus();
+      }
+    },
+  };
+
+  let lastWidth = 0;
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver((entries) => {
+      const width = Math.round(entries[0]?.contentRect.width ?? 0);
+      if (width > 0 && width !== lastWidth) {
+        lastWidth = width;
+        controller.syncLayout();
+      }
+    }).observe(card);
+  }
+
+  const submit = () => {
+    const prompt = input.value.trim();
+    if (!prompt || controller.pendingRequestId) return;
+    const requestId = `req-${++nextRequest}`;
+    controller.pendingRequestId = requestId;
+    controller.pendingPrompt = prompt;
+    controller.syncLayout();
+    post({ type: options.actionType, requestId, prompt });
+  };
+
+  input.addEventListener('pointerdown', () => history.breakChain());
+  input.addEventListener('input', () => {
+    history.onInput(input.value);
+    controller.syncLayout();
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Enter' && (!event.shiftKey || event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      submit();
+      return;
+    }
+    if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      if (controller.pendingRequestId) return;
+      const step = history.navigate(event.key === 'ArrowUp' ? 'up' : 'down', input.value, input.selectionStart ?? 0, input.selectionEnd ?? 0);
+      if (step.handled) {
+        event.preventDefault();
+        if (step.changed) {
+          input.value = step.value;
+          controller.syncLayout();
+          input.setSelectionRange(step.cursor, step.cursor);
+          input.scrollTop = input.scrollHeight;
+        }
+      }
+      return;
+    }
+    if (
+      event.key === 'ArrowLeft' ||
+      event.key === 'ArrowRight' ||
+      event.key === 'Home' ||
+      event.key === 'End' ||
+      event.key === 'PageUp' ||
+      event.key === 'PageDown' ||
+      ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey))
+    ) {
+      history.breakChain();
+    }
+  });
+  send.addEventListener('click', submit);
+  return controller;
+}
+
+// Persistent root elements so typing in either composer is never interrupted by background card updates.
 const root = document.getElementById('root')!;
 const container = el('div', 'workbench');
 const bannerError = el('div', 'banner-error hidden');
@@ -111,24 +290,12 @@ setupButton.type = 'button';
 setupButton.addEventListener('click', () => post({ type: 'configure-acp' }));
 setupCard.append(setupText, setupButton);
 
-// Ready view: compact top composer (two discrete heights, far-right scrollbar, constant-size Multi-Run pill) + segmented status tabs + filtered panel
-const composerCard = el('div', 'composer-card hidden');
-const composerInput = el('textarea', 'composer-input');
-composerInput.rows = 1;
-composerInput.setAttribute('aria-label', 'New task description');
-const composerActions = el('div', 'composer-actions');
-const composerMultiRun = el('button', 'composer-multirun');
-composerMultiRun.type = 'button';
-const composerMultiRunCount = el('span', 'composer-multirun__count', 'N×');
-composerMultiRun.append(iconSpan('layers'), composerMultiRunCount);
-composerMultiRun.addEventListener('click', () => post({ type: 'toggle-multi-run' }));
-const composerSend = el('button', 'composer-send');
-composerSend.type = 'button';
-composerSend.title = 'Start Task (Enter)';
-composerSend.setAttribute('aria-label', 'Start Task');
-composerSend.append(iconSpan('send'));
-composerActions.append(composerMultiRun, composerSend);
-composerCard.append(composerInput, composerActions);
+// Front Face: Task composer + segmented status tabs + task cards
+const taskComposer = createComposerController({
+  ariaLabel: 'New task description',
+  sendTitle: 'Start Task (Enter)',
+  actionType: 'create-task',
+});
 
 const tabStrip = el('div', 'tab-strip hidden');
 tabStrip.setAttribute('role', 'tablist');
@@ -177,98 +344,20 @@ const cardsList = el('div', 'cards-list hidden');
 const tabList = el('div', 'tab-list hidden');
 tabPanel.append(emptyHint, cardsList, tabList);
 
-container.append(bannerError, setupCard, composerCard, tabStrip, tabPanel);
+// Back Face: Plan composer + in-place plan review cards + structured branch plan sheet
+const planFace = el('div', 'plan-face hidden');
+const planComposer = createComposerController({
+  ariaLabel: 'Plan description',
+  sendTitle: 'Start Planning (Enter)',
+  actionType: 'create-plan-task',
+});
+planComposer.card.classList.remove('hidden');
+const planCardsList = el('div', 'cards-list hidden');
+const planBody = el('div');
+planFace.append(planComposer.card, planCardsList, planBody);
+
+container.append(bannerError, setupCard, taskComposer.card, tabStrip, tabPanel, planFace);
 root.replaceChildren(container);
-
-function syncComposerControls() {
-  composerInput.disabled = !!pendingCreateId;
-  composerMultiRun.disabled = !!pendingCreateId;
-  composerSend.disabled = !!pendingCreateId || !composerInput.value.trim();
-}
-
-function syncComposerLayout() {
-  const value = composerInput.value;
-  let multiline = value.includes('\n');
-  if (!multiline && value.length > 0 && !composerCard.classList.contains('hidden')) {
-    const savedScrollTop = composerInput.scrollTop;
-    composerCard.classList.remove('composer-card--multiline');
-    const singleLineHeight = composerInput.clientHeight || 24;
-    multiline = composerInput.scrollHeight > singleLineHeight + 4;
-    composerCard.classList.toggle('composer-card--multiline', multiline);
-    if (multiline) composerInput.scrollTop = savedScrollTop;
-  } else {
-    composerCard.classList.toggle('composer-card--multiline', multiline);
-  }
-  syncComposerControls();
-}
-
-let lastComposerWidth = 0;
-if (typeof ResizeObserver !== 'undefined') {
-  new ResizeObserver((entries) => {
-    const width = Math.round(entries[0]?.contentRect.width ?? 0);
-    if (width > 0 && width !== lastComposerWidth) {
-      lastComposerWidth = width;
-      syncComposerLayout();
-    }
-  }).observe(composerCard);
-}
-
-function submitComposer() {
-  const prompt = composerInput.value.trim();
-  if (!prompt || pendingCreateId) return;
-  const requestId = `req-${++nextRequest}`;
-  pendingCreateId = requestId;
-  pendingCreatePrompt = prompt;
-  syncComposerControls();
-  post({ type: 'create-task', requestId, prompt });
-}
-
-composerInput.addEventListener('pointerdown', () => {
-  composerHistory.breakChain();
-});
-composerInput.addEventListener('input', () => {
-  composerHistory.onInput(composerInput.value);
-  syncComposerLayout();
-});
-composerInput.addEventListener('keydown', (event) => {
-  if (event.isComposing || event.keyCode === 229) return;
-  if (event.key === 'Enter' && (!event.shiftKey || event.metaKey || event.ctrlKey)) {
-    event.preventDefault();
-    submitComposer();
-    return;
-  }
-  if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-    if (pendingCreateId) return;
-    const step = composerHistory.navigate(
-      event.key === 'ArrowUp' ? 'up' : 'down',
-      composerInput.value,
-      composerInput.selectionStart ?? 0,
-      composerInput.selectionEnd ?? 0,
-    );
-    if (step.handled) {
-      event.preventDefault();
-      if (step.changed) {
-        composerInput.value = step.value;
-        syncComposerLayout();
-        composerInput.setSelectionRange(step.cursor, step.cursor);
-        composerInput.scrollTop = composerInput.scrollHeight;
-      }
-    }
-    return;
-  }
-  if (
-    event.key === 'ArrowLeft' ||
-    event.key === 'ArrowRight' ||
-    event.key === 'Home' ||
-    event.key === 'End' ||
-    event.key === 'PageUp' ||
-    event.key === 'PageDown' ||
-    ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey))
-  ) {
-    composerHistory.breakChain();
-  }
-});
-composerSend.addEventListener('click', submitComposer);
 
 function hoverButtons(taskId: string): HTMLElement {
   const wrap = el('span', 'card__hover-actions');
@@ -384,7 +473,7 @@ function renderFileTreeNodes(parent: HTMLElement, nodes: readonly WorkbenchFileT
         if (nextExpanded) collapsedFolders.delete(folderKey);
         else collapsedFolders.add(folderKey);
         render();
-        cardsList.querySelector<HTMLButtonElement>(`[data-task-id="${CSS.escape(taskId)}"] [data-folder-path="${CSS.escape(node.folderPath)}"]`)?.focus();
+        container.querySelector<HTMLButtonElement>(`[data-task-id="${CSS.escape(taskId)}"] [data-folder-path="${CSS.escape(node.folderPath)}"]`)?.focus();
       };
       folderBtn.addEventListener('click', () => toggleFolder(!expanded));
       folderBtn.addEventListener('keydown', (event) => {
@@ -410,7 +499,7 @@ function renderFileTreeNodes(parent: HTMLElement, nodes: readonly WorkbenchFileT
       const row = el('button', 'file-row');
       row.type = 'button';
       row.dataset.path = node.path;
-      row.title = `View diff & comment: ${node.path}`;
+      row.title = `View diff & comment: ${node.name}`;
       row.setAttribute('role', 'treeitem');
       const badge = el('span', 'ext-badge', extensionBadge(node.path));
       const filePath = el('span', 'file-row__path', node.name);
@@ -430,7 +519,7 @@ function appendFileList(containerNode: HTMLElement, taskId: string, files: reado
   const filesBox = el('div', 'card__files');
   filesBox.setAttribute('role', 'tree');
   filesBox.setAttribute('aria-label', 'Changed files');
-  renderFileTreeNodes(filesBox, buildFileTree(files), taskId, runId);
+  renderFileTreeNodes(filesBox, buildFileTree(files, currentState.branch), taskId, runId);
   containerNode.append(filesBox);
 }
 
@@ -661,10 +750,14 @@ function buildEndedCard(card: WorkbenchTaskCard): HTMLElement {
   const body = el('div', 'card__summary');
   body.append(el('strong', warningState ? 'ended-status ended-status--warn' : 'ended-status', card.statusLabel));
   if (card.summary && card.summary !== card.statusLabel) {
-    body.append(document.createTextNode(` — ${card.summary}`));
+    body.append(document.createTextNode(` — ${selectedSummaryText(card)}`));
   }
   article.append(body);
   return article;
+}
+
+function selectedSummaryText(card: WorkbenchTaskCard): string {
+  return card.summary ?? '';
 }
 
 function buildCard(card: WorkbenchTaskCard): HTMLElement {
@@ -690,10 +783,10 @@ function buildCard(card: WorkbenchTaskCard): HTMLElement {
   return node;
 }
 
-function captureCardFocusDescriptor(): { taskId: string; selector?: string } | undefined {
+function captureCardFocusDescriptor(listRoot: HTMLElement): { taskId: string; selector?: string } | undefined {
   if (!document.hasFocus()) return undefined;
   const active = document.activeElement;
-  if (!(active instanceof HTMLElement) || !cardsList.contains(active)) return undefined;
+  if (!(active instanceof HTMLElement) || !listRoot.contains(active)) return undefined;
   const cardEl = active.closest<HTMLElement>('[data-task-id]');
   const taskId = cardEl?.dataset.taskId;
   if (!taskId) return undefined;
@@ -762,6 +855,158 @@ function buildBranchGroup(group: WorkbenchBranchGroup): HTMLElement {
   return wrap;
 }
 
+function openStepReviewDiff(taskId: string) {
+  const card = currentState.cards.find((item) => item.id === taskId);
+  if (!card) return;
+  if (card.candidates?.length) {
+    const active = pickActiveCandidate(card);
+    const targetFile = active.files.find((f) => f.path !== 'warden:plan.md') ?? active.files[0];
+    if (targetFile) {
+      post({ type: 'open-diff', taskId: card.id, path: targetFile.path, runId: active.runId });
+    }
+    return;
+  }
+  const targetFile = card.files.find((f) => f.path !== 'warden:plan.md') ?? card.files[0];
+  if (targetFile) {
+    post({ type: 'open-diff', taskId: card.id, path: targetFile.path });
+  }
+}
+
+function buildPlanSheet(plan: WorkbenchPlanView): HTMLElement {
+  const sheet = el('section', 'plan-sheet');
+  const head = el('div', 'plan-head');
+  const headTop = el('div', 'plan-head__top');
+  const title = el('div', 'plan-title', plan.title);
+
+  const iconActions = el('div', 'plan-icon-actions');
+  const editBtn = el('button', 'mini-icon-btn');
+  editBtn.type = 'button';
+  editBtn.title = 'Open Plan in Editor';
+  editBtn.setAttribute('aria-label', 'Open Plan in Editor');
+  editBtn.append(iconSpan('edit'));
+  editBtn.addEventListener('click', () => post({ type: 'open-plan-editor' }));
+
+  const clearBtn = el('button', 'mini-icon-btn');
+  clearBtn.type = 'button';
+  clearBtn.title = 'Clear Plan';
+  clearBtn.setAttribute('aria-label', 'Clear Plan');
+  clearBtn.append(iconSpan('trash'));
+  clearBtn.addEventListener('click', () => post({ type: 'clear-plan' }));
+
+  iconActions.append(editBtn, clearBtn);
+  headTop.append(title, iconActions);
+  head.append(headTop);
+
+  if (plan.summary) {
+    head.append(el('div', 'plan-summary', plan.summary));
+  }
+
+  if (plan.totalSteps > 0) {
+    const progress = el('div', 'plan-progress');
+    const track = el('div', 'plan-progress__track');
+    const fill = el('div', 'plan-progress__fill');
+    const pct = Math.max(0, Math.min(100, Math.round((plan.completedSteps / plan.totalSteps) * 100)));
+    fill.style.width = `${pct}%`;
+    track.append(fill);
+    progress.append(track, el('span', 'plan-progress__count', `${plan.completedSteps}/${plan.totalSteps} complete`));
+    head.append(progress);
+  }
+
+  sheet.append(head);
+
+  for (const section of plan.sections) {
+    if (section.heading) {
+      sheet.append(el('div', 'plan-group-band', section.heading));
+    }
+    if (section.notes) {
+      sheet.append(el('div', 'plan-section-notes', section.notes));
+    }
+    for (const step of section.steps) {
+      const row = el('div', `plan-row${step.status === 'done' ? ' plan-row--done' : ''}`);
+      const glyph = el('span', 'plan-row__glyph');
+      if (step.status === 'done') {
+        glyph.append(iconSpan('passFilled', 'icon--passed'));
+      } else if (step.status === 'review') {
+        glyph.append(iconSpan('stepReview', 'icon--accent'));
+      } else if (step.status === 'running') {
+        glyph.append(iconSpan('spinner', 'icon--accent spin'));
+      } else {
+        glyph.append(iconSpan('stepTodo'));
+      }
+
+      const textSpan = el('span', 'plan-row__text');
+      appendInlineCodeText(textSpan, step.text);
+      row.append(glyph, textSpan);
+
+      if (step.status === 'todo') {
+        const startBtn = el('button', 'plan-start-btn', 'Start');
+        startBtn.type = 'button';
+        startBtn.title = 'Start this step in the background';
+        startBtn.addEventListener('click', () => post({ type: 'start-plan-step', line: step.line, stepText: step.text }));
+        row.append(startBtn);
+      } else if (step.status === 'review') {
+        if (step.taskId) {
+          const reviewBtn = el('button', 'plan-row__status plan-row__status--review', 'Review');
+          reviewBtn.type = 'button';
+          reviewBtn.title = 'Open review diff';
+          const linkedTaskId = step.taskId;
+          reviewBtn.addEventListener('click', () => openStepReviewDiff(linkedTaskId));
+          row.append(reviewBtn);
+        } else {
+          row.append(el('span', 'plan-row__status plan-row__status--review', 'Review'));
+        }
+      } else if (step.status === 'running') {
+        row.append(el('span', 'plan-row__status', 'Running'));
+      }
+
+      sheet.append(row);
+    }
+  }
+
+  return sheet;
+}
+
+function buildBarePlanEmpty(branch: string | null): HTMLElement {
+  const empty = el('div', 'bare-empty');
+  empty.append(el('span', 'bare-empty__label', branch ? `No plan on ${branch}.` : 'No plan yet.'));
+  const openLink = el('button', 'bare-empty__link', '+ Open in editor');
+  openLink.type = 'button';
+  openLink.addEventListener('click', () => post({ type: 'open-plan-editor' }));
+  empty.append(openLink);
+  return empty;
+}
+
+function renderCardsWithScrollAnchor(listEl: HTMLElement, visibleCards: readonly WorkbenchTaskCard[]) {
+  const focusBefore = captureCardFocusDescriptor(listEl);
+  const anchorTaskId = focusBefore?.taskId ?? hoveredTaskId;
+  const anchorBefore = anchorTaskId ? listEl.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(anchorTaskId)}"]`) : null;
+  const anchorBeforeTop = anchorBefore ? anchorBefore.getBoundingClientRect().top : undefined;
+  const prevScrollY = window.scrollY;
+
+  listEl.classList.toggle('hidden', visibleCards.length === 0);
+  listEl.replaceChildren(...visibleCards.map((card) => buildCard(card)));
+
+  // Keep the card under review visually anchored when an earlier background task finishes and expands.
+  if (prevScrollY > 0 && anchorTaskId && anchorBeforeTop !== undefined) {
+    const anchorAfter = listEl.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(anchorTaskId)}"]`);
+    if (anchorAfter) {
+      const delta = anchorAfter.getBoundingClientRect().top - anchorBeforeTop;
+      if (Math.abs(delta) > 0.5) window.scrollBy(0, delta);
+    } else {
+      window.scrollTo(0, prevScrollY);
+    }
+  } else if (prevScrollY > 0) {
+    window.scrollTo(0, prevScrollY);
+  }
+
+  // Restore focus inside the reviewed card ONLY when this webview already owns focus; never steal focus from the editor.
+  if (focusBefore && document.hasFocus()) {
+    const targetCard = listEl.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(focusBefore.taskId)}"]`);
+    const targetNode = focusBefore.selector ? (targetCard?.querySelector<HTMLElement>(focusBefore.selector) ?? targetCard) : targetCard;
+    targetNode?.focus({ preventScroll: true });
+  }
+}
+
 function render() {
   const state = currentState;
 
@@ -775,32 +1020,39 @@ function render() {
   setupCard.classList.toggle('hidden', state.mode !== 'setup');
 
   const ready = state.mode === 'ready';
-  composerCard.classList.toggle('hidden', !ready);
-  tabStrip.classList.toggle('hidden', !ready);
-  tabPanel.classList.toggle('hidden', !ready);
+  const isPlanFace = ready && state.face === 'plan';
+
+  taskComposer.card.classList.toggle('hidden', !ready || isPlanFace);
+  tabStrip.classList.toggle('hidden', !ready || isPlanFace);
+  tabPanel.classList.toggle('hidden', !ready || isPlanFace);
+  planFace.classList.toggle('hidden', !isPlanFace);
+
   if (!ready) {
     return;
   }
 
-  composerInput.placeholder = state.branch ? `New task on ${state.branch}…` : 'New task…';
   const configuredCount = state.multiRunCount ?? 0;
   const multiOn = Boolean(state.multiRunEnabled && configuredCount > 0);
-  composerMultiRunCount.textContent = configuredCount > 0 ? `${configuredCount}×` : 'N×';
-  composerMultiRun.classList.toggle('composer-multirun--on', multiOn);
-  composerMultiRun.setAttribute('aria-pressed', String(multiOn));
-  if (multiOn) {
-    const label = `Multi-Run ON (${configuredCount} parallel candidates) — click for single agent`;
-    composerMultiRun.title = label;
-    composerMultiRun.setAttribute('aria-label', label);
-  } else {
-    const label =
-      configuredCount > 0
-        ? `Enable Multi-Run (${configuredCount} configured candidates)`
-        : 'Configure warden.multiRunAgents to run multiple candidates per task';
-    composerMultiRun.title = label;
-    composerMultiRun.setAttribute('aria-label', label);
+  taskComposer.input.placeholder = state.branch ? `New task on ${state.branch}…` : 'New task…';
+  taskComposer.syncMultiRun(multiOn, configuredCount);
+  planComposer.input.placeholder = state.branch ? `Plan on ${state.branch}…` : 'Plan…';
+  planComposer.syncMultiRun(multiOn, configuredCount);
+
+  if (isPlanFace) {
+    planComposer.syncLayout();
+    const visiblePlanCards = state.planCards ?? [];
+    renderCardsWithScrollAnchor(planCardsList, visiblePlanCards);
+    if (state.plan) {
+      planBody.replaceChildren(buildPlanSheet(state.plan));
+    } else if (visiblePlanCards.length === 0) {
+      planBody.replaceChildren(buildBarePlanEmpty(state.branch));
+    } else {
+      planBody.replaceChildren();
+    }
+    return;
   }
-  syncComposerLayout();
+
+  taskComposer.syncLayout();
 
   const counts = computeWorkbenchTabCounts(state);
   for (const spec of TABS) {
@@ -819,39 +1071,12 @@ function render() {
   const spec = TABS.find((item) => item.id === activeTab)!;
 
   if (activeTab === 'active' || activeTab === 'review') {
-    const focusBefore = captureCardFocusDescriptor();
-    const anchorTaskId = focusBefore?.taskId ?? hoveredTaskId;
-    const anchorBefore = anchorTaskId ? cardsList.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(anchorTaskId)}"]`) : null;
-    const anchorBeforeTop = anchorBefore ? anchorBefore.getBoundingClientRect().top : undefined;
-    const prevScrollY = window.scrollY;
-
     const visibleCards = cardsForTab(state, activeTab);
     tabList.classList.add('hidden');
     tabList.replaceChildren();
     emptyHint.textContent = spec.emptyText;
     emptyHint.classList.toggle('hidden', visibleCards.length > 0);
-    cardsList.classList.toggle('hidden', visibleCards.length === 0);
-    cardsList.replaceChildren(...visibleCards.map((card) => buildCard(card)));
-
-    // Keep the card under review visually anchored when an earlier background task finishes and expands.
-    if (prevScrollY > 0 && anchorTaskId && anchorBeforeTop !== undefined) {
-      const anchorAfter = cardsList.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(anchorTaskId)}"]`);
-      if (anchorAfter) {
-        const delta = anchorAfter.getBoundingClientRect().top - anchorBeforeTop;
-        if (Math.abs(delta) > 0.5) window.scrollBy(0, delta);
-      } else {
-        window.scrollTo(0, prevScrollY);
-      }
-    } else if (prevScrollY > 0) {
-      window.scrollTo(0, prevScrollY);
-    }
-
-    // Restore focus inside the reviewed card ONLY when this webview already owns focus; never steal focus from the editor.
-    if (focusBefore && document.hasFocus()) {
-      const targetCard = cardsList.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(focusBefore.taskId)}"]`);
-      const targetNode = focusBefore.selector ? (targetCard?.querySelector<HTMLElement>(focusBefore.selector) ?? targetCard) : targetCard;
-      targetNode?.focus({ preventScroll: true });
-    }
+    renderCardsWithScrollAnchor(cardsList, visibleCards);
     return;
   }
 
@@ -887,42 +1112,39 @@ window.addEventListener('message', (event: MessageEvent<WorkbenchHostMessage>) =
   if (!message || typeof message !== 'object') return;
   if (message.type === 'state') {
     currentState = message.state;
-    composerHistory.syncEntries(message.state.inputHistory);
+    taskComposer.history.syncEntries(message.state.inputHistory);
+    planComposer.history.syncEntries(message.state.planInputHistory);
     render();
-  } else if (message.type === 'task-created' && message.requestId === pendingCreateId) {
-    pendingCreateId = undefined;
-    const submitted = pendingCreatePrompt;
-    pendingCreatePrompt = undefined;
-    if (submitted) composerHistory.recordSubmitted(submitted);
-    composerInput.value = '';
-    syncComposerLayout();
-    if (activeTab !== 'active') {
-      activeTab = 'active';
-      render();
+  } else if (message.type === 'task-created') {
+    if (message.requestId === taskComposer.pendingRequestId) {
+      taskComposer.completeCreated();
+      if (activeTab !== 'active') {
+        activeTab = 'active';
+        render();
+      }
+    } else if (message.requestId === planComposer.pendingRequestId) {
+      planComposer.completeCreated();
     }
-    if (document.hasFocus() && (!document.activeElement || document.activeElement === document.body)) {
-      composerInput.focus();
-    }
-  } else if (message.type === 'task-create-failed' && message.requestId === pendingCreateId) {
-    pendingCreateId = undefined;
-    pendingCreatePrompt = undefined;
-    syncComposerControls();
-    if (document.hasFocus() && (!document.activeElement || document.activeElement === document.body)) {
-      composerInput.focus();
+  } else if (message.type === 'task-create-failed') {
+    if (message.requestId === taskComposer.pendingRequestId) {
+      taskComposer.completeFailed();
+    } else if (message.requestId === planComposer.pendingRequestId) {
+      planComposer.completeFailed();
     }
   } else if (message.type === 'focus-composer') {
-    composerInput.focus();
+    if (currentState.face === 'plan') planComposer.input.focus();
+    else taskComposer.input.focus();
   } else if (message.type === 'prefill-composer') {
-    composerHistory.setDraft(message.prompt);
-    composerInput.value = message.prompt;
+    taskComposer.history.setDraft(message.prompt);
+    taskComposer.input.value = message.prompt;
     if (activeTab !== 'active') {
       activeTab = 'active';
       render();
     }
-    syncComposerLayout();
-    composerInput.focus();
-    composerInput.setSelectionRange(composerInput.value.length, composerInput.value.length);
-    composerInput.scrollTop = composerInput.scrollHeight;
+    taskComposer.syncLayout();
+    taskComposer.input.focus();
+    taskComposer.input.setSelectionRange(taskComposer.input.value.length, taskComposer.input.value.length);
+    taskComposer.input.scrollTop = taskComposer.input.scrollHeight;
   }
 });
 

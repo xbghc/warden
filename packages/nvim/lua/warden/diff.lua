@@ -93,7 +93,8 @@ function M.dirty_target_buffers(cwd, files)
   local dirty = {}
   local targets = {}
   for _, file in ipairs(files or {}) do
-    targets[norm_path(cwd .. "/" .. file.path)] = file.path
+    local abs = file.absolute or (cwd .. "/" .. file.path)
+    targets[norm_path(abs)] = file.path
   end
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" and vim.bo[buf].modified then
@@ -944,7 +945,7 @@ local function render_session(opts)
     vim.api.nvim_buf_set_lines(left_buf, 0, -1, false, {})
     vim.bo[left_buf].modifiable = false
   else
-    local abs = rpc.state.cwd .. "/" .. file.path
+    local abs = file.absolute or (rpc.state.cwd .. "/" .. file.path)
     left_buf = vim.fn.bufadd(abs)
     vim.fn.bufload(left_buf)
     if vim.api.nvim_buf_is_loaded(left_buf) and not vim.bo[left_buf].modified then

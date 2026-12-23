@@ -179,10 +179,52 @@
         "title": "Toggle Multi-Run",
         "category": "Warden",
         "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.togglePlanView",
+        "title": "Toggle Plan View",
+        "category": "Warden",
+        "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.showPlanView",
+        "title": "Switch to Plan View",
+        "category": "Warden",
+        "icon": "$(checklist)",
+        "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.showTasksView",
+        "title": "Switch to Tasks View",
+        "category": "Warden",
+        "icon": "$(tasklist)",
+        "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.openPlan",
+        "title": "Open Plan in Editor",
+        "category": "Warden",
+        "enablement": "warden.agentReady"
+      },
+      {
+        "command": "warden.clearPlan",
+        "title": "Clear Plan…",
+        "category": "Warden",
+        "enablement": "warden.agentReady"
       }
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "warden.showPlanView",
+          "when": "view == warden.task && warden.agentReady && warden.viewFace != plan",
+          "group": "navigation@1"
+        },
+        {
+          "command": "warden.showTasksView",
+          "when": "view == warden.task && warden.agentReady && warden.viewFace == plan",
+          "group": "navigation@1"
+        },
         {
           "command": "warden.configureAgents",
           "when": "view == warden.task",
@@ -195,6 +237,14 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "warden.showPlanView",
+          "when": "false"
+        },
+        {
+          "command": "warden.showTasksView",
+          "when": "false"
+        },
         {
           "command": "warden.openDiff",
           "when": "false"

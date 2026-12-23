@@ -6,6 +6,7 @@
   --w-fg-muted: var(--vscode-descriptionForeground, #9aa0a6);
   --w-card-bg: color-mix(in srgb, var(--w-bg) 88%, #ffffff 6%);
   --w-card-border: color-mix(in srgb, var(--w-fg) 13%, transparent);
+  --w-hairline: color-mix(in srgb, var(--w-fg) 9%, transparent);
   --w-subtle-bg: color-mix(in srgb, var(--w-fg) 8%, transparent);
   --w-subtle-hover: color-mix(in srgb, var(--w-fg) 14%, transparent);
   --w-file-box-bg: color-mix(in srgb, var(--w-bg) 94%, #000000 18%);
@@ -45,6 +46,7 @@ body.vscode-high-contrast,
 body.vscode-high-contrast-light {
   --w-card-bg: var(--w-bg);
   --w-card-border: var(--vscode-contrastBorder, currentColor);
+  --w-hairline: var(--vscode-contrastBorder, currentColor);
   --w-review-border: var(--vscode-contrastBorder, currentColor);
   --w-warn-border: var(--vscode-contrastBorder, currentColor);
   --w-shadow: none;
@@ -1017,4 +1019,224 @@ textarea:focus-visible,
 
 .spin svg {
   animation: warden-spin 0.9s linear infinite;
+}
+
+/* Back Face: Branch Plan View */
+.plan-face {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.bare-empty {
+  margin-top: 34px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.bare-empty__label {
+  font-size: 12.5px;
+  color: var(--w-fg-muted);
+}
+
+.bare-empty__link {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--w-link);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.bare-empty__link:hover {
+  background: var(--w-subtle-bg);
+}
+
+.plan-sheet {
+  background: var(--w-card-bg);
+  border: 1px solid var(--w-card-border);
+  border-radius: 7px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.plan-head {
+  padding: 10px 10px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-bottom: 1px solid var(--w-card-border);
+}
+
+.plan-head:last-child {
+  border-bottom: none;
+}
+
+.plan-head__top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.plan-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--w-fg-strong);
+  line-height: 1.32;
+  word-break: break-word;
+}
+
+.plan-icon-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.plan-summary {
+  font-size: 12.3px;
+  color: var(--w-fg-muted);
+  line-height: 1.44;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.plan-progress {
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.plan-progress__track {
+  flex: 1;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--w-subtle-bg);
+  overflow: hidden;
+}
+
+.plan-progress__fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--w-passed);
+  transition: width 0.16s ease;
+}
+
+.plan-progress__count {
+  font-size: 11px;
+  color: var(--w-fg-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.plan-group-band {
+  padding: 5px 10px 4px;
+  background: color-mix(in srgb, var(--w-file-box-bg) 72%, transparent);
+  border-bottom: 1px solid var(--w-hairline);
+  font-size: 11.3px;
+  font-weight: 600;
+  color: var(--w-fg-muted);
+}
+
+.plan-section-notes {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--w-hairline);
+  font-size: 12.2px;
+  color: var(--w-fg-muted);
+  line-height: 1.44;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.plan-section-notes:last-child {
+  border-bottom: none;
+}
+
+.plan-row {
+  padding: 7.5px 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border-bottom: 1px solid var(--w-hairline);
+}
+
+.plan-row:last-child {
+  border-bottom: none;
+}
+
+.plan-row__glyph {
+  width: 14px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.plan-row__text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--w-fg-strong);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.plan-row--done .plan-row__text {
+  color: var(--w-fg-muted);
+}
+
+.plan-row__text code {
+  font-family: var(--vscode-editor-font-family, "SFMono-Regular", Consolas, monospace);
+  font-size: 11.3px;
+  color: var(--w-fg-strong);
+  background: var(--w-subtle-bg);
+  padding: 0.5px 3.5px;
+  border-radius: 3px;
+}
+
+.plan-row--done .plan-row__text code {
+  color: var(--w-fg-muted);
+}
+
+.plan-row__status {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--w-fg-muted);
+  padding-top: 1px;
+  flex-shrink: 0;
+}
+
+.plan-row__status--review {
+  color: var(--w-link);
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.plan-row__status--review:hover {
+  background: var(--w-subtle-bg);
+}
+
+.plan-start-btn {
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 4px;
+  background: var(--w-subtle-bg);
+  border: 1px solid var(--w-card-border);
+  color: var(--w-fg-strong);
+  font-size: 11.2px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.plan-start-btn:hover {
+  background: var(--w-subtle-hover);
 }

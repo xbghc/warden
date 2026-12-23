@@ -11,11 +11,14 @@ import {
   EDIT_INSTRUCTIONS,
   EditSession,
   EditToolServer,
+  PLAN_INSTRUCTIONS,
+  PlanStore,
   ReviewFileWatcher,
   TaskStore,
   acpErrorMessage,
   checkedOut,
   composeSlotPrompt,
+  dataDirectory,
   extractCommentSnippet,
   fileEditStore,
   formatReviewComments,
@@ -23,13 +26,14 @@ import {
   previewEditsSettled,
   previewSignature,
   readEditList,
+  readPlanFileContent,
   resolveAcpBinding,
   resolveInRoot,
   resolveMultiRunLabels,
   validateAcpBinding,
 } from '@warden/engine';
 import type { AcpProfile, EditSubmission, EditVerdict, ReviewCommentInput } from '@warden/engine';
-import { DiagnosticLog, findTodos } from '@warden/shared';
+import { DiagnosticLog, findTodos, formatPlanLabel, formatPlanStepPrompt, isPlanPath, parsePlanDocument } from '@warden/shared';
 import type { AcpBinding, Task } from '@warden/shared';
 import type { ParsedCliArgs } from './args.js';
 import { loadCliConfig, resolveAcpProfile, type CliConfig, type LoadCliConfigOptions } from './config.js';
@@ -40,6 +44,7 @@ export type RpcCardStatus = 'review' | 'running' | 'stopping' | 'stopped' | 'rej
 
 export interface RpcFilePreview {
   path: string;
+  absolute?: string;
   create: boolean;
   original?: string;
   proposed?: string;
@@ -172,7 +177,8 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     }
   });
 
-  const store = new TaskStore(args.cwd, undefined, log);
+  const store = new TaskStore(args.cwd, dataDirectory(args.cwd, io.env ?? process.env), log);
+  const plans = new PlanStore(args.cwd, store.directory, log);
   let config: CliConfig = await loadCliConfig(configOpts);
   let multiRunPreference = Boolean(args.multi && config.multiRunAgents.length > 0);
   let branch: string | null = (await checkedOut(args.cwd)).branch;
@@ -190,13 +196,20 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
   const syncRpcReviewWatcher = async () => {
     if (closed) return;
     const paths = new Set<string>();
+    const planFiles = new Set<string>();
+    const { tasks } = await store.load().catch(() => ({ tasks: [] as Task[] }));
+    const tasksById = new Map(tasks.map((task) => [task.id, task]));
     for (const group of groups.values()) {
+      const task = tasksById.get(group.taskId);
       for (const run of group.runs.values()) {
         if (!run.review) continue;
-        for (const record of run.review.submission.records) paths.add(record.path);
+        for (const record of run.review.submission.records) {
+          paths.add(record.path);
+          if (isPlanPath(record.path)) planFiles.add(plans.filePath(task ? task.branch : branch));
+        }
       }
     }
-    await reviewWatcher.sync(args.cwd, paths);
+    await reviewWatcher.sync(args.cwd, paths, { planFiles });
   };
 
   const sendJson = (payload: Record<string, unknown>) => {
@@ -336,24 +349,32 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     return { status: 'idle', statusLabel: 'Inactive' };
   };
 
-  const previewEditFile = async (editsFile: string, submissionId?: string): Promise<{ files: RpcFilePreview[]; notices: string[] }> => {
+  const previewEditFile = async (
+    editsFile: string,
+    taskBranch: string | null,
+    submissionId?: string,
+  ): Promise<{ files: RpcFilePreview[]; notices: string[] }> => {
     const list = await readEditList(editsFile).catch(() => undefined);
     if (!list || list.records.length === 0) return { files: [], notices: [] };
-    const preview = await previewEdits(args.cwd, list);
+    const preview = await previewEdits(args.cwd, list, { planFile: plans.filePath(taskBranch) });
     if (submissionId && preview.failures.length === 0 && !rpcPreviewSignatures.has(submissionId)) {
       rpcPreviewSignatures.set(submissionId, previewSignature(preview));
     }
     const notices = preview.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`);
-    const files: RpcFilePreview[] = preview.files.map((file) => ({
-      path: file.path,
-      create: file.original === undefined,
-      ...(file.original !== undefined ? { original: file.original } : {}),
-      ...(file.proposed !== undefined ? { proposed: file.proposed } : {}),
-      unifiedDiff:
-        file.proposed !== undefined
-          ? formatUnifiedDiff(file.path, file.original, file.proposed, { color: false })
-          : `${file.path}: preview unavailable until stale edits are repaired.`,
-    }));
+    const files: RpcFilePreview[] = preview.files.map((file) => {
+      const displayLabel = isPlanPath(file.path) ? formatPlanLabel(taskBranch) : file.path;
+      return {
+        path: file.path,
+        absolute: file.absolute,
+        create: file.original === undefined,
+        ...(file.original !== undefined ? { original: file.original } : {}),
+        ...(file.proposed !== undefined ? { proposed: file.proposed } : {}),
+        unifiedDiff:
+          file.proposed !== undefined
+            ? formatUnifiedDiff(displayLabel, file.original, file.proposed, { color: false })
+            : `${displayLabel}: preview unavailable until stale edits are repaired.`,
+      };
+    });
     return { files, notices };
   };
 
@@ -406,7 +427,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         const group = groups.get(task.id);
         if (!group) {
           const fallbackFile = path.join(store.directory, 'edits', `${task.id}.json`);
-          const fallbackPreview = await previewEditFile(fallbackFile);
+          const fallbackPreview = await previewEditFile(fallbackFile, task.branch);
           return {
             id: task.id,
             title: task.title,
@@ -429,7 +450,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         const candidateCards: RpcCandidateSnapshot[] = await Promise.all(
           [...group.runs.values()].map(async (run): Promise<RpcCandidateSnapshot> => {
             const { status, statusLabel } = candidateStatus(run);
-            const preview = run.review ? await previewEditFile(run.editsFile, run.review.submission.id) : { files: [], notices: [] };
+            const preview = run.review ? await previewEditFile(run.editsFile, task.branch, run.review.submission.id) : { files: [], notices: [] };
             const summary =
               status === 'review'
                 ? run.review?.submission.summary
@@ -567,8 +588,9 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     };
   };
 
-  const launchTaskGroup = async (task: Task, prompt: string, useMulti: boolean) => {
+  const launchTaskGroup = async (task: Task, prompt: string, useMulti: boolean, instructions = EDIT_INSTRUCTIONS) => {
     const binding = await resolveAcpBinding(store, task.id);
+    const planFile = plans.filePath(task.branch);
 
     const slotSpecs: Array<{
       runId: string;
@@ -681,6 +703,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
 
       candidate.edits = new EditSession({
         root: args.cwd,
+        planFile,
         store: fileEditStore(editsFile),
         log,
         titled: (newTitle) => applyRpcTitle(spec.runId, newTitle),
@@ -788,6 +811,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
               binding: group.binding,
               model: candidate.target.model,
               edits: candidate.edits,
+              instructions,
               client: io.client ?? (() => new Anthropic()),
               validate,
               changed: () => scheduleBroadcast(),
@@ -805,7 +829,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
               binding: group.binding,
               validate,
               tools: {
-                instructions: EDIT_INSTRUCTIONS,
+                instructions,
                 mcpServers: [tools.descriptor()],
                 turnStarted: () => candidate.edits.turnStarted(),
               },
@@ -936,7 +960,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
             const subId = run.review.submission.id;
             const list = await readEditList(run.editsFile).catch(() => undefined);
             if (!list || list.records.length === 0) continue;
-            const preview = await previewEditsSettled(args.cwd, list);
+            const preview = await previewEditsSettled(args.cwd, list, 60, { planFile: plans.filePath(task.branch) });
 
             const headAfter = await checkedOut(args.cwd);
             if (headAfter.branch !== activeBranch || !onBranch(task, headAfter.branch)) {
@@ -1075,8 +1099,39 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           agent,
           branch: current.branch,
         });
-        await launchTaskGroup(task, prompt, useMulti);
+        const isPlanTask = params.plan === true;
+        await launchTaskGroup(task, prompt, useMulti, isPlanTask ? PLAN_INSTRUCTIONS : EDIT_INSTRUCTIONS);
         return { taskId: task.id, title: task.title, multi: useMulti };
+      }
+      case 'getPlan': {
+        await observeBranch();
+        const filePath = plans.filePath(branch);
+        const markdown = await plans.read(branch);
+        return {
+          branch,
+          filePath,
+          exists: Boolean(markdown),
+          markdown: markdown ?? null,
+          plan: markdown ? parsePlanDocument(markdown) : null,
+        };
+      }
+      case 'clearPlan': {
+        await observeBranch();
+        await plans.clear(branch);
+        scheduleBroadcast();
+        return { ok: true, branch };
+      }
+      case 'createPlanTask': {
+        return handleMethod('createTask', { ...params, plan: true });
+      }
+      case 'startPlanStep': {
+        const stepText = str('stepText', 10_000);
+        const prompt = formatPlanStepPrompt(stepText);
+        return handleMethod('createTask', {
+          prompt,
+          title: deriveTitle(stepText),
+          ...(typeof params.multi === 'boolean' ? { multi: params.multi } : {}),
+        });
       }
       case 'implementTodo': {
         const filePart = str('file', 4_000);
@@ -1178,9 +1233,12 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         }
 
         let sourceText = '';
+        const planFile = plans.filePath(task ? task.branch : branch);
         if (side === 'proposed') {
-          const preview = await previewEdits(args.cwd, candidate.edits.snapshot().list).catch(() => undefined);
+          const preview = await previewEdits(args.cwd, candidate.edits.snapshot().list, { planFile }).catch(() => undefined);
           sourceText = preview?.files.find((f) => f.path === filePath)?.proposed ?? '';
+        } else if (isPlanPath(filePath)) {
+          sourceText = (await readPlanFileContent(planFile).catch(() => undefined)) ?? '';
         } else {
           const resolved = await resolveInRoot(args.cwd, filePath);
           sourceText = await readFile(resolved.absolute, 'utf8').catch(() => '');
