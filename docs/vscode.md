@@ -216,7 +216,7 @@ changes no file; only an accepted submission does.
 
 | Value | Meaning |
 | --- | --- |
-| `acp` (default) | Start the configured ACP agent in the user's folder. Warden offers it the four edit tools as an MCP server, approves configured tools automatically and declines write and command requests. |
+| `acp` (default) | Start the configured ACP agent in the user's folder. Warden offers it its six tools as an MCP server, approves configured tools automatically and declines write and command requests. |
 | `anthropic` | Call the Anthropic Messages API with the user's own credentials from the extension host environment. The model has only the tools Warden supplies. `warden.anthropicModel` chooses the model, `claude-haiku-5-5` by default. |
 
 A task keeps the channel, and on `anthropic` the model, it was created with. Changing the setting

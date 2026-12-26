@@ -103,7 +103,7 @@ selected line range. With a task card focused, **Alt+Up** and **Alt+Down** reord
 | Guide | Contents |
 | --- | --- |
 | [Workflow](docs/workflow.md) | Responsibilities, the task loop and its boundaries |
-| [Edit lists](docs/edits.md) | Edits, the four agent tools, matching and applying |
+| [Edit lists](docs/edits.md) | Edits, the agent tools, matching and applying |
 | [VS Code](docs/vscode.md) | Workbench, review, settings and agent configuration |
 | [Neovim](docs/nvim.md) | Floating Cockpit, native `:diffthis` review tabpage, commands and keymaps |
 | [Working with agents](docs/agent.md) | Channels, configuring an ACP agent, permissions |

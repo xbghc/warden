@@ -53,8 +53,8 @@ is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/
 
 - [VS Code guide](https://github.com/xbghc/warden/blob/main/docs/vscode.md): workbench, review,
   settings and agent configuration.
-- [Edit lists](https://github.com/xbghc/warden/blob/main/docs/edits.md): edits, the four agent
-  tools, matching and applying.
+- [Edit lists](https://github.com/xbghc/warden/blob/main/docs/edits.md): edits, the agent tools,
+  matching and applying.
 - [Working with agents](https://github.com/xbghc/warden/blob/main/docs/agent.md): channels,
   configuring an ACP agent and permissions.
 - [Workflow](https://github.com/xbghc/warden/blob/main/docs/workflow.md): responsibilities, the

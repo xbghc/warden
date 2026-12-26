@@ -16,9 +16,12 @@ paths, agent-provided text and file content keep their original language and spe
 | Edit list | A task's numbered edits and new files. Numbers are never reused. |
 | Submission | The edit list as the agent handed it over with `submit`, waiting for one decision. |
 | Review | Reading a submission as native diffs of the current file against the proposed content. |
-| Accept / Reject | The user's decision on a whole submission. Accept applies it; Reject returns a comment to the running agent. |
+| Comment | The user's request for changes to a waiting submission: an inline diff comment, or typed text in the CLI. It returns to the running agent as the `submit` result and the edit list is kept. |
+| Accept / Reject | The user's decision on a whole submission. Accept applies it; Reject discards it and sends the agent nothing. |
 | Apply | Matching every edit again in the current files and writing all of them, or none. Only an accepted submission is applied. |
 | Applied | The status of a task whose submission was applied. The task is finished. |
+| Multi-Run / Candidate | Multi-Run starts every slot of `warden.multiRunAgents` in parallel for one task. Each is a candidate with its own agent session and edit list; accepting one discards the others. |
+| Branch plan | The one Markdown checklist a branch may have, kept outside the user's folder. Agents read it with `read_plan` and change it only through edits to `warden:plan.md`. |
 | Profile | A named ACP agent entry in `warden.acpAgents`. |
 | Workbench connection | The ACP connection Warden opens at startup to verify the agent and its configured session options. It carries no task. |
 

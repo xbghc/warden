@@ -77,14 +77,14 @@ else there, writes nothing there and runs no Git command. A repository it cannot
 none. The branch name decides only which tasks offer decisions; it is not a security boundary.
 
 **TODO comments.** The **Implement with Warden** CodeLens reads the text of documents VS Code has
-already opened, in the extension host, to find `TODO` and `FIXME` comments. Running it saves a task
-and immediately starts an agent run carrying the file path, line number and that comment line. No
-file is written until a submission is accepted.
+already opened, in the extension host, to find `TODO` and `FIXME` comments. Running it pre-fills the
+composer with a prompt carrying the file path, line number and that comment line; nothing is saved
+or started until the user sends it. No file is written until a submission is accepted.
 
 **The MCP endpoint.** The edit tools reach an ACP agent through a Unix socket in a directory only
 the user can enter, or a randomly named pipe on Windows. The agent starts a relay that copies bytes
 between its stdio and that socket. Anything that can connect to the socket while the task runs can
-call the four tools for that task; it can propose and submit, and cannot apply. The socket is
+call Warden's tools for that task; it can propose and submit, and cannot apply. The socket is
 closed and removed as soon as the task's run ends.
 
 **Executable configuration.** Agent commands, session options, tool allowlists and Multi-Run

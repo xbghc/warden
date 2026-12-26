@@ -27,8 +27,9 @@ feedback from a submission decision arrives.
 | `remove_edit` | `id` | Current edits; removes either kind of record |
 | `submit` | `summary`, optional `title` | Returns only after the user decides |
 
-`submit` stays pending while the user reviews. A rejection returns the user's comment to the
-running turn and keeps the list. An acceptance matches every record again in the files as they are
+`submit` stays pending while the user reviews. A comment from the user returns to the running turn
+as the result and keeps the list. A rejection sends nothing back: the agent session is closed and
+the list is removed. An acceptance matches every record again in the files as they are
 then. If all still match exactly once, Warden writes them and the task is finished; otherwise
 nothing is written and the result names each record that no longer applies so the running turn can
 redo it. There is no three-way merge and there are no conflict markers. The list cannot change

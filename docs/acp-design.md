@@ -59,7 +59,7 @@ saved task list first. A deleted task therefore cannot receive a prompt or an ap
 Every ACP task session receives the same instructions (`packages/engine/src/edits/instructions.ts`).
 They say that edits take effect only when the user accepts them, that there is no follow-up chat so
 the agent must not stop to ask questions before calling `submit`, that the agent always reads the
-original files, how to use the four tools, and what to do when `submit` returns a rejection comment
+original files, how to use Warden's tools, and what to do when `submit` returns the user's comment
 or reports an edit that cannot be applied. The text is fixed. It contains no path, task title,
 credential or file state, and it neither authorizes a tool nor supplies a sandbox.
 
@@ -126,16 +126,15 @@ nor repeats a prompt.
 
 ### Task runs and closing
 
-Creating a task (**New Task** or **Implement with Warden**) immediately starts a dedicated ACP
-process and `session/new` for that task, applies the profile's session options, and sends one
-`session/prompt`.
+Creating a task immediately starts a dedicated ACP process and `session/new` for that task, applies
+the profile's session options, and sends one `session/prompt`.
 
 A submission waits in the native sidebar while the agent's `submit` call stays open inside that
-turn. Rejecting returns the user's comment as the tool result, in the same turn, so the agent can
-adjust its edits and call `submit` again. Accepting matches every edit again; if an edit is stale,
-nothing is written and `submit` returns the unmatched edit error to the running turn; if all match,
-the files are written, the task is marked `applied`, and once the turn settles the agent process and
-MCP tool server close.
+turn. A comment returns as the tool result, in the same turn, so the agent can adjust its edits and
+call `submit` again. Rejecting closes that run's agent process and MCP tool server and removes its
+edit list. Accepting matches every edit again; if an edit is stale, nothing is written and `submit`
+returns the unmatched edit error to the running turn; if all match, the files are written, the task
+is marked `applied`, and once the turn settles the agent process and MCP tool server close.
 
 If the user clicks **Stop Task**, if the turn fails, or if the agent ends its turn without an
 accepted submission (**No Submission**), the task's agent process and MCP server close immediately.

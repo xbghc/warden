@@ -1,9 +1,9 @@
 # Working with agents
 
-In Warden the agent proposes and the user applies. Creating a task or clicking **Implement with
-Warden** on a `TODO` comment immediately starts the agent; it reads the user's files, builds an
-[edit list](edits.md) and submits it; it does not write files, run tests or run commands. The
-instructions Warden gives every agent say so, and each channel enforces as much of it as it can.
+In Warden the agent proposes and the user applies. Creating a task immediately starts the agent; it
+reads the user's files, builds an [edit list](edits.md) and submits it; it does not write files,
+run tests or run commands. The instructions Warden gives every agent say so, and each channel
+enforces as much of it as it can.
 
 ## Channels
 
@@ -44,11 +44,11 @@ writable and stdio untouched. Warden has tested no particular launcher and suppl
    terminal method, and announce boolean config options, notices and context compaction. A task
    session also announces the `_meta.terminal_output_delta` convention.
 2. `session/new` with the user's folder as `cwd`. A task session names one stdio entry in
-   `mcpServers`, the relay to Warden's four edit tools; the workbench connection sends an empty
+   `mcpServers`, the relay to Warden's six tools; the workbench connection sends an empty
    list and no prompt.
 3. Its instructions, as an appended system prompt when the agent advertises
    `agentCapabilities.sessionCapabilities.systemPrompt`, and otherwise as visible text on the task
-   prompt, marked as provided by Warden. They name the four edit tools as the only way to change
+   prompt, marked as provided by Warden. They name Warden's tools as the only way to change
    anything, tell the agent not to stop to ask questions, and forbid the agent's own write tools
    and commands, including when the request says to implement or fix something. They are advice to
    a model, not enforcement.
