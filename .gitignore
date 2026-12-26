@@ -5,7 +5,6 @@ dist/
 coverage/
 test-results/
 .playwright-mcp/
-storybook-static/
 *.log
 .DS_Store
 *.vsix
