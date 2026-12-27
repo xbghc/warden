@@ -181,11 +181,17 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
   let broadcastTimer: ReturnType<typeof setTimeout> | undefined;
   let broadcasting = false;
   let broadcastQueued = false;
+  let activeRpcRequests = 0;
+  let deferredBroadcast = false;
   let stateVersion = 0;
 
   const scheduleBroadcast = (bumpVersion = true) => {
     if (bumpVersion) stateVersion++;
     if (closed) return;
+    if (activeRpcRequests > 0) {
+      deferredBroadcast = true;
+      return;
+    }
     if (broadcasting) {
       broadcastQueued = true;
       return;
@@ -193,6 +199,10 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     if (broadcastTimer) return;
     broadcastTimer = setTimeout(() => {
       broadcastTimer = undefined;
+      if (activeRpcRequests > 0) {
+        deferredBroadcast = true;
+        return;
+      }
       void emitStateNow();
     }, 15);
   };
@@ -1158,6 +1168,12 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       const reqId = msg.id;
       const job = requestChain.then(async () => {
         if (finished) return;
+        activeRpcRequests++;
+        if (broadcastTimer) {
+          clearTimeout(broadcastTimer);
+          broadcastTimer = undefined;
+          deferredBroadcast = true;
+        }
         try {
           const result = await handleMethod(method, msg.params);
           if (reqId !== undefined) {
@@ -1168,6 +1184,12 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           const message = error instanceof Error ? error.message : String(error);
           if (reqId !== undefined) {
             io.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, error: { code, message } })}\n`);
+          }
+        } finally {
+          activeRpcRequests--;
+          if (activeRpcRequests === 0 && deferredBroadcast && !finished && !closed) {
+            deferredBroadcast = false;
+            scheduleBroadcast(false);
           }
         }
       });

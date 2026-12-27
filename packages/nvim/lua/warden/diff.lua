@@ -82,7 +82,19 @@ local function pick_candidate(task, run_id)
 end
 
 local function norm_path(p)
-  local n = vim.fs.normalize(vim.fn.fnamemodify(p, ":p")):gsub("/+$", "")
+  local full = vim.fn.fnamemodify(p, ":p")
+  local real = vim.uv.fs_realpath(full)
+  if not real then
+    local parent = vim.fn.fnamemodify(full, ":h")
+    local tail = vim.fn.fnamemodify(full, ":t")
+    local real_parent = parent ~= "" and vim.uv.fs_realpath(parent) or nil
+    if real_parent and tail ~= "" then
+      real = real_parent .. "/" .. tail
+    else
+      real = full
+    end
+  end
+  local n = vim.fs.normalize(real):gsub("/+$", "")
   if vim.fn.has("win32") == 1 then
     n = n:lower()
   end
@@ -840,7 +852,19 @@ local function render_session(opts)
     end
   end
   if not task or task.status == "applied" then
+    local applied_paths = {}
+    if task and task.status == "applied" then
+      for _, f in ipairs(sess.last_files or {}) do
+        if f.path then
+          table.insert(applied_paths, f.path)
+        end
+      end
+    end
+    local cwd = rpc.state and rpc.state.cwd or nil
     M.close()
+    if cwd and #applied_paths > 0 then
+      M.reload_applied_buffers(cwd, applied_paths)
+    end
     return
   end
   local cand = pick_candidate(task, sess.run_id)
@@ -1113,7 +1137,30 @@ function M.open(task_id, run_id, file_idx)
   end)
 end
 
-rpc.on_state(function()
+local seen_applied_tasks = nil
+
+rpc.on_state(function(state)
+  if state and state.tasks then
+    if seen_applied_tasks == nil then
+      seen_applied_tasks = {}
+      for _, t in ipairs(state.tasks) do
+        if t.taskStatus == "applied" then
+          seen_applied_tasks[t.id] = true
+        end
+      end
+    else
+      local newly_applied = false
+      for _, t in ipairs(state.tasks) do
+        if t.taskStatus == "applied" and not seen_applied_tasks[t.id] then
+          seen_applied_tasks[t.id] = true
+          newly_applied = true
+        end
+      end
+      if newly_applied then
+        pcall(vim.cmd, "checktime")
+      end
+    end
+  end
   if M.is_open() then
     render_session({ focus = false })
   end
