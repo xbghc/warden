@@ -364,4 +364,52 @@ describe('Warden stdio JSON-RPC server (warden rpc)', () => {
       await rpc.close();
     }
   });
+
+  it('picks up stateless CLI submissions live via DataDirectoryWatcher and preserves waiting reviews across RPC restarts', async () => {
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+    const rpc1 = startRpcSession();
+    let cliTaskId = '';
+    try {
+      await rpc1.call('initialize');
+
+      // Run a task via the non-interactive CLI while rpc1 is already listening.
+      const cliOut = new PassThrough();
+      const cliErr = new PassThrough();
+      const cliIn = new PassThrough();
+      cliIn.end();
+      let outStr = '';
+      cliOut.setEncoding('utf8').on('data', (chunk) => (outStr += chunk));
+      const code = await runCli(['run', '--wait', '--json', '--config', configPath, 'Rename the greeting'], {
+        stdin: cliIn,
+        stdout: cliOut,
+        stderr: cliErr,
+        isTTY: false,
+        cwd: projectDir,
+        homeDir,
+        env: { ...process.env, XDG_DATA_HOME: dataDir, NO_COLOR: '1' },
+      });
+      expect(code).toBe(0);
+      cliTaskId = (JSON.parse(outStr) as { taskId: string }).taskId;
+
+      const observed = await rpc1.waitForState((s) => s.tasks.some((t) => t.id === cliTaskId && t.status === 'review'));
+      expect(observed.tasks.find((t) => t.id === cliTaskId)?.summary).toBe('Change the greeting');
+    } finally {
+      await rpc1.close();
+    }
+
+    // Reopen a brand-new RPC session: the persisted submission is still Ready for Review and can be commented on and accepted!
+    const rpc2 = startRpcSession();
+    try {
+      const init2 = await rpc2.call<RpcWorkbenchSnapshot>('initialize');
+      const persistedCard = init2.tasks.find((t) => t.id === cliTaskId);
+      expect(persistedCard?.status).toBe('review');
+      expect(persistedCard?.files).toHaveLength(2);
+
+      const accepted = await rpc2.call<{ applied: boolean; files: string[] }>('acceptEdits', { taskId: cliTaskId });
+      expect(accepted.applied).toBe(true);
+      expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Proposed\n');
+    } finally {
+      await rpc2.close();
+    }
+  });
 });

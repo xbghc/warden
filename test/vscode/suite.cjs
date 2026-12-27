@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
@@ -102,9 +103,9 @@ exports.run = async () => {
   assert(created, 'the task agent received a session with the edit tools');
   assert.equal(created.params.cwd.toLowerCase(), root.toLowerCase(), 'the agent works in the user folder; no copy is made');
   assert.equal(created.params.mcpServers.length, 1, 'the edit tools reach an ACP agent as one MCP server');
-  assert.deepEqual(
-    agentRows().find(([action]) => action === 'processes'),
-    ['processes', '2 running'],
+  await eventually(
+    () => agentRows().find(([action]) => action === 'processes')?.[1] === '1 running',
+    'the stateless task agent process to close immediately once submit persists the review',
   );
 
   console.log('Checking Review Card contents, native diffs and inline rejection');
@@ -422,7 +423,10 @@ exports.run = async () => {
   assert.equal(multiCard.statusLabel, 'Ready for Review · 2/3');
   assert.equal(multiCard.canStop, true);
   assert.equal(workbench.sidebar.resolvedView.badge?.value, 1, 'multiple ready candidates on one task still count as 1 task to review');
-  assert.equal(agentRows().find(([action]) => action === 'processes')?.[1], '4 running', 'all 3 candidate subprocesses run alongside the workbench connection');
+  await eventually(
+    () => agentRows().find(([action]) => action === 'processes')?.[1] === '2 running',
+    'submitted candidates close their processes while the held candidate keeps running alongside the workbench connection',
+  );
 
   await sendViewAction({ type: 'open-diff', taskId: multiTask.id, runId: 'run-1', path: 'README.md' });
   const diffCand1 = vscode.window.tabGroups.activeTabGroup.activeTab.input;
@@ -451,7 +455,7 @@ exports.run = async () => {
   await sendViewAction({ type: 'stop-task', taskId: multiTask.id, runId: 'run-3' });
   await eventually(async () => {
     const card = (await model()).cards.find((row) => row.id === multiTask.id);
-    return card?.candidates?.[2]?.status === 'stopped' && agentRows().find(([action]) => action === 'processes')?.[1] === '2 running';
+    return card?.candidates?.[2]?.status === 'stopped' && agentRows().find(([action]) => action === 'processes')?.[1] === '1 running';
   }, 'Candidate #3 to stop independently');
 
   // Accepting Candidate #1 writes its edits, automatically terminates sibling Candidate #2, and marks the task Applied.
@@ -709,4 +713,44 @@ exports.run = async () => {
 
   await vscode.commands.executeCommand('warden.togglePlanView');
   assert.equal((await model()).face, 'tasks', 'Toggle Plan View flips back to the Tasks face');
+
+  console.log('Checking stateless CLI → VS Code live interop: detached CLI task appears in VS Code sidebar and applies from VS Code');
+  const cliConfigPath = path.join(path.dirname(fixture.journal), 'cli-interop-config.json');
+  await fs.writeFile(
+    cliConfigPath,
+    JSON.stringify({
+      agent: 'acp',
+      acpAgents: {
+        fixture: { label: 'Test agent', command: fixture.node, args: [fixture.agent, fixture.journal, 'workbench'] },
+      },
+    }),
+  );
+  await fs.writeFile(readme, 'Baseline\n');
+  await fs.rm(added, { force: true }).catch(() => undefined);
+  const cliOut = await new Promise((resolveCli, rejectCli) => {
+    const child = spawn(fixture.node, [...fixture.cliArgs, 'run', '--json', '--config', cliConfigPath, 'Rename the greeting'], {
+      cwd: fixture.root,
+      env: { ...process.env, NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8').on('data', (d) => (out += d));
+    child.stderr.setEncoding('utf8').on('data', (d) => (err += d));
+    child.once('error', rejectCli);
+    child.once('close', (code) => (code === 0 ? resolveCli(JSON.parse(out)) : rejectCli(new Error(`CLI exited ${code}: ${err}`))));
+  });
+  await eventually(
+    async () => workbench.state().reviewing.includes(cliOut.taskId) && (await model()).cards.some((c) => c.id === cliOut.taskId && c.status === 'review'),
+    'detached CLI submission to appear automatically as Ready for Review in VS Code without reloading or refocusing',
+  );
+  await sendViewAction({ type: 'open-diff', taskId: cliOut.taskId, path: 'README.md' });
+  const cliDiff = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+  assert(cliDiff instanceof vscode.TabInputTextDiff, 'CLI-submitted task opens in VS Code native diff editor');
+  assert.equal((await vscode.workspace.openTextDocument(cliDiff.modified)).getText(), 'Proposed\n');
+
+  await sendViewAction({ type: 'accept-edits', taskId: cliOut.taskId });
+  await eventually(() => workbench.tasks.find((row) => row.id === cliOut.taskId)?.status === 'applied', 'VS Code to apply the CLI-created submission');
+  assert.equal(await read(readme), 'Proposed\n');
+  assert.equal(await read(added), 'New\n');
 };

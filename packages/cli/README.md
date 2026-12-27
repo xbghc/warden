@@ -1,8 +1,11 @@
 # @xbghc/warden
 
-Warden keeps you in control of what an agent changes. Run a task from your terminal, let an ACP
-agent or the Anthropic Messages API read your folder and propose edits, review the unified diff,
-and decide whether to accept or send feedback. Nothing touches your files until you accept.
+Warden keeps you in control of what an agent changes. Launch a non-interactive task from your
+terminal (returning immediately in the background by default, or waiting with `--wait`), let an ACP
+agent or the Anthropic Messages API read your folder and persist a proposed edit list, and review,
+comment on, accept or reject it either from the CLI or live in the VS Code extension and Neovim
+plugin. Nothing touches your files until you accept, and accepting writes directly from disk with
+zero extra model calls.
 
 ## Install
 
@@ -47,11 +50,21 @@ Or use the Anthropic Messages API directly (`ANTHROPIC_API_KEY` or an `ant auth 
 ## Usage
 
 ```sh
-# Start a task immediately, review its unified diff, and accept or send feedback
+# Start a task in the background and exit immediately (appears live in VS Code / Neovim)
 warden "Extract duplicate retry logic into a helper"
+
+# Or wait in the foreground until the proposal turn finishes submitting (--wait / -w)
+warden --wait "Extract duplicate retry logic into a helper"
 
 # Launch all parallel candidate slots configured in multiRunAgents for one task
 warden --multi "Extract duplicate retry logic into a helper"
+
+# Inspect unified diffs, accept (0 model calls), reject or send feedback to revise
+warden diff [<task-id>] [--run <id|label>]
+warden accept [<task-id>] [--run <id|label>]
+warden reject [<task-id>] [--run <id|label>]
+warden comment <task-id> "Use exponential backoff" [--file src/retry.ts --line 12-18] [-w]
+warden stop [<task-id>] [--run <id|label>]
 
 # Draft, inspect, run a step from, or clear the current branch's external Markdown plan
 warden plan "Plan migrating session tokens to short-lived JWTs"
@@ -59,8 +72,9 @@ warden plan
 warden plan --step 1
 warden plan --clear
 
-# Run a task from a TODO or FIXME comment at path:line (1-based)
+# Start a task from a TODO or FIXME comment at path:line (1-based), or list TODOs
 warden todo src/client.ts:42
+warden todos
 
 # Verify configuration and test connecting to the configured ACP agent
 warden check
@@ -70,18 +84,11 @@ warden list
 warden move-branch <task-id>
 warden delete <task-id>
 
-# List TODO and FIXME comments in the folder
-warden todos
-
 # Start the stdio JSON-RPC server used by warden.nvim
 warden rpc
 ```
 
-When a submission arrives, type `y` (or `accept`) to apply all edits atomically, `r` (or `reject`)
-to discard that result, `s` (in `--multi` mode) to cycle to the next candidate submission, enter a
-comment to send the submission back to that candidate for revision, or type `q` (or press `Ctrl+C`)
-to stop without changing any file. Accepting any candidate automatically stops all sibling candidate
-runs.
+Pass `--json` to any command for structured machine-readable output.
 
 ## License
 

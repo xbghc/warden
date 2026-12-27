@@ -126,20 +126,25 @@ nor repeats a prompt.
 
 ### Task runs and closing
 
-Creating a task immediately starts a dedicated ACP process and `session/new` for that task, applies
-the profile's session options, and sends one `session/prompt`.
+Creating a task immediately starts a dedicated ACP process and `session/new` for that proposal turn,
+applies the profile's session options, and sends one `session/prompt`.
 
-A submission waits in the native sidebar while the agent's `submit` call stays open inside that
-turn. A comment returns as the tool result, in the same turn, so the agent can adjust its edits and
-call `submit` again. Rejecting closes that run's agent process and MCP tool server and removes its
-edit list. Accepting matches every edit again; if an edit is stale, nothing is written and `submit`
-returns the unmatched edit error to the running turn; if all match, the files are written, the task
-is marked `applied`, and once the turn settles the agent process and MCP tool server close.
+When the agent calls `submit`, Warden persists the submission summary and `review` phase in
+`RunStore` (`runs/<taskId>.json`), returns immediately from the MCP tool call, and closes the task's
+agent process and MCP tool server as soon as the turn settles. No agent subprocess stays open while
+the user reviews.
 
-If the user clicks **Stop Task**, if the turn fails, or if the agent ends its turn without an
-accepted submission (**No Submission**), the task's agent process and MCP server close immediately.
-There is no `session/load` and no resume: an ended task that was not applied can only be deleted and
-recreated.
+A comment (or an unmatched edit discovered on disk or at acceptance) keeps the persisted edit list
+and starts a fresh stateless revision turn (`[Warden Revision Turn]`) with a new ACP process and
+`session/new` carrying the original prompt, previous summary, pre-loaded edit list and feedback or
+unmatched-edit errors. Rejecting removes the candidate's saved edit list with zero model calls.
+Accepting matches every saved edit again directly from disk with zero model calls, writes all target
+files atomically, stops any running sibling candidates and marks the task `applied`.
+
+If the user clicks **Stop Task**, if the turn fails, or if the agent ends its turn without calling
+`submit` (**No Submission**), the task's agent process and MCP server close immediately. There is no
+`session/load` and no resume of an interrupted turn; persisted **Ready for Review** submissions
+remain available across restarts and front ends.
 
 Disconnecting, a configuration change, **Stop Task**, **Delete Task…** and shutdown end the
 relevant process Warden started, escalating from SIGTERM to SIGKILL within about two seconds. Warden

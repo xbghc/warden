@@ -2,20 +2,21 @@ import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 import { watch } from 'node:fs';
 import type { FSWatcher } from 'node:fs';
-import { readFile, readdir, rm } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import {
-  PLAN_INSTRUCTIONS,
+  DataDirectoryWatcher,
   PerformanceLog,
   PlanStore,
   ReviewFileWatcher,
+  RunStore,
   TaskStore,
   WardenError,
   acpDiagnosticSecrets,
   acpErrorDiagnostic,
   checkedOut,
-  composeSlotPrompt,
+  editsFilePath,
   previewEdits,
   previewEditsSettled,
   previewSignature,
@@ -23,7 +24,7 @@ import {
   readPlanFileContent,
   resolveMultiRunLabels,
 } from '@warden/engine';
-import type { EditPreview, MultiRunSlot, PerformanceSpan } from '@warden/engine';
+import type { EditPreview, MultiRunSlot, PerformanceSpan, PersistedTaskRun } from '@warden/engine';
 import {
   DiagnosticLog,
   deriveTaskTitle,
@@ -72,9 +73,9 @@ function isPathInsideDirectory(directory: string, target: string): boolean {
 }
 
 /**
- * The workbench: an ordered task list for the open folder, one immediate agent run per created
- * task, and the user's decision on each submitted edit list. It never edits files itself; an
- * accepted submission is applied by the task's edit session.
+ * The workbench: an ordered task list for the open folder, stateless persisted submissions shared
+ * with the CLI and Neovim, and the user's decision on each submitted edit list. It never edits
+ * files itself; an accepted submission is applied atomically from its saved edit list.
  */
 export class Workbench {
   private readonly output = vscode.window.createOutputChannel('Warden', { log: true });
@@ -99,9 +100,13 @@ export class Workbench {
   private readonly planTaskIds = new Set<string>();
   private readonly stepTaskKeys = new Map<string, string>();
   private store?: TaskStore;
+  private runs?: RunStore;
   private plans?: PlanStore;
+  private dataWatcher?: DataDirectoryWatcher;
   private planMarkdown?: string;
   private tasks: Task[] = [];
+  private persistedRuns = new Map<string, PersistedTaskRun>();
+  private readonly observedSubmissions = new Map<string, string>();
   private branch: string | null = null;
   private head?: { directory: string; watcher: FSWatcher };
   private readonly reviewWatcher = new ReviewFileWatcher(() => void this.reconcileReviewsWithDisk());
@@ -111,6 +116,7 @@ export class Workbench {
   private loading = true;
   private closing = false;
   private reading?: Promise<void>;
+  private refreshQueued = false;
   private notified?: string;
 
   constructor(context: vscode.ExtensionContext, started = performance.now()) {
@@ -150,11 +156,11 @@ export class Workbench {
       // The zero-argument client reads the user's own Anthropic credentials from the environment.
       () => new Anthropic(),
       () => void this.refresh(),
-      (_folder, taskId) => this.elsewhere(this.tasks.find((task) => task.id === taskId)),
     );
     this.conversations.onReviewLifecycle({
       commentsDispatched: (folder, taskId, ids, runId) => this.reviewComments.markSent(folder, taskId, ids, runId),
-      submissionReady: (folder, taskId, _submission, runId) => {
+      submissionReady: (folder, taskId, submission, runId) => {
+        this.observedSubmissions.set(`${taskId}:${runId}`, submission.id);
         this.reviewComments.clearSent(folder, taskId, runId);
         void this.refreshOpenDiffs(folder, taskId, runId);
         void this.syncReviewWatcher();
@@ -164,7 +170,7 @@ export class Workbench {
         this.reviewWatcher.poke();
         void this.refresh();
       },
-      sessionEnded: (folder, taskId, runId) => {
+      candidateEnded: (folder, taskId, runId) => {
         this.reviewComments.clearTask(folder, taskId, runId);
         this.documents.releaseTask(folder, taskId, runId);
         void this.syncReviewWatcher();
@@ -215,7 +221,7 @@ export class Workbench {
         if (this.channel === 'acp') this.agentSetup.start();
         this.render();
       }),
-      // Another window on the same folder may have changed the task list.
+      // Another window or CLI run on the same folder may have changed the task list.
       vscode.window.onDidChangeWindowState((window) => {
         if (window.focused) void this.refresh();
       }),
@@ -256,8 +262,8 @@ export class Workbench {
         }),
       ),
       vscode.commands.registerCommand('warden.deleteQueuedDiffComment', (target?: vscode.CommentThread | vscode.Comment | string) =>
-        this.run('tasks', () => {
-          this.reviewComments.deleteQueued(target);
+        this.run('tasks', async () => {
+          await this.reviewComments.deleteQueued(target);
         }),
       ),
     );
@@ -316,8 +322,8 @@ export class Workbench {
     const here = new Set(this.tasks.filter((task) => onBranch(task, this.branch)).map((task) => task.id));
     return new Set(
       this.conversations
-        .reviews()
-        .filter((row) => row.binding.folder === folder && !here.has(row.binding.taskId))
+        .reviews(folder)
+        .filter((row) => !here.has(row.binding.taskId))
         .map((row) => row.binding.taskId),
     );
   }
@@ -335,7 +341,7 @@ export class Workbench {
     // A submission of another branch's task keeps waiting, but is offered for a decision only on its branch.
     const here = new Set(this.tasks.filter((task) => onBranch(task, this.branch)).map((task) => task.id));
     const reviewing = folder
-      ? [...new Set(this.conversations.reviews().flatMap((row) => (row.binding.folder === folder && here.has(row.binding.taskId) ? [row.binding.taskId] : [])))]
+      ? [...new Set(this.conversations.reviews(folder).flatMap((row) => (here.has(row.binding.taskId) ? [row.binding.taskId] : [])))]
       : [];
     const running: string[] = [];
     const naming: string[] = [];
@@ -344,8 +350,16 @@ export class Workbench {
     const progress: Record<string, { activeAction?: 'inspecting' | 'editing'; activeFile?: string; editCount: number }> = {};
     const queuedComments: Record<string, number> = {};
     const candidates: Record<string, CandidateRunSnapshot[]> = {};
+    const planTasksSet = new Set<string>(this.planTaskIds);
+    const stepTasks: Record<string, string> = {};
+    for (const [taskId, stepKey] of this.stepTaskKeys) stepTasks[taskId] = stepKey;
+
     for (const task of this.tasks) {
       if (!folder) continue;
+      const persisted = this.persistedRuns.get(task.id);
+      if (persisted?.kind === 'plan') planTasksSet.add(task.id);
+      if (persisted?.stepKey && !stepTasks[task.id]) stepTasks[task.id] = persisted.stepKey;
+
       if (this.conversations.isRunning(folder, task.id)) running.push(task.id);
       if (this.conversations.isNaming(folder, task.id)) naming.push(task.id);
       const label = this.conversations.activity(folder, task.id);
@@ -361,8 +375,6 @@ export class Workbench {
     }
     const multiRunCount = this.configuredMultiRunSlots().length;
     const multiRunEnabled = this.multiRunPreference && multiRunCount > 0;
-    const stepTasks: Record<string, string> = {};
-    for (const [taskId, stepKey] of this.stepTaskKeys) stepTasks[taskId] = stepKey;
     return {
       folder,
       branch: this.branch,
@@ -379,7 +391,7 @@ export class Workbench {
       multiRunCount,
       ...(this.inputHistory.length > 0 ? { inputHistory: [...this.inputHistory] } : {}),
       ...(this.planInputHistory.length > 0 ? { planInputHistory: [...this.planInputHistory] } : {}),
-      ...(this.planTaskIds.size > 0 ? { planTasks: [...this.planTaskIds] } : {}),
+      ...(planTasksSet.size > 0 ? { planTasks: [...planTasksSet] } : {}),
       ...(Object.keys(stepTasks).length > 0 ? { stepTasks } : {}),
       reviewing,
       running,
@@ -454,30 +466,100 @@ export class Workbench {
   }
 
   private refresh(): Promise<void> {
-    this.reading ??= (async () => {
-      try {
-        if (this.store) {
-          this.observe(await checkedOut(this.store.folder));
-          const [loaded, planMarkdown] = await Promise.all([this.store.load(), this.plans?.read(this.branch)]);
-          this.tasks = loaded.tasks;
-          this.planMarkdown = planMarkdown;
-          for (const task of this.tasks) {
-            if (onBranch(task, this.branch)) this.conversations.flushQueuedComments(this.store.folder, task.id);
+    if (this.reading) {
+      this.refreshQueued = true;
+      return this.reading;
+    }
+    this.reading = (async () => {
+      do {
+        this.refreshQueued = false;
+        try {
+          if (this.store && this.runs) {
+            const folder = this.store.folder;
+            const prevOpenIds = new Set(this.tasks.filter((t) => t.status === 'open').map((t) => t.id));
+            this.observe(await checkedOut(folder));
+            const [loaded, planMarkdown] = await Promise.all([this.store.load(), this.plans?.read(this.branch)]);
+            const nextRuns = new Map<string, PersistedTaskRun>();
+            const diskProgress = new Map<string, { editCount: number; lastPath?: string }>();
+
+            await Promise.all(
+              loaded.tasks.map(async (task) => {
+                if (task.status !== 'open') return;
+                const run = await this.runs!.loadReconciled(task.id, (runId, token) =>
+                  this.conversations.isLocalTurnActive(folder, task.id, runId, token),
+                ).catch(() => undefined);
+                if (!run) return;
+                nextRuns.set(task.id, run);
+                await Promise.all(
+                  run.candidates.map(async (cand) => {
+                    if (cand.phase === 'running' && !this.conversations.isLocalTurnActive(folder, task.id, cand.runId)) {
+                      const list = await readEditList(editsFilePath(this.store!.directory, task.id, run.multi, cand.runId)).catch(() => undefined);
+                      if (list && list.records.length > 0) {
+                        diskProgress.set(`${task.id}:${cand.runId}`, {
+                          editCount: list.records.length,
+                          lastPath: list.records.at(-1)?.path,
+                        });
+                      }
+                    }
+                  }),
+                );
+              }),
+            );
+
+            this.tasks = loaded.tasks;
+            this.persistedRuns = nextRuns;
+            this.planMarkdown = planMarkdown;
+            this.conversations.syncPersistedState(folder, loaded.tasks, nextRuns, diskProgress);
+
+            const currentOpenIds = new Set(loaded.tasks.filter((t) => t.status === 'open').map((t) => t.id));
+            for (const oldId of prevOpenIds) {
+              if (!currentOpenIds.has(oldId)) {
+                void this.closeReviewDiffTabs(folder, oldId);
+                this.reviewComments.clearTask(folder, oldId);
+                this.documents.releaseTask(folder, oldId);
+              }
+            }
+
+            for (const [taskId, run] of nextRuns) {
+              for (const cand of run.candidates) {
+                const subKey = `${taskId}:${cand.runId}`;
+                if (cand.phase === 'review' && cand.submission) {
+                  const prevSubId = this.observedSubmissions.get(subKey);
+                  if (prevSubId !== cand.submission.id) {
+                    this.observedSubmissions.set(subKey, cand.submission.id);
+                    this.reviewComments.clearSent(folder, taskId, cand.runId);
+                    void this.refreshOpenDiffs(folder, taskId, cand.runId);
+                  }
+                }
+              }
+            }
+
+            if (this.ready) {
+              for (const task of this.tasks) {
+                if (task.status === 'open' && onBranch(task, this.branch)) {
+                  const run = nextRuns.get(task.id);
+                  if (run?.candidates.some((c) => c.phase === 'review' && c.queuedComments.length > 0)) {
+                    void this.conversations.flushQueuedComments(folder, task.id);
+                  }
+                }
+              }
+            }
           }
+          this.errors.delete('load');
+        } catch (error) {
+          this.tasks = [];
+          this.persistedRuns.clear();
+          this.errors.set('load', {
+            scope: 'load',
+            message: error instanceof Error ? error.message : String(error),
+            code: error instanceof WardenError ? error.code : undefined,
+          });
+          this.log.write('error', 'tasks.load.failed', { diagnostic: acpErrorDiagnostic(error) });
         }
-        this.errors.delete('load');
-      } catch (error) {
-        this.tasks = [];
-        this.errors.set('load', {
-          scope: 'load',
-          message: error instanceof Error ? error.message : String(error),
-          code: error instanceof WardenError ? error.code : undefined,
-        });
-        this.log.write('error', 'tasks.load.failed', { diagnostic: acpErrorDiagnostic(error) });
-      } finally {
-        this.reading = undefined;
-        this.render();
-      }
+      } while (this.refreshQueued && !this.closing);
+
+      this.reading = undefined;
+      this.render();
     })();
     return this.reading;
   }
@@ -519,7 +601,10 @@ export class Workbench {
     const folder = this.folder;
     if (folder) {
       this.store = new TaskStore(folder, undefined, this.log);
+      this.runs = new RunStore(folder, this.store.directory, this.log);
       this.plans = new PlanStore(folder, this.store.directory, this.log);
+      this.dataWatcher = new DataDirectoryWatcher(this.store.directory, () => void this.refresh());
+      await this.dataWatcher.start();
     }
     this.log.write('info', 'workbench.open', { folder: !!folder, directory: this.store?.directory, channel: this.channel });
     await this.refresh();
@@ -641,7 +726,7 @@ export class Workbench {
     }
   }
 
-  /** Lists only this window's live processes; other windows own and end their own agents. */
+  /** Lists only this window's live processes; other windows and CLI runs own and end their own agents. */
   private async pickAgentProcess() {
     const picked = await vscode.window.showQuickPick(
       this.agentProcesses().map((process) => ({ ...processRow(process), process })),
@@ -677,7 +762,7 @@ export class Workbench {
     this.render();
   }
 
-  private buildMultiRunSpecs(prompt: string): TaskCandidateSpec[] | undefined {
+  private buildMultiRunSpecs(): TaskCandidateSpec[] | undefined {
     if (!this.multiRunPreference) return undefined;
     const slots = readMultiRunAgents();
     if (slots.length === 0) return undefined;
@@ -687,7 +772,6 @@ export class Workbench {
     return slots.map((slot, index) => {
       const runId = `run-${index + 1}`;
       const label = labels[index]!;
-      const fullPrompt = composeSlotPrompt(prompt, slot.prompt);
       if (slot.agent === 'anthropic') {
         const model = slot.model ?? this.model;
         return {
@@ -696,7 +780,6 @@ export class Workbench {
           agentLabel: `Anthropic · ${model}`,
           ...(slot.prompt ? { promptNote: slot.prompt } : {}),
           target: { kind: 'anthropic', model },
-          fullPrompt,
         };
       }
       const profile = profileMap.get(slot.agent);
@@ -709,7 +792,6 @@ export class Workbench {
         agentLabel: profile.label,
         ...(slot.prompt ? { promptNote: slot.prompt } : {}),
         target: { kind: 'acp', profileId: profile.id },
-        fullPrompt,
       };
     });
   }
@@ -756,7 +838,7 @@ export class Workbench {
     const prompt = rawPrompt.trim();
     if (!prompt) return undefined;
     const store = this.requireStore();
-    const specs = this.buildMultiRunSpecs(prompt);
+    const specs = this.buildMultiRunSpecs();
     const title = deriveTaskTitle(prompt);
     const allAnthropic = specs?.length && specs.every((spec) => spec.target.kind === 'anthropic');
     const agent = allAnthropic
@@ -782,8 +864,11 @@ export class Workbench {
     if (options?.stepKey) {
       this.stepTaskKeys.set(task.id, options.stepKey);
     }
+    await this.conversations.start(store.folder, task.id, prompt, specs, {
+      isPlanTask: options?.isPlanTask,
+      stepKey: options?.stepKey,
+    });
     await this.refresh();
-    void this.conversations.start(store.folder, task.id, prompt, specs, options?.isPlanTask ? { instructions: PLAN_INSTRUCTIONS } : undefined).catch(() => {});
     return task;
   }
 
@@ -822,9 +907,9 @@ export class Workbench {
 
   private async stopTask(target?: TaskTarget, runId?: string) {
     const folder = this.requireStore().folder;
-    const active = this.tasks.filter((task) => this.conversations.hasActiveSession(folder, task.id, runId));
+    const active = this.tasks.filter((task) => this.conversations.hasStoppableRun(folder, task.id, runId));
     const task = await this.pickTask(target, 'Stop which running task?', active);
-    if (!task || !this.conversations.hasActiveSession(folder, task.id, runId)) return;
+    if (!task || !this.conversations.hasStoppableRun(folder, task.id, runId)) return;
     await this.conversations.stop(folder, task.id, runId);
   }
 
@@ -835,25 +920,29 @@ export class Workbench {
     const title = await this.ask({ title: 'Rename Task', value: task.title, ignoreFocusOut: true });
     if (!title?.trim() || title.trim() === task.title) return;
     const renamed = await store.rename(task.id, title);
-    this.conversations.retitle(store.folder, task.id, renamed.title, true);
+    await this.conversations.retitle(store.folder, task.id, renamed.title, true);
+  }
+
+  private clearTaskErrors(taskId: string) {
+    this.errors.delete(`task:${taskId}`);
+    for (const key of this.errors.keys()) {
+      if (key.startsWith(`task:${taskId}:`)) this.errors.delete(key);
+    }
   }
 
   private async removeTaskImmediately(taskId: string) {
     const store = this.requireStore();
-    // The agent must be stopped first, or a late submit could still reach the user's files.
+    // Any running turn must be stopped first, or a late submit could still write run state.
     const release = await this.conversations.prepareDeletion(store.folder, taskId);
     try {
-      await store.remove(taskId);
+      await this.closeReviewDiffTabs(store.folder, taskId);
+      await store.remove(taskId).catch((error) => {
+        if (!(error instanceof WardenError && error.code === 'task_not_found')) throw error;
+      });
       this.planTaskIds.delete(taskId);
       this.stepTaskKeys.delete(taskId);
+      this.clearTaskErrors(taskId);
       await this.conversations.forgetTask(store.folder, taskId);
-      const editsDir = path.join(store.directory, 'edits');
-      const entries = await readdir(editsDir).catch(() => [] as string[]);
-      await Promise.all(
-        entries
-          .filter((name) => name === `${taskId}.json` || (name.startsWith(`${taskId}.run-`) && name.endsWith('.json')))
-          .map((name) => rm(path.join(editsDir, name), { force: true })),
-      );
     } finally {
       release();
     }
@@ -920,7 +1009,7 @@ export class Workbench {
 
   private editsFile(taskId: string, runId?: string) {
     const store = this.requireStore();
-    return this.conversations.editsFile(store.folder, taskId, runId) ?? path.join(store.directory, 'edits', `${taskId}.json`);
+    return this.conversations.editsFile(store.folder, taskId, runId) ?? editsFilePath(store.directory, taskId, false, 'run-1');
   }
 
   private planFileForTask(task: Task): string {
@@ -958,13 +1047,15 @@ export class Workbench {
     const paths = new Set<string>();
     const planFiles = new Set<string>();
     const tasksById = new Map(this.tasks.map((task) => [task.id, task]));
-    for (const review of this.conversations.reviews()) {
-      if (review.binding.folder !== folder) continue;
+    for (const review of this.conversations.reviews(folder)) {
       const task = tasksById.get(review.binding.taskId);
-      for (const record of review.submission.records) {
+      if (!task || !onBranch(task, this.branch)) continue;
+      const list = await readEditList(review.editsFile).catch(() => undefined);
+      if (!list) continue;
+      for (const record of list.records) {
         paths.add(record.path);
         if (isPlanPath(record.path) && this.plans) {
-          planFiles.add(this.plans.filePath(task ? task.branch : this.branch));
+          planFiles.add(this.plans.filePath(task.branch));
         }
       }
     }
@@ -972,9 +1063,9 @@ export class Workbench {
   }
 
   /**
-   * When saved files on disk change under the checked-out branch, automatically returns conflicted
-   * pending submissions to their running candidate session for re-proposal, or refreshes open diff
-   * snapshots in place when the external change touches non-conflicting lines.
+   * When saved files on disk change under the checked-out branch, automatically launches a
+   * stateless revision turn for any conflicted waiting submission, or refreshes open diff snapshots
+   * in place when the external change touches non-conflicting lines.
    */
   private async reconcileReviewsWithDisk(): Promise<void> {
     if (this.closing || !this.store) return;
@@ -989,7 +1080,7 @@ export class Workbench {
       this.observe(headNow);
       const activeBranch = headNow.branch;
       const tasksById = new Map(this.tasks.map((task) => [task.id, task]));
-      const activeReviews = this.conversations.reviews().filter((row) => row.binding.folder === folder);
+      const activeReviews = this.conversations.reviews(folder);
       const liveIds = new Set(activeReviews.map((row) => row.submission.id));
       for (const subId of this.reviewPreviewSignatures.keys()) {
         if (!liveIds.has(subId)) this.reviewPreviewSignatures.delete(subId);
@@ -1017,15 +1108,18 @@ export class Workbench {
         if (!stillWaiting || stillWaiting.submission.id !== review.submission.id) continue;
 
         if (preview.failures.length > 0) {
+          if (!this.ready) continue;
           this.reviewPreviewSignatures.delete(review.submission.id);
-          this.log.write('info', 'review.auto_repropose.conflict', {
-            task: task.id,
-            run: review.runId,
-            submission: review.submission.id,
-            failed: preview.failures.map((row) => row.id).join(','),
-          });
-          stillWaiting.decide({ decision: 'stale', failures: preview.failures });
-          needsRender = true;
+          const started = await this.conversations.startStaleRevision(folder, task.id, review.runId, review.submission.id, preview.failures);
+          if (started) {
+            this.log.write('info', 'review.auto_repropose.conflict', {
+              task: task.id,
+              run: review.runId,
+              submission: review.submission.id,
+              failed: preview.failures.map((row) => row.id).join(','),
+            });
+            needsRender = true;
+          }
           continue;
         }
 
@@ -1042,7 +1136,7 @@ export class Workbench {
           needsRender = true;
         }
       }
-      if (needsRender && !this.closing) this.render();
+      if (needsRender && !this.closing) await this.refresh();
     } catch (error) {
       this.log.write('warn', 'review.disk_reconcile.failed', { diagnostic: acpErrorDiagnostic(error) });
     } finally {
@@ -1057,7 +1151,11 @@ export class Workbench {
   private canCommentOnTask(folder: string, taskId: string, runId?: string): boolean {
     if (this.store?.folder !== folder) return false;
     const task = this.tasks.find((row) => row.id === taskId);
-    return !!task && onBranch(task, this.branch) && this.conversations.hasActiveSession(folder, taskId, runId);
+    if (task?.status !== 'open' || !onBranch(task, this.branch)) return false;
+    const run = this.persistedRuns.get(taskId);
+    if (!run) return false;
+    const cand = runId ? run.candidates.find((c) => c.runId === runId) : run.candidates[0];
+    return !!cand && (cand.phase === 'review' || cand.phase === 'running');
   }
 
   private async refreshOpenDiffs(folder: string, taskId: string, runId?: string, precomputed?: EditPreview) {
@@ -1159,7 +1257,7 @@ export class Workbench {
 
     let chosenRunId = runId;
     if (!chosenRunId) {
-      const taskReviews = this.conversations.reviews().filter((row) => row.binding.folder === folder && row.binding.taskId === task.id);
+      const taskReviews = this.conversations.reviews(folder).filter((row) => row.binding.taskId === task.id);
       if (taskReviews.length > 1) {
         const picked = await vscode.window.showQuickPick(
           taskReviews.map((row) => ({
@@ -1185,26 +1283,40 @@ export class Workbench {
       const { deleteTask } = await this.conversations.rejectCandidate(folder, task.id, review.runId);
       this.log.write('info', 'review.rejected', { task: task.id, run: review.runId, submission: review.submission.id, deleteTask });
       if (deleteTask) {
-        await this.removeTaskImmediately(task.id);
+        await this.closeReviewDiffTabs(folder, task.id);
+        this.planTaskIds.delete(task.id);
+        this.stepTaskKeys.delete(task.id);
+        this.clearTaskErrors(task.id);
+        await this.conversations.forgetTask(folder, task.id);
       }
       return;
     }
+
     const preview = await this.preview(task, review.runId);
     // Applying writes the saved file; an unsaved editor would then conflict with what was just reviewed.
     const targets = new Set(preview.files.map((file) => normalizeFsPath(file.absolute)));
     const dirty = vscode.workspace.textDocuments.filter((doc) => doc.isDirty && doc.uri.scheme === 'file' && targets.has(normalizeFsPath(doc.uri.fsPath)));
     if (dirty.length) throw new Error(`Save or revert ${dirty.map((doc) => path.basename(doc.uri.fsPath)).join(', ')} before accepting.`);
-    this.log.write('info', 'review.accepted', { task: task.id, run: review.runId, submission: review.submission.id, stale: preview.failures.length });
-    review.decide({ decision: 'accept' });
-    if (preview.failures.length)
-      void vscode.window.showWarningMessage(
-        `Warden: nothing was applied. ${preview.failures.map((row) => `Edit #${row.id} cannot be applied`).join('; ')}. The agent was told and can redo them.`,
-      );
+
+    const outcome = await this.conversations.acceptCandidate(folder, task.id, review.runId);
+    this.log.write('info', 'review.accepted', {
+      task: task.id,
+      run: review.runId,
+      submission: review.submission.id,
+      stale: outcome.applied ? 0 : outcome.failures.length,
+    });
+    if (outcome.applied) {
+      await this.closeReviewDiffTabs(folder, task.id);
+      return;
+    }
+    void vscode.window.showWarningMessage(
+      `Warden: nothing was applied. ${outcome.failures.map((row) => `Edit #${row.id} cannot be applied`).join('; ')}. The agent was told and can redo them.`,
+    );
   }
 
   private agentProcesses(): AgentProcess[] {
     const workbench = this.agentSetup.readiness.process();
-    const tasks = this.conversations.processes().sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    const tasks = this.conversations.processes();
     return [
       ...(workbench ? [{ ...workbench, kind: 'workbench' as const, status: this.agentSetup.readiness.snapshot().status }] : []),
       ...tasks.map((process) => ({ ...process, kind: 'task' as const })),
@@ -1222,7 +1334,7 @@ export class Workbench {
     if (!live()) return;
     if (['running', 'cancelling'].includes(live()!.status)) {
       const end = 'End Agent Process';
-      const detail = 'The task stops and a pending submission is withdrawn. Your files are not changed.';
+      const detail = 'The task stops and any unsubmitted edits are discarded. Your files are not changed.';
       if (!(await this.confirm(`End the agent for “${binding.title}”?`, detail, end)) || !live()) return;
     }
     await this.conversations.endProcess(binding.folder, binding.taskId, pid);
@@ -1231,6 +1343,7 @@ export class Workbench {
   async close() {
     this.log.write('info', 'extension.close.start');
     this.closing = true;
+    this.dataWatcher?.close();
     this.reviewWatcher.close();
     this.head?.watcher.close();
     const closed = await Promise.allSettled([this.agentSetup.close(), this.conversations.close()]);

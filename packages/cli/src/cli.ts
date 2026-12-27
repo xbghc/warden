@@ -5,6 +5,7 @@ void runCli(process.argv.slice(2), {
   stdout: process.stdout,
   stderr: process.stderr,
   isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+  ...(process.argv[1] ? { entryArgs: [...process.execArgv, process.argv[1]] } : {}),
 }).then((code) => {
   process.exitCode = code;
 });

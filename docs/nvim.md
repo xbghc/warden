@@ -8,8 +8,8 @@ line-by-line review and inline comments.
 
 It has zero mandatory Lua plugin dependencies and connects over stdio JSON-RPC to `@xbghc/warden`
 (`warden rpc`), sharing `~/.config/warden/config.json` (falling back to global VS Code User
-`settings.json`) and the folder's saved task list (`$XDG_DATA_HOME/warden/<id>/`) with the `warden`
-CLI and the VS Code extension.
+`settings.json`) and the folder's saved tasks, live runs, persisted submissions and branch plans
+(`$XDG_DATA_HOME/warden/<id>/`) live with the `warden` CLI and the VS Code extension.
 
 ## Install
 
@@ -105,7 +105,8 @@ syntax / Treesitter highlighting (new files compare against an empty read-only b
 | `q` | Run `diffoff`, clear review extmarks, close the review tabpage and return to your previous tabpage |
 
 When a saved file on disk changes under the checked-out branch while a submission is waiting for
-review, `warden rpc` re-checks the candidate's edit list automatically: conflicting edits are
-returned immediately to that candidate session for re-proposal, while non-conflicting saves refresh
-the Cockpit preview and open `:WardenReview` diff buffers in place without stealing focus. Unsaved
-Neovim buffers and branch checkouts never trigger re-proposal.
+review, `warden rpc` re-checks the candidate's edit list automatically: conflicting edits start a
+stateless revision turn immediately, while non-conflicting saves refresh the Cockpit preview and
+open `:WardenReview` diff buffers in place without stealing focus. Unsaved Neovim buffers and
+branch checkouts never trigger re-proposal. Persisted **Ready for Review** submissions survive
+Neovim restarts and sync live with tasks started from the `warden` CLI or VS Code.

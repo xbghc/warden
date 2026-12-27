@@ -1,27 +1,37 @@
 import * as vscode from 'vscode';
-import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import type Anthropic from '@anthropic-ai/sdk';
-import { rm } from 'node:fs/promises';
 import {
-  AcpSession,
-  ApiSession,
-  EDIT_INSTRUCTIONS,
-  EditSession,
-  EditToolServer,
   PlanStore,
+  RunStore,
   TaskStore,
-  acpErrorMessage,
-  fileEditStore,
-  formatReviewComments,
+  acceptPersistedCandidate,
+  commentOnPersistedCandidate,
+  editsFilePath,
+  executeCandidateTurn,
+  flushPersistedQueuedComments,
+  rejectPersistedCandidate,
+  removePersistedQueuedComment,
+  removeTaskArtifacts,
   resolveAcpBinding,
-  validateAcpBinding,
+  startStaleRevisionIfReview,
+  stopPersistedTask,
 } from '@warden/engine';
-import type { AcpProfile, AgentProcessInfo, EditSubmission, EditVerdict, ReviewCommentInput } from '@warden/engine';
-import { DiagnosticLog, diagnosticError } from '@warden/shared';
-import type { AcpBinding, AcpConfiguration, AcpStatus } from '@warden/shared';
+import type {
+  AcceptCandidateResult,
+  AcpProfile,
+  AcpSession,
+  AgentProcessInfo,
+  ApiSession,
+  EditSubmission,
+  PersistedCandidateState,
+  PersistedSubmissionMeta,
+  PersistedTaskRun,
+  ReviewCommentInput,
+} from '@warden/engine';
+import { DiagnosticLog } from '@warden/shared';
+import type { AcpBinding, AcpConfiguration, AcpStatus, EditFailure, Task } from '@warden/shared';
 import { readAcpProfiles, readAllowedTools } from './setup.js';
-
-export type TaskRunOutcome = 'stopped' | 'rejected' | 'unsubmitted' | 'failed';
 
 export interface TaskCandidateSpec {
   runId: string;
@@ -29,7 +39,6 @@ export interface TaskCandidateSpec {
   agentLabel: string;
   promptNote?: string;
   target: { kind: 'acp'; profileId: string } | { kind: 'anthropic'; model: string };
-  fullPrompt: string;
 }
 
 export interface TaskLiveProgress {
@@ -58,64 +67,16 @@ export interface CandidateRunSnapshot {
 export interface ReviewLifecycleHandlers {
   commentsDispatched?: (folder: string, taskId: string, commentIds: string[], runId: string) => void;
   submissionReady?: (folder: string, taskId: string, submission: EditSubmission, runId: string) => void;
-  editsApplied?: (folder: string, taskId: string, submission: EditSubmission, runId: string) => void;
-  sessionEnded?: (folder: string, taskId: string, runId?: string) => void;
+  editsApplied?: (folder: string, taskId: string, files: string[], runId: string) => void;
+  candidateEnded?: (folder: string, taskId: string, runId?: string) => void;
 }
 
-type TaskSession = Pick<
-  AcpSession,
-  'currentStatus' | 'lastError' | 'lastReply' | 'hasOpenTurn' | 'isBusy' | 'retitle' | 'send' | 'cancel' | 'disconnect' | 'close'
-> & {
-  process(): AgentProcessInfo | undefined;
-  connect(profile?: AcpProfile): Promise<void>;
-};
-
-interface CandidateRun {
-  runId: string;
-  label: string;
-  agentLabel: string;
-  promptNote?: string;
-  target: TaskCandidateSpec['target'];
-  fullPrompt: string;
-  binding: AcpBinding;
-  session: TaskSession;
-  edits: EditSession;
-  editsFile: string;
-  tools?: EditToolServer;
-  review?: PendingReview;
-  queuedComments: ReviewCommentInput[];
-  running?: Promise<void>;
-  active: boolean;
-  stopped: boolean;
-  outcome?: TaskRunOutcome;
-  error?: string;
-  activeAction?: 'inspecting' | 'editing';
-  activeFile?: string;
-  editCount: number;
-}
-
-interface TaskGroup {
-  folder: string;
-  taskId: string;
-  binding: AcpBinding;
-  store: TaskStore;
-  multi: boolean;
-  runs: Map<string, CandidateRun>;
-  acceptedRunId?: string;
-  named: boolean;
-  namedByRunId?: string;
-  userRenamed: boolean;
-  titleQueue: Promise<void>;
-}
-
-/** A submission one candidate agent is waiting on. */
-export interface PendingReview {
+export interface WaitingReviewView {
   binding: AcpBinding;
   runId: string;
   label: string;
   editsFile: string;
-  submission: EditSubmission;
-  decide(verdict: EditVerdict): void;
+  submission: PersistedSubmissionMeta;
 }
 
 export interface TaskAgentProcess extends AgentProcessInfo {
@@ -125,15 +86,39 @@ export interface TaskAgentProcess extends AgentProcessInfo {
   status: AcpStatus;
 }
 
+interface LocalCandidateTurn {
+  folder: string;
+  taskId: string;
+  runId: string;
+  runLabel: string;
+  multi: boolean;
+  binding: AcpBinding;
+  token: string;
+  abort: AbortController;
+  stopping: boolean;
+  session?: AcpSession | ApiSession;
+  activeAction?: 'inspecting' | 'editing';
+  activeFile?: string;
+  editCount: number;
+  promise: Promise<void>;
+}
+
+interface FolderStores {
+  tasks: TaskStore;
+  runs: RunStore;
+  plans: PlanStore;
+}
+
 /**
- * Runs one or more parallel candidate sessions per created task, holds waiting submissions per
- * candidate, and automatically stops sibling candidates as soon as one submission is accepted.
+ * Orchestrates stateless proposal and revision turns inside VS Code while reading and updating
+ * persisted `RunStore` records so tasks created or revised by the CLI or Neovim share full state.
  */
 export class AcpConversations {
-  private readonly entries = new Map<string, TaskGroup>();
-  private readonly opening = new Map<string, Promise<TaskGroup>>();
-  private readonly stores = new Map<string, TaskStore>();
-  private readonly stopping = new Set<string>();
+  private readonly localTurns = new Map<string, LocalCandidateTurn>();
+  private readonly stores = new Map<string, FolderStores>();
+  private readonly cachedTasks = new Map<string, Map<string, Task>>();
+  private readonly cachedRuns = new Map<string, Map<string, PersistedTaskRun>>();
+  private readonly cachedDiskProgress = new Map<string, Map<string, { editCount: number; lastPath?: string }>>();
   private readonly deleting = new Set<string>();
   private lifecycle: ReviewLifecycleHandlers = {};
   private readonly subscriptions: vscode.Disposable[] = [];
@@ -148,10 +133,7 @@ export class AcpConversations {
     private readonly client: () => Anthropic = () => {
       throw new Error('The Anthropic API client is unavailable.');
     },
-    /** The saved task list changed outside a workbench command. */
     private readonly taskChanged: () => void = () => {},
-    /** Why a task cannot run here now, if it cannot. */
-    private readonly blocked: (folder: string, taskId: string) => string | undefined = () => undefined,
   ) {
     this.subscriptions.push(
       vscode.workspace.onDidChangeConfiguration((event) => {
@@ -170,17 +152,23 @@ export class AcpConversations {
     this.lifecycle = handlers;
   }
 
-  private key(folder: string, taskId: string) {
+  private taskKey(folder: string, taskId: string) {
     return JSON.stringify([folder, taskId]);
+  }
+
+  private turnKey(folder: string, taskId: string, runId: string) {
+    return JSON.stringify([folder, taskId, runId]);
   }
 
   private profiles(): AcpProfile[] {
     return readAcpProfiles();
   }
 
-  private profile(id: string) {
-    const profile = this.profiles().find((row) => row.id === id);
-    if (!profile) throw new Error(`ACP agent profile "${id}" does not exist. Configure warden.acpAgents in User settings.`);
+  private profile(id?: string): AcpProfile {
+    const resolvedId = id || this.defaultProfileId();
+    if (!resolvedId) throw new Error('Connect an agent with Warden: Configure ACP first.');
+    const profile = this.profiles().find((row) => row.id === resolvedId);
+    if (!profile) throw new Error(`ACP agent profile "${resolvedId}" does not exist. Configure warden.acpAgents in User settings.`);
     return profile;
   }
 
@@ -194,223 +182,138 @@ export class AcpConversations {
     }
   }
 
-  private store(folder: string) {
-    let store = this.stores.get(folder);
-    if (!store) {
-      store = new TaskStore(folder, undefined, this.log);
-      this.stores.set(folder, store);
+  private folderStores(folder: string): FolderStores {
+    let existing = this.stores.get(folder);
+    if (!existing) {
+      const tasks = new TaskStore(folder, undefined, this.log);
+      const runs = new RunStore(folder, tasks.directory, this.log);
+      const plans = new PlanStore(folder, tasks.directory, this.log);
+      existing = { tasks, runs, plans };
+      this.stores.set(folder, existing);
     }
-    return store;
+    return existing;
   }
 
-  private async createCandidate(group: TaskGroup, spec: TaskCandidateSpec, planFile: string, instructions: string): Promise<CandidateRun> {
-    const { folder, taskId, store, binding, multi } = group;
-    const editsFile =
-      !multi && spec.runId === 'run-1'
-        ? path.join(store.directory, 'edits', `${taskId}.json`)
-        : path.join(store.directory, 'edits', `${taskId}.${spec.runId}.json`);
+  /** Syncs the latest persisted `Task` and `PersistedTaskRun` snapshot read by `Workbench.refresh()`. */
+  syncPersistedState(
+    folder: string,
+    tasks: readonly Task[],
+    runs: ReadonlyMap<string, PersistedTaskRun>,
+    diskProgress: ReadonlyMap<string, { editCount: number; lastPath?: string }>,
+  ) {
+    this.cachedTasks.set(folder, new Map(tasks.map((task) => [task.id, task])));
+    this.cachedRuns.set(folder, new Map(runs));
+    this.cachedDiskProgress.set(folder, new Map(diskProgress));
+  }
 
-    const candidate = {
-      runId: spec.runId,
-      label: spec.label,
-      agentLabel: spec.agentLabel,
-      ...(spec.promptNote ? { promptNote: spec.promptNote } : {}),
-      target: spec.target,
-      fullPrompt: spec.fullPrompt,
+  isLocalTurnActive(folder: string, taskId: string, runId: string, token?: string): boolean {
+    const turn = this.localTurns.get(this.turnKey(folder, taskId, runId));
+    return Boolean(turn && (!token || turn.token === token));
+  }
+
+  private launchLocalTurn(folder: string, taskId: string, runId: string, runLabel: string, multi: boolean, binding: AcpBinding, token: string): Promise<void> {
+    if (this.closed || !vscode.workspace.isTrusted) return Promise.resolve();
+    const key = this.turnKey(folder, taskId, runId);
+    const stores = this.folderStores(folder);
+    const abort = new AbortController();
+
+    const local: LocalCandidateTurn = {
+      folder,
+      taskId,
+      runId,
+      runLabel,
+      multi,
       binding,
-      editsFile,
-      queuedComments: [],
-      active: true,
-      stopped: false,
+      token,
+      abort,
+      stopping: false,
       editCount: 0,
-    } as unknown as CandidateRun;
-
-    const key = this.key(folder, taskId);
-    const applyAgentTitle = (newTitle: string, fromSessionInfo = false) => {
-      if (this.closed || this.deleting.has(key) || group.userRenamed || group.acceptedRunId) return;
-      if (fromSessionInfo && group.named) return;
-      if (group.namedByRunId && group.namedByRunId !== candidate.runId) return;
-      group.named = true;
-      group.namedByRunId = candidate.runId;
-      group.titleQueue = group.titleQueue
-        .then(async () => {
-          if (this.closed || this.deleting.has(key) || group.userRenamed) return;
-          const renamed = await store.rename(taskId, newTitle);
-          this.retitle(folder, taskId, renamed.title);
-          this.taskChanged();
-        })
-        .catch(this.report);
-      return group.titleQueue;
+      promise: Promise.resolve(),
     };
 
-    candidate.edits = new EditSession({
-      root: folder,
-      planFile,
-      store: fileEditStore(editsFile),
-      titled: (newTitle) => applyAgentTitle(newTitle),
-      editActivity: (event) => {
-        candidate.editCount = event.count;
+    local.promise = executeCandidateTurn({
+      folder,
+      taskId,
+      runId,
+      token,
+      tasks: stores.tasks,
+      runs: stores.runs,
+      plans: stores.plans,
+      resolveProfile: (profileId) => this.profile(profileId),
+      allowedTools: () => readAllowedTools(),
+      client: this.client,
+      signal: abort.signal,
+      log: this.log,
+      onChanged: () => this.taskChanged(),
+      onSessionChange: (session) => {
+        local.session = session;
+        this.changed();
+      },
+      onFileActivity: (event) => {
+        local.editCount = event.editCount;
         if (event.action === 'editing') {
-          candidate.activeAction = 'editing';
-          candidate.activeFile = event.path;
+          local.activeAction = 'editing';
+          if (event.path) local.activeFile = event.path;
+        } else if (event.action === 'inspecting') {
+          if (local.activeAction !== 'editing' || local.editCount === 0) {
+            local.activeAction = 'inspecting';
+          }
+          if (event.path) local.activeFile = event.path;
         }
         this.changed();
       },
-      review: (submission, signal) =>
-        new Promise<EditVerdict>((resolve, reject) => {
-          if (signal.aborted || group.acceptedRunId) {
-            reject(new Error('The agent stopped waiting.'));
-            return;
-          }
-          if (candidate.queuedComments.length > 0 && !this.blocked(folder, taskId)) {
-            const batch = candidate.queuedComments.splice(0);
-            this.log.write('info', 'review.comments.flushed', {
-              task: taskId,
-              run: candidate.runId,
-              submission: submission.id,
-              comments: batch.length,
-            });
-            this.lifecycle.submissionReady?.(folder, taskId, submission, candidate.runId);
-            this.lifecycle.commentsDispatched?.(
-              folder,
-              taskId,
-              batch.map((item) => item.id),
-              candidate.runId,
-            );
-            this.changed();
-            resolve({ decision: 'reject', comment: formatReviewComments(batch) });
-            return;
-          }
-          const settle = () => {
-            if (candidate.review?.submission !== submission) return false;
-            candidate.review = undefined;
-            this.changed();
-            return true;
-          };
-          candidate.review = {
-            binding: candidate.binding,
-            runId: candidate.runId,
-            label: candidate.label,
-            editsFile: candidate.editsFile,
-            submission,
-            decide: (verdict) => {
-              if (!settle()) return;
-              const pendingQueued = candidate.queuedComments.splice(0);
-              if (pendingQueued.length > 0 && (verdict.decision === 'reject' || verdict.decision === 'stale')) {
-                this.lifecycle.commentsDispatched?.(
-                  folder,
-                  taskId,
-                  pendingQueued.map((item) => item.id),
-                  candidate.runId,
-                );
-                if (verdict.decision === 'reject') {
-                  const merged = [formatReviewComments(pendingQueued), verdict.comment.trim()].filter(Boolean).join('\n\n');
-                  resolve({ decision: 'reject', comment: merged });
-                } else {
-                  const merged = [formatReviewComments(pendingQueued), verdict.comment?.trim() ?? ''].filter(Boolean).join('\n\n');
-                  resolve({ decision: 'stale', failures: verdict.failures, ...(merged ? { comment: merged } : {}) });
-                }
-                return;
-              }
-              resolve(verdict);
-            },
-          };
-          signal.addEventListener('abort', () => settle() && reject(new Error('The agent stopped waiting.')), { once: true });
-          this.lifecycle.submissionReady?.(folder, taskId, submission, candidate.runId);
-          this.changed();
-        }),
-      applied: (submission) => {
-        group.acceptedRunId = candidate.runId;
-        // Accepting any candidate finishes the task and automatically stops all sibling candidate runs.
-        for (const sibling of group.runs.values()) {
-          if (sibling.runId === candidate.runId) continue;
-          sibling.stopped = true;
-          sibling.outcome = 'stopped';
-          sibling.error = undefined;
-          sibling.queuedComments.length = 0;
-          this.lifecycle.sessionEnded?.(folder, taskId, sibling.runId);
-          if (sibling.active) void sibling.session.disconnect().catch(() => undefined);
-          void rm(sibling.editsFile, { force: true }).catch(() => undefined);
-        }
-        void rm(candidate.editsFile, { force: true }).catch(() => undefined);
-        this.lifecycle.editsApplied?.(folder, taskId, submission, candidate.runId);
-        void store
-          .markApplied(taskId)
-          .catch(this.report)
-          .then(() => this.taskChanged());
-      },
-      log: this.log,
-    });
-
-    const validate = async () => {
-      if (!vscode.workspace.isTrusted || this.closed) throw new Error('Agent actions are unavailable for this workspace.');
-      await validateAcpBinding(store, group.binding);
-    };
-    const changed = () => this.changed();
-    const onFileInspect = (relativePath: string) => {
-      if (candidate.activeAction !== 'editing' || candidate.editCount === 0) {
-        candidate.activeAction = 'inspecting';
-      }
-      candidate.activeFile = relativePath;
-      this.changed();
-    };
-
-    if (spec.target.kind === 'anthropic') {
-      candidate.session = new ApiSession({
-        binding,
-        model: spec.target.model,
-        edits: candidate.edits,
-        instructions,
-        client: this.client,
-        validate,
-        changed,
-        fileActivity: onFileInspect,
-        log: this.log,
-      });
-    } else {
-      const tools = await EditToolServer.start(candidate.edits, this.log);
-      candidate.tools = tools;
-      let warned = false;
-      const turnStarted = () => {
-        candidate.edits.turnStarted();
-        if (tools.connected || warned) return;
-        warned = true;
-        this.log.write('warn', 'edits.mcp.unconnected', { task: taskId, run: candidate.runId });
+      onMcpUnconnected: (turnBinding) => {
         void vscode.window
           .showWarningMessage(
-            `Warden: the agent for “${group.binding.title}” has not connected to Warden's edit tools, so it may be unable to propose edits. Check that the agent supports MCP servers passed over ACP.`,
+            `Warden: the agent for “${turnBinding.title}” has not connected to Warden's edit tools, so it may be unable to propose edits. Check that the agent supports MCP servers passed over ACP.`,
             'Show Output',
           )
           .then((choice) => choice && vscode.commands.executeCommand('warden.showOutput'));
-      };
-      candidate.session = new AcpSession({
-        binding,
-        validate,
-        tools: { instructions, mcpServers: [tools.descriptor()], turnStarted },
-        allowedTools: () => readAllowedTools(),
-        changed,
-        sessionTitle: (newTitle) => void applyAgentTitle(newTitle, true),
-        fileActivity: onFileInspect,
-        connectionFailed: this.connectionFailed,
-        log: this.log,
-        report: (diagnostic) => console.error(diagnostic),
+      },
+      onCommentsFlushed: (commentIds) => {
+        this.lifecycle.commentsDispatched?.(folder, taskId, commentIds, runId);
+      },
+      onSubmissionReady: (submission) => {
+        this.lifecycle.submissionReady?.(folder, taskId, submission, runId);
+      },
+      onConnectionFailed: this.connectionFailed,
+    })
+      .then((outcome) => {
+        if (outcome.outcome !== 'review') {
+          this.lifecycle.candidateEnded?.(folder, taskId, runId);
+        }
+      })
+      .catch((error) => {
+        this.report(error);
+      })
+      .finally(() => {
+        if (this.localTurns.get(key) === local) this.localTurns.delete(key);
+        this.taskChanged();
       });
-    }
-    return candidate;
+
+    this.localTurns.set(key, local);
+    this.changed();
+    return local.promise;
   }
 
-  private async createGroup(
+  /** Persists a newly created task's candidate slots in `RunStore` and starts their stateless turns. */
+  async start(
     folder: string,
     taskId: string,
     prompt: string,
     candidateSpecs?: readonly TaskCandidateSpec[],
-    instructions = EDIT_INSTRUCTIONS,
-  ): Promise<TaskGroup> {
-    const store = this.store(folder);
-    const task = await store.task(taskId);
+    options?: { isPlanTask?: boolean; stepKey?: string },
+  ): Promise<void> {
+    if (this.closed || !vscode.workspace.isTrusted) throw new Error('Open and trust a workspace first.');
+    const tKey = this.taskKey(folder, taskId);
+    if (this.deleting.has(tKey)) throw new Error('This task is being deleted.');
+
+    const stores = this.folderStores(folder);
+    const task = await stores.tasks.task(taskId);
     if (task.status === 'applied') throw new Error('This task is finished. Its edits were applied.');
-    const binding = await resolveAcpBinding(store, taskId);
-    const planFile = new PlanStore(folder, store.directory, this.log).filePath(task.branch);
+    const binding = await resolveAcpBinding(stores.tasks, taskId);
+    const nowIso = new Date().toISOString();
+    const multi = Boolean(candidateSpecs && candidateSpecs.length > 0);
 
     const specs: TaskCandidateSpec[] =
       candidateSpecs && candidateSpecs.length > 0
@@ -422,499 +325,455 @@ export class AcpConversations {
                   label: '#1',
                   agentLabel: `Anthropic · ${task.agent.model}`,
                   target: { kind: 'anthropic', model: task.agent.model },
-                  fullPrompt: prompt,
                 }
               : {
                   runId: 'run-1',
                   label: '#1',
                   agentLabel: 'ACP',
-                  target: { kind: 'acp', profileId: '' },
-                  fullPrompt: prompt,
+                  target: { kind: 'acp', profileId: this.defaultProfileId() ?? '' },
                 },
           ];
 
-    const multi = Boolean(candidateSpecs && candidateSpecs.length > 0);
-    const group: TaskGroup = {
-      folder,
+    const candidates: PersistedCandidateState[] = specs.map((spec) => ({
+      runId: spec.runId,
+      label: spec.label,
+      agentLabel: spec.agentLabel,
+      ...(spec.promptNote ? { promptNote: spec.promptNote } : {}),
+      target: spec.target,
+      phase: 'running',
+      updatedAt: nowIso,
+      worker: { pid: process.pid, startedAt: nowIso, token: randomUUID() },
+      queuedComments: [],
+    }));
+
+    const persisted: PersistedTaskRun = {
+      schemaVersion: 1,
       taskId,
-      binding,
-      store,
+      prompt,
+      kind: options?.isPlanTask ? 'plan' : 'task',
+      ...(options?.stepKey ? { stepKey: options.stepKey } : {}),
       multi,
-      runs: new Map(),
       named: false,
       userRenamed: false,
-      titleQueue: Promise.resolve(),
+      candidates,
     };
 
-    for (const spec of specs) {
-      const created = await this.createCandidate(group, spec, planFile, instructions);
-      group.runs.set(spec.runId, created);
+    await stores.runs.create(persisted);
+    let folderMap = this.cachedRuns.get(folder);
+    if (!folderMap) {
+      folderMap = new Map();
+      this.cachedRuns.set(folder, folderMap);
     }
-    return group;
+    folderMap.set(taskId, persisted);
+
+    const turnPromises = candidates.map((cand) => this.launchLocalTurn(folder, taskId, cand.runId, cand.label, multi, binding, cand.worker!.token));
+    this.taskChanged();
+    void Promise.allSettled(turnPromises);
   }
 
-  private async executeCandidate(group: TaskGroup, candidate: CandidateRun, key: string): Promise<void> {
-    try {
-      if (this.closed || this.deleting.has(key) || candidate.stopped || group.acceptedRunId) {
-        candidate.outcome = 'stopped';
-        return;
-      }
-      const blocked = this.blocked(group.folder, group.taskId);
-      if (blocked) throw new Error(blocked);
-
-      if (candidate.target.kind === 'anthropic') {
-        await candidate.session.connect();
-      } else {
-        const profileId = candidate.target.profileId || this.defaultProfileId();
-        if (!profileId) throw new Error('Connect an agent with Warden: Configure ACP first.');
-        await candidate.session.connect(this.profile(profileId));
-      }
-
-      if (this.closed || this.deleting.has(key) || candidate.stopped || group.acceptedRunId) {
-        candidate.outcome = 'stopped';
-        return;
-      }
-      await candidate.session.send(candidate.fullPrompt);
-
-      if (candidate.stopped || this.deleting.has(key) || this.closed || (group.acceptedRunId && group.acceptedRunId !== candidate.runId)) {
-        candidate.outcome = candidate.outcome ?? 'stopped';
-      } else if (!candidate.edits.snapshot().finished) {
-        candidate.outcome = 'unsubmitted';
-        const reply = candidate.session.lastReply().trim();
-        candidate.error = reply ? `The agent finished without submitting edits: ${reply.slice(0, 600)}` : 'The agent finished without submitting edits.';
-        this.log.write('warn', 'task.turn.no_submission', { task: group.taskId, run: candidate.runId, replied: !!reply });
-      }
-    } catch (error) {
-      if (!candidate.stopped && !this.deleting.has(key) && !this.closed && !group.acceptedRunId) {
-        candidate.outcome = 'failed';
-        candidate.error = candidate.session.lastError() ?? acpErrorMessage(error);
-        this.log.write('error', 'task.turn.failed', { task: group.taskId, run: candidate.runId, ...diagnosticError(error) });
-        this.report(error);
-      } else if (candidate.stopped || group.acceptedRunId) {
-        candidate.outcome = candidate.outcome ?? 'stopped';
-        candidate.error = undefined;
-      }
-    } finally {
-      candidate.queuedComments.length = 0;
-      this.lifecycle.sessionEnded?.(group.folder, group.taskId, candidate.runId);
-      candidate.active = false;
-      await candidate.session.close().catch(() => undefined);
-      await candidate.tools?.close().catch(() => undefined);
-      this.changed();
+  /** Stops one candidate run (when `runId` is passed) or every active run of the task, including foreign CLI workers. */
+  async stop(folder: string, taskId: string, runId?: string): Promise<void> {
+    const stores = this.folderStores(folder);
+    const matchingLocal = [...this.localTurns.values()].filter((item) => item.folder === folder && item.taskId === taskId && (!runId || item.runId === runId));
+    for (const item of matchingLocal) {
+      item.stopping = true;
+      item.abort.abort();
     }
-  }
-
-  /** Starts one or more parallel candidate runs for a newly created task and closes each session when done. */
-  start(folder: string, taskId: string, prompt: string, candidateSpecs?: readonly TaskCandidateSpec[], options?: { instructions?: string }): Promise<void> {
-    if (this.closed || !vscode.workspace.isTrusted) return Promise.reject(new Error('Open and trust a workspace first.'));
-    const key = this.key(folder, taskId);
-    if (this.deleting.has(key) || this.entries.has(key) || this.opening.has(key)) return Promise.reject(new Error('This task has already started.'));
-
-    const creating = this.createGroup(folder, taskId, prompt, candidateSpecs, options?.instructions ?? EDIT_INSTRUCTIONS)
-      .then((group) => {
-        if (this.stopping.has(key) || this.deleting.has(key) || this.closed) {
-          for (const run of group.runs.values()) run.stopped = true;
-        }
-        this.entries.set(key, group);
-        return group;
-      })
-      .finally(() => {
-        if (this.opening.get(key) === creating) this.opening.delete(key);
-        this.stopping.delete(key);
-      });
-
-    this.opening.set(key, creating);
+    this.log.write('info', 'task.stop.requested', { task: taskId, ...(runId ? { run: runId } : {}) });
     this.changed();
-
-    return (async () => {
-      let group: TaskGroup | undefined;
-      try {
-        group = await creating;
-      } catch (error) {
-        this.report(error);
-        return;
-      }
-      const promises: Promise<void>[] = [];
-      for (const candidate of group.runs.values()) {
-        const p = this.executeCandidate(group, candidate, key);
-        candidate.running = p;
-        promises.push(p);
-      }
-      this.changed();
-      await Promise.allSettled(promises);
-      this.lifecycle.sessionEnded?.(folder, taskId);
-      this.changed();
-    })();
+    await stopPersistedTask(stores.runs, taskId, runId);
+    await Promise.allSettled(matchingLocal.map((item) => item.promise));
+    this.lifecycle.candidateEnded?.(folder, taskId, runId);
+    this.taskChanged();
   }
 
-  /** Stops one candidate run (when `runId` is passed) or every active run of the task. */
-  async stop(folder: string, taskId: string, runId?: string) {
-    const key = this.key(folder, taskId);
-    const group = this.entries.get(key);
-    const hasActive =
-      this.opening.has(key) || (runId ? Boolean(group?.runs.get(runId)?.active) : Boolean(group && [...group.runs.values()].some((run) => run.active)));
-    if (!hasActive) return;
-
-    if (!runId) this.stopping.add(key);
-    try {
-      await this.opening.get(key)?.catch(() => undefined);
-      const current = this.entries.get(key);
-      if (!current || this.closed) return;
-      const targets = runId ? (current.runs.get(runId) ? [current.runs.get(runId)!] : []) : [...current.runs.values()];
-      for (const target of targets) {
-        if (!target.active && target.outcome) continue;
-        target.stopped = true;
-        target.outcome = 'stopped';
-        target.error = undefined;
-      }
-      this.log.write('info', 'task.stop.requested', { task: taskId, ...(runId ? { run: runId } : {}) });
-      this.changed();
-      await Promise.allSettled(targets.map((target) => (target.active ? target.session.disconnect() : Promise.resolve())));
-      await Promise.allSettled(targets.map((target) => target.running?.catch(() => undefined)));
-      this.changed();
-    } finally {
-      if (!runId) this.stopping.delete(key);
-    }
-  }
-
-  isRunning(folder: string, taskId: string): boolean {
-    const key = this.key(folder, taskId);
-    if (this.opening.has(key)) return true;
-    const group = this.entries.get(key);
-    if (!group) return false;
-    return [...group.runs.values()].some((run) => run.active && !run.stopped && !run.review);
-  }
-
-  hasActiveSession(folder: string, taskId: string, runId?: string): boolean {
-    const key = this.key(folder, taskId);
-    if (this.opening.has(key)) return true;
-    const group = this.entries.get(key);
-    if (!group) return false;
-    if (runId) {
-      const target = group.runs.get(runId);
-      return !!target && target.active && !target.stopped;
-    }
-    return [...group.runs.values()].some((run) => run.active && !run.stopped);
-  }
-
-  /** Live task agent processes in this window. */
+  /** Live task agent subprocesses currently running inside this VS Code window. */
   processes(): TaskAgentProcess[] {
     const list: TaskAgentProcess[] = [];
-    for (const group of this.entries.values()) {
-      for (const run of group.runs.values()) {
-        const proc = run.session.process();
-        if (proc) {
-          list.push({
-            ...proc,
-            binding: group.multi ? { ...group.binding, title: `${group.binding.title} (${run.label})` } : group.binding,
-            runId: run.runId,
-            runLabel: run.label,
-            status: run.session.currentStatus(),
-          });
-        }
+    for (const local of this.localTurns.values()) {
+      const proc = local.session?.process();
+      if (proc && local.session) {
+        list.push({
+          ...proc,
+          binding: local.multi ? { ...local.binding, title: `${local.binding.title} (${local.runLabel})` } : local.binding,
+          runId: local.runId,
+          runLabel: local.runLabel,
+          status: local.session.currentStatus(),
+        });
       }
     }
-    return list;
+    return list.sort((a, b) => a.startedAt.localeCompare(b.startedAt));
   }
 
   async endProcess(folder: string, taskId: string, pid: number) {
-    const group = this.entries.get(this.key(folder, taskId));
-    if (!group || this.closed) return;
-    const target = [...group.runs.values()].find((run) => run.session.process()?.pid === pid);
+    const target = [...this.localTurns.values()].find((item) => item.folder === folder && item.taskId === taskId && item.session?.process()?.pid === pid);
     if (!target) return;
-    target.stopped = true;
-    target.outcome = 'stopped';
-    target.error = undefined;
-    await target.session.disconnect();
-    await target.running?.catch(() => undefined);
-    this.changed();
+    await this.stop(folder, taskId, target.runId);
   }
 
-  /** Submissions waiting for the user, across every active task and candidate run. */
-  reviews(): PendingReview[] {
-    const list: PendingReview[] = [];
-    for (const group of this.entries.values()) {
-      for (const run of group.runs.values()) {
-        if (run.review) list.push(run.review);
+  private getCachedRun(folder: string, taskId: string): PersistedTaskRun | undefined {
+    return this.cachedRuns.get(folder)?.get(taskId);
+  }
+
+  private getCachedTask(folder: string, taskId: string): Task | undefined {
+    return this.cachedTasks.get(folder)?.get(taskId);
+  }
+
+  hasStoppableRun(folder: string, taskId: string, runId?: string): boolean {
+    const localMatch = [...this.localTurns.values()].some(
+      (item) => item.folder === folder && item.taskId === taskId && (!runId || item.runId === runId) && !item.stopping,
+    );
+    if (localMatch) return true;
+    const run = this.getCachedRun(folder, taskId);
+    if (!run) return false;
+    if (runId) return run.candidates.find((c) => c.runId === runId)?.phase === 'running';
+    return run.candidates.some((c) => c.phase === 'running');
+  }
+
+  isRunning(folder: string, taskId: string): boolean {
+    const run = this.getCachedRun(folder, taskId);
+    if (!run) {
+      return [...this.localTurns.values()].some((item) => item.folder === folder && item.taskId === taskId && !item.stopping);
+    }
+    if (!run.multi) {
+      const local = this.localTurns.get(this.turnKey(folder, taskId, 'run-1'));
+      return run.candidates[0]?.phase === 'running' && !local?.stopping;
+    }
+    return (
+      run.candidates.some((cand) => {
+        const local = this.localTurns.get(this.turnKey(folder, taskId, cand.runId));
+        return cand.phase === 'running' && !local?.stopping;
+      }) && !run.candidates.some((cand) => cand.phase === 'review')
+    );
+  }
+
+  reviews(folder?: string): WaitingReviewView[] {
+    const list: WaitingReviewView[] = [];
+    for (const [dirFolder, runMap] of this.cachedRuns.entries()) {
+      if (folder && dirFolder !== folder) continue;
+      const stores = this.folderStores(dirFolder);
+      for (const [taskId, run] of runMap.entries()) {
+        const task = this.getCachedTask(dirFolder, taskId);
+        if (task?.status !== 'open') continue;
+        const binding: AcpBinding = {
+          folder: dirFolder,
+          taskId,
+          title: task.title,
+          identity: `${task.id}:${task.createdAt}`,
+        };
+        for (const cand of run.candidates) {
+          if (cand.phase === 'review' && cand.submission) {
+            list.push({
+              binding,
+              runId: cand.runId,
+              label: cand.label,
+              editsFile: editsFilePath(stores.tasks.directory, taskId, run.multi, cand.runId),
+              submission: cand.submission,
+            });
+          }
+        }
       }
     }
     return list;
   }
 
-  review(folder: string, taskId: string, runId?: string): PendingReview | undefined {
-    const group = this.entries.get(this.key(folder, taskId));
-    if (!group) return undefined;
-    if (runId) return group.runs.get(runId)?.review;
-    for (const run of group.runs.values()) {
-      if (run.review) return run.review;
-    }
-    return undefined;
+  review(folder: string, taskId: string, runId?: string): WaitingReviewView | undefined {
+    const all = this.reviews(folder).filter((item) => item.binding.taskId === taskId);
+    if (runId) return all.find((item) => item.runId === runId);
+    return all[0];
   }
 
   editsFile(folder: string, taskId: string, runId?: string): string | undefined {
-    const group = this.entries.get(this.key(folder, taskId));
-    if (!group) return undefined;
-    if (runId) return group.runs.get(runId)?.editsFile;
-    return (this.review(folder, taskId) ?? [...group.runs.values()][0])?.editsFile;
+    const run = this.getCachedRun(folder, taskId);
+    if (!run) return undefined;
+    const stores = this.folderStores(folder);
+    const chosenId = runId ?? this.review(folder, taskId)?.runId ?? run.candidates[0]?.runId ?? 'run-1';
+    return editsFilePath(stores.tasks.directory, taskId, run.multi, chosenId);
   }
 
-  private candidateActivity(run: CandidateRun): string | undefined {
-    if (run.active) {
-      const status = run.session.currentStatus();
-      if (run.stopped || status === 'cancelling') return 'Stopping';
-      if (status === 'connecting' || status === 'disconnected') return 'Connecting';
-      if (status === 'running' || status === 'connected') return 'Running';
+  private candidateActivity(folder: string, taskId: string, cand: PersistedCandidateState): string | undefined {
+    if (cand.phase === 'running') {
+      const local = this.localTurns.get(this.turnKey(folder, taskId, cand.runId));
+      const status = local?.session?.currentStatus();
+      if (local?.stopping || status === 'cancelling') return 'Stopping';
+      if (local && (!local.session || status === 'connecting' || status === 'disconnected')) return 'Connecting';
+      return 'Running';
     }
-    if (run.outcome === 'rejected') return 'Rejected';
-    if (run.outcome === 'stopped') return 'Stopped';
-    if (run.outcome === 'unsubmitted') return 'No Submission';
-    if (run.outcome === 'failed') return 'Failed';
+    if (cand.phase === 'rejected') return 'Rejected';
+    if (cand.phase === 'stopped') return 'Stopped';
+    if (cand.phase === 'no_submission') return 'No Submission';
+    if (cand.phase === 'failed') return 'Failed';
     return undefined;
   }
 
   candidates(folder: string, taskId: string): CandidateRunSnapshot[] | undefined {
-    const group = this.entries.get(this.key(folder, taskId));
-    if (!group?.multi) return undefined;
-    return [...group.runs.values()].map((run) => ({
-      runId: run.runId,
-      label: run.label,
-      agentLabel: run.agentLabel,
-      ...(run.promptNote ? { promptNote: run.promptNote } : {}),
-      editsFile: run.editsFile,
-      reviewing: Boolean(run.review),
-      running: run.active && !run.stopped && !run.review,
-      canStop: run.active && !run.stopped && run.session.currentStatus() !== 'cancelling',
-      activity: this.candidateActivity(run),
-      detail: run.review?.submission.summary || run.error,
-      queuedComments: run.queuedComments.length,
-      ...(run.activeAction ? { activeAction: run.activeAction } : {}),
-      ...(run.activeFile ? { activeFile: run.activeFile } : {}),
-      ...(run.editCount > 0 ? { editCount: run.editCount } : {}),
-    }));
+    const run = this.getCachedRun(folder, taskId);
+    if (!run?.multi) return undefined;
+    const stores = this.folderStores(folder);
+    const diskMap = this.cachedDiskProgress.get(folder);
+    return run.candidates.map((cand) => {
+      const local = this.localTurns.get(this.turnKey(folder, taskId, cand.runId));
+      const diskProg = diskMap?.get(`${taskId}:${cand.runId}`);
+      const editCount = local ? local.editCount : (diskProg?.editCount ?? 0);
+      const activeFile = local?.activeFile ?? diskProg?.lastPath;
+      const activeAction = local?.activeAction ?? (activeFile ? 'editing' : undefined);
+      const localStopping = Boolean(local?.stopping || local?.session?.currentStatus() === 'cancelling');
+      return {
+        runId: cand.runId,
+        label: cand.label,
+        agentLabel: cand.agentLabel,
+        ...(cand.promptNote ? { promptNote: cand.promptNote } : {}),
+        editsFile: editsFilePath(stores.tasks.directory, taskId, run.multi, cand.runId),
+        reviewing: cand.phase === 'review',
+        running: cand.phase === 'running' && !localStopping,
+        canStop: cand.phase === 'running' && !localStopping,
+        activity: this.candidateActivity(folder, taskId, cand),
+        detail: cand.phase === 'review' ? cand.submission?.summary : cand.detail,
+        queuedComments: cand.queuedComments.length,
+        ...(activeAction ? { activeAction } : {}),
+        ...(activeFile ? { activeFile } : {}),
+        ...(editCount > 0 ? { editCount } : {}),
+      };
+    });
   }
 
   isNaming(folder: string, taskId: string): boolean {
-    const key = this.key(folder, taskId);
-    if (this.opening.has(key)) return true;
-    const group = this.entries.get(key);
-    if (!group || group.named || group.userRenamed) return false;
-    return this.isRunning(folder, taskId) && !this.review(folder, taskId);
+    const run = this.getCachedRun(folder, taskId);
+    if (!run || run.named || run.userRenamed) return false;
+    return run.candidates.some((c) => c.phase === 'running') && !run.candidates.some((c) => c.phase === 'review');
   }
 
   progress(folder: string, taskId: string): TaskLiveProgress | undefined {
-    const group = this.entries.get(this.key(folder, taskId));
-    if (!group || group.multi) return undefined;
-    const run = [...group.runs.values()][0];
-    if (!run || (!run.activeFile && run.editCount === 0)) return undefined;
+    const run = this.getCachedRun(folder, taskId);
+    if (!run || run.multi) return undefined;
+    const local = this.localTurns.get(this.turnKey(folder, taskId, 'run-1'));
+    const diskProg = this.cachedDiskProgress.get(folder)?.get(`${taskId}:run-1`);
+    const editCount = local ? local.editCount : (diskProg?.editCount ?? 0);
+    const activeFile = local?.activeFile ?? diskProg?.lastPath;
+    const activeAction = local?.activeAction ?? (activeFile ? 'editing' : undefined);
+    if (!activeFile && editCount === 0) return undefined;
     return {
-      ...(run.activeAction ? { activeAction: run.activeAction } : {}),
-      ...(run.activeFile ? { activeFile: run.activeFile } : {}),
-      editCount: run.editCount,
+      ...(activeAction ? { activeAction } : {}),
+      ...(activeFile ? { activeFile } : {}),
+      editCount,
     };
   }
 
   queuedCommentCount(folder: string, taskId: string, runId?: string): number {
-    const group = this.entries.get(this.key(folder, taskId));
-    if (!group) return 0;
-    if (runId) return group.runs.get(runId)?.queuedComments.length ?? 0;
-    let total = 0;
-    for (const run of group.runs.values()) total += run.queuedComments.length;
-    return total;
-  }
-
-  /**
-   * Sends an inline diff comment immediately when that candidate's submission is waiting, or queues
-   * it on that candidate while its agent is working.
-   */
-  submitReviewComment(folder: string, taskId: string, comment: ReviewCommentInput, runId = 'run-1'): 'sent' | 'queued' {
-    if (!comment.body.trim()) throw new Error('Enter a review comment first.');
-    if (!this.hasActiveSession(folder, taskId, runId)) throw new Error('This candidate run is no longer active.');
-    const blocked = this.blocked(folder, taskId);
-    if (blocked) throw new Error(blocked);
-    const group = this.entries.get(this.key(folder, taskId));
-    const candidate = group?.runs.get(runId);
-    if (!candidate) throw new Error('This candidate run is no longer active.');
-
-    if (candidate.review) {
-      const submissionId = candidate.review.submission.id;
-      const prior = candidate.queuedComments.splice(0);
-      const batch = [...prior, comment];
-      this.log.write('info', 'review.comment.sent', { task: taskId, run: runId, submission: submissionId, comments: batch.length });
-      this.lifecycle.commentsDispatched?.(
-        folder,
-        taskId,
-        batch.map((item) => item.id),
-        runId,
-      );
-      candidate.review.decide({ decision: 'reject', comment: formatReviewComments(batch) });
-      return 'sent';
-    }
-    candidate.queuedComments.push(comment);
-    this.log.write('info', 'review.comment.queued', { task: taskId, run: runId, queued: candidate.queuedComments.length });
-    this.changed();
-    return 'queued';
-  }
-
-  removeQueuedComment(folder: string, taskId: string, commentId: string, runId = 'run-1'): boolean {
-    const group = this.entries.get(this.key(folder, taskId));
-    const candidate = group?.runs.get(runId);
-    if (!candidate) return false;
-    const index = candidate.queuedComments.findIndex((item) => item.id === commentId);
-    if (index < 0) return false;
-    candidate.queuedComments.splice(index, 1);
-    this.log.write('info', 'review.comment.dequeued', { task: taskId, run: runId, queued: candidate.queuedComments.length });
-    this.changed();
-    return true;
-  }
-
-  /** Flushes queued comments that waited while a different branch was checked out. */
-  flushQueuedComments(folder: string, taskId: string): boolean {
-    const group = this.entries.get(this.key(folder, taskId));
-    if (!group || this.blocked(folder, taskId)) return false;
-    let flushed = false;
-    for (const candidate of group.runs.values()) {
-      if (!candidate.review || candidate.queuedComments.length === 0) continue;
-      const submissionId = candidate.review.submission.id;
-      const batch = candidate.queuedComments.splice(0);
-      this.log.write('info', 'review.comments.flushed', { task: taskId, run: candidate.runId, submission: submissionId, comments: batch.length });
-      this.lifecycle.commentsDispatched?.(
-        folder,
-        taskId,
-        batch.map((item) => item.id),
-        candidate.runId,
-      );
-      candidate.review.decide({ decision: 'reject', comment: formatReviewComments(batch) });
-      flushed = true;
-    }
-    return flushed;
-  }
-
-  retitle(folder: string, taskId: string, title: string, userInitiated = false) {
-    const group = this.entries.get(this.key(folder, taskId));
-    if (!group) return;
-    if (userInitiated) {
-      group.userRenamed = true;
-      group.named = true;
-    }
-    if (group.binding.title === title) return;
-    group.binding = { ...group.binding, title };
-    for (const run of group.runs.values()) {
-      run.binding = group.binding;
-      run.session.retitle(title);
-    }
-  }
-
-  /**
-   * Discards one waiting candidate submission without applying edits or requesting revisions.
-   * Returns `deleteTask: true` when no other candidate run on the task remains active or waiting.
-   */
-  async rejectCandidate(folder: string, taskId: string, runId?: string): Promise<{ deleteTask: boolean; rejectedRunId: string }> {
-    const key = this.key(folder, taskId);
-    const group = this.entries.get(key);
-    const candidate = runId ? group?.runs.get(runId) : [...(group?.runs.values() ?? [])].find((run) => run.review);
-    if (!group || !candidate?.review) throw new Error('No submitted edits are waiting for a decision.');
-
-    candidate.stopped = true;
-    candidate.outcome = 'rejected';
-    candidate.error = undefined;
-    candidate.queuedComments.length = 0;
-    candidate.review = undefined;
-    this.lifecycle.sessionEnded?.(folder, taskId, candidate.runId);
-    this.changed();
-
-    await candidate.session.disconnect().catch(() => undefined);
-    await candidate.running?.catch(() => undefined);
-    await candidate.session.close().catch(() => undefined);
-    await candidate.tools?.close().catch(() => undefined);
-    await rm(candidate.editsFile, { force: true }).catch(() => undefined);
-
-    const hasRemaining = [...group.runs.values()].some((run) => run.runId !== candidate.runId && ((run.active && !run.stopped) || Boolean(run.review)));
-    this.changed();
-    return { deleteTask: !hasRemaining, rejectedRunId: candidate.runId };
-  }
-
-  async prepareDeletion(folder: string, taskId: string) {
-    const key = this.key(folder, taskId);
-    if (this.deleting.has(key)) throw new Error('This task is already being deleted.');
-    this.deleting.add(key);
-    try {
-      await this.opening.get(key)?.catch(() => undefined);
-      const group = this.entries.get(key);
-      if (group) {
-        for (const run of group.runs.values()) run.stopped = true;
-        await Promise.allSettled([...group.runs.values()].map((run) => run.session.disconnect()));
-        await Promise.allSettled([...group.runs.values()].map((run) => run.running?.catch(() => undefined)));
-      }
-    } catch (error) {
-      this.deleting.delete(key);
-      throw error;
-    }
-    return () => this.deleting.delete(key);
-  }
-
-  async forgetTask(folder: string, taskId: string) {
-    const key = this.key(folder, taskId);
-    this.lifecycle.sessionEnded?.(folder, taskId);
-    const group = this.entries.get(key);
-    if (!group) return;
-    await Promise.allSettled(
-      [...group.runs.values()].map(async (run) => {
-        run.queuedComments.length = 0;
-        await run.session.close().catch(() => undefined);
-        await run.tools?.close().catch(() => undefined);
-        await rm(run.editsFile, { force: true }).catch(() => undefined);
-      }),
-    );
-    this.entries.delete(key);
-    this.changed();
+    const run = this.getCachedRun(folder, taskId);
+    if (!run) return 0;
+    if (runId) return run.candidates.find((c) => c.runId === runId)?.queuedComments.length ?? 0;
+    return run.candidates.reduce((sum, c) => sum + c.queuedComments.length, 0);
   }
 
   activity(folder: string, taskId: string): string | undefined {
-    const key = this.key(folder, taskId);
-    if (this.opening.has(key)) return 'Connecting';
-    const group = this.entries.get(key);
-    if (!group) return undefined;
-    const runs = [...group.runs.values()];
-    if (runs.length === 1) return this.candidateActivity(runs[0]!);
-
-    const active = runs.filter((run) => run.active);
-    if (active.length > 0) {
-      if (active.every((run) => run.stopped || run.session.currentStatus() === 'cancelling')) return 'Stopping';
-      if (active.every((run) => ['connecting', 'disconnected'].includes(run.session.currentStatus()))) return 'Connecting';
+    const run = this.getCachedRun(folder, taskId);
+    if (!run) return undefined;
+    if (!run.multi) return this.candidateActivity(folder, taskId, run.candidates[0]!);
+    const running = run.candidates.filter((c) => c.phase === 'running');
+    if (running.length > 0) {
+      const acts = running.map((c) => this.candidateActivity(folder, taskId, c));
+      if (acts.every((a) => a === 'Stopping')) return 'Stopping';
+      if (acts.every((a) => a === 'Connecting')) return 'Connecting';
       return 'Running';
     }
-    if (runs.some((run) => run.outcome === 'failed')) return 'Failed';
-    if (runs.some((run) => run.outcome === 'unsubmitted')) return 'No Submission';
-    if (runs.some((run) => run.outcome === 'rejected')) return 'Rejected';
-    if (runs.some((run) => run.outcome === 'stopped')) return 'Stopped';
+    if (run.candidates.some((c) => c.phase === 'failed')) return 'Failed';
+    if (run.candidates.some((c) => c.phase === 'no_submission')) return 'No Submission';
+    if (run.candidates.some((c) => c.phase === 'rejected')) return 'Rejected';
+    if (run.candidates.some((c) => c.phase === 'stopped')) return 'Stopped';
     return undefined;
   }
 
   detail(folder: string, taskId: string): string | undefined {
-    const group = this.entries.get(this.key(folder, taskId));
-    if (!group) return undefined;
-    const review = this.review(folder, taskId);
-    if (review?.submission.summary) return review.submission.summary;
-    for (const run of group.runs.values()) {
-      if (run.error) return run.error;
+    const run = this.getCachedRun(folder, taskId);
+    if (!run) return undefined;
+    const waiting = this.review(folder, taskId);
+    if (waiting?.submission.summary) return waiting.submission.summary;
+    for (const cand of run.candidates) {
+      if (cand.detail) return cand.detail;
     }
     return undefined;
+  }
+
+  async acceptCandidate(folder: string, taskId: string, runId?: string): Promise<AcceptCandidateResult> {
+    const stores = this.folderStores(folder);
+    const outcome = await acceptPersistedCandidate({
+      folder,
+      taskId,
+      runSelector: runId,
+      tasks: stores.tasks,
+      runs: stores.runs,
+      plans: stores.plans,
+      log: this.log,
+    });
+    if (outcome.applied) {
+      const siblings = [...this.localTurns.values()].filter((item) => item.folder === folder && item.taskId === taskId);
+      for (const sib of siblings) {
+        sib.stopping = true;
+        sib.abort.abort();
+      }
+      await Promise.allSettled(siblings.map((sib) => sib.promise));
+      this.lifecycle.editsApplied?.(folder, taskId, outcome.files, outcome.runId);
+      this.lifecycle.candidateEnded?.(folder, taskId);
+      return outcome;
+    }
+
+    if (outcome.flushedCommentIds.length > 0) {
+      this.lifecycle.commentsDispatched?.(folder, taskId, outcome.flushedCommentIds, outcome.runId);
+    }
+    const run = await stores.runs.load(taskId);
+    const cand = run?.candidates.find((c) => c.runId === outcome.runId);
+    const binding = await resolveAcpBinding(stores.tasks, taskId);
+    if (run && cand) {
+      void this.launchLocalTurn(folder, taskId, cand.runId, cand.label, run.multi, binding, outcome.token);
+    }
+    return outcome;
+  }
+
+  async rejectCandidate(folder: string, taskId: string, runId?: string): Promise<{ deleteTask: boolean; rejectedRunId: string }> {
+    const stores = this.folderStores(folder);
+    const outcome = await rejectPersistedCandidate({
+      folder,
+      taskId,
+      runSelector: runId,
+      tasks: stores.tasks,
+      runs: stores.runs,
+    });
+    const local = this.localTurns.get(this.turnKey(folder, taskId, outcome.rejectedRunId));
+    if (local) {
+      local.stopping = true;
+      local.abort.abort();
+      await local.promise.catch(() => undefined);
+    }
+    this.lifecycle.candidateEnded?.(folder, taskId, outcome.rejectedRunId);
+    return { deleteTask: outcome.deleteTask, rejectedRunId: outcome.rejectedRunId };
+  }
+
+  async submitReviewComment(folder: string, taskId: string, comment: ReviewCommentInput, runId = 'run-1'): Promise<'sent' | 'queued'> {
+    const stores = this.folderStores(folder);
+    const outcome = await commentOnPersistedCandidate({
+      folder,
+      taskId,
+      runSelector: runId,
+      comment,
+      tasks: stores.tasks,
+      runs: stores.runs,
+    });
+    if (outcome.status === 'started') {
+      this.log.write('info', 'review.comment.sent', { task: taskId, run: outcome.runId, comments: outcome.commentIds.length });
+      this.lifecycle.commentsDispatched?.(folder, taskId, outcome.commentIds, outcome.runId);
+      const run = await stores.runs.load(taskId);
+      const binding = await resolveAcpBinding(stores.tasks, taskId);
+      if (run) {
+        void this.launchLocalTurn(folder, taskId, outcome.runId, outcome.label, run.multi, binding, outcome.token);
+      }
+      return 'sent';
+    }
+    this.log.write('info', 'review.comment.queued', { task: taskId, run: outcome.runId, queued: outcome.queuedCount });
+    return 'queued';
+  }
+
+  async removeQueuedComment(folder: string, taskId: string, commentId: string, runId = 'run-1'): Promise<boolean> {
+    const stores = this.folderStores(folder);
+    const removed = await removePersistedQueuedComment(stores.runs, taskId, commentId, runId);
+    if (removed) {
+      this.log.write('info', 'review.comment.dequeued', { task: taskId, run: runId });
+    }
+    return removed;
+  }
+
+  async flushQueuedComments(folder: string, taskId: string): Promise<boolean> {
+    const stores = this.folderStores(folder);
+    const flushed = await flushPersistedQueuedComments(stores.runs, taskId, false);
+    if (flushed.length === 0) return false;
+    const run = await stores.runs.load(taskId);
+    const binding = await resolveAcpBinding(stores.tasks, taskId).catch(() => undefined);
+    if (!run || !binding) return false;
+    for (const item of flushed) {
+      const cand = run.candidates.find((c) => c.runId === item.runId);
+      if (!cand) continue;
+      this.lifecycle.commentsDispatched?.(folder, taskId, item.commentIds, item.runId);
+      void this.launchLocalTurn(folder, taskId, item.runId, cand.label, run.multi, binding, item.token);
+    }
+    return true;
+  }
+
+  async startStaleRevision(folder: string, taskId: string, runId: string, expectedSubmissionId: string, failures: EditFailure[]): Promise<boolean> {
+    const stores = this.folderStores(folder);
+    const outcome = await startStaleRevisionIfReview({
+      runs: stores.runs,
+      taskId,
+      runId,
+      expectedSubmissionId,
+      failures,
+    });
+    if (!outcome.started) return false;
+    if (outcome.flushedCommentIds.length > 0) {
+      this.lifecycle.commentsDispatched?.(folder, taskId, outcome.flushedCommentIds, runId);
+    }
+    const run = await stores.runs.load(taskId);
+    const cand = run?.candidates.find((c) => c.runId === runId);
+    const binding = await resolveAcpBinding(stores.tasks, taskId).catch(() => undefined);
+    if (run && cand && binding) {
+      void this.launchLocalTurn(folder, taskId, runId, cand.label, run.multi, binding, outcome.token);
+    }
+    return true;
+  }
+
+  async retitle(folder: string, taskId: string, title: string, userInitiated = false): Promise<void> {
+    const stores = this.folderStores(folder);
+    if (userInitiated) {
+      await stores.runs.changeIfExists(taskId, (run) => {
+        run.userRenamed = true;
+        run.named = true;
+        return { save: true, value: true };
+      });
+    }
+    for (const item of this.localTurns.values()) {
+      if (item.folder === folder && item.taskId === taskId) {
+        item.binding = { ...item.binding, title };
+        item.session?.retitle(title);
+      }
+    }
+  }
+
+  async prepareDeletion(folder: string, taskId: string) {
+    const tKey = this.taskKey(folder, taskId);
+    if (this.deleting.has(tKey)) throw new Error('This task is already being deleted.');
+    this.deleting.add(tKey);
+    try {
+      const stores = this.folderStores(folder);
+      await stopPersistedTask(stores.runs, taskId).catch(() => undefined);
+      const local = [...this.localTurns.values()].filter((item) => item.folder === folder && item.taskId === taskId);
+      for (const item of local) {
+        item.stopping = true;
+        item.abort.abort();
+      }
+      await Promise.allSettled(local.map((item) => item.promise));
+    } catch (error) {
+      this.deleting.delete(tKey);
+      throw error;
+    }
+    return () => this.deleting.delete(tKey);
+  }
+
+  async forgetTask(folder: string, taskId: string) {
+    const stores = this.folderStores(folder);
+    this.lifecycle.candidateEnded?.(folder, taskId);
+    await removeTaskArtifacts(stores.tasks.directory, taskId);
+    this.cachedRuns.get(folder)?.delete(taskId);
+    this.changed();
   }
 
   async close() {
     if (this.closed) return;
     this.closed = true;
-    await Promise.allSettled([...this.opening.values()]);
-    await Promise.allSettled(
-      [...this.entries.values()].flatMap((group) =>
-        [...group.runs.values()].map(async (run) => {
-          run.stopped = true;
-          await run.session.close().catch(() => undefined);
-          await run.tools?.close().catch(() => undefined);
-          await run.running?.catch(() => undefined);
-        }),
-      ),
-    );
+    const active = [...this.localTurns.values()];
+    for (const item of active) {
+      item.stopping = true;
+      item.abort.abort();
+    }
+    await Promise.allSettled(active.map((item) => item.promise));
     for (const subscription of this.subscriptions) subscription.dispose();
   }
 }

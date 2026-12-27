@@ -37,17 +37,20 @@ is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/
    **Multi-Run (`N×`)** button in the composer to run all candidate entries configured in
    `warden.multiRunAgents` in parallel inside a single task card. Use **Stop** on a running card to
    stop it; if a run finishes without calling `submit`, delete the card and create a clearer task.
-2. **Review.** When an agent submits, the card shows **Ready for Review** (with candidate tabs when
-   Multi-Run is enabled) alongside the summary and changed files. Selecting a file opens a native
-   diff of your current file against that candidate's proposed content.
-3. **Decide.** Leave inline comments directly on lines in the diff editor (`+` in the gutter) to ask
-   the agent to revise its proposal; comments added while the agent is working queue and flush
-   automatically when it returns. If a saved file on the checked-out branch changes and conflicts
-   with a waiting submission, Warden automatically returns the unmatched edits to that running agent
-   for re-proposal while refreshing open diffs in place on non-conflicting saves. Click **Reject**
-   on the card to discard a result without changing your files. **Accept** matches every edit again
-   in your files as they are now and writes all of them, or none if one no longer matches. Accepting
-   any candidate automatically stops all sibling runs and moves the task to the **Applied** tab.
+2. **Review.** When an agent calls `submit` (whether started in VS Code, the `warden` CLI or
+   Neovim), the submission is persisted statelessly on disk, its agent process closes, and the card
+   shows **Ready for Review** (with candidate tabs when Multi-Run is enabled) alongside the summary
+   and changed files. Selecting a file opens a native diff of your current file against that
+   candidate's proposed content.
+3. **Decide.** Leave inline comments directly on lines in the diff editor (`+` in the gutter) to
+   launch a stateless revision turn; comments added while the agent is working queue and flush
+   automatically when it submits. If a saved file on the checked-out branch changes and conflicts
+   with a waiting submission, Warden automatically launches a revision turn with the unmatched-edit
+   notices while refreshing open diffs in place on non-conflicting saves. Click **Reject** on the
+   card to discard a result with zero model calls. **Accept** matches every edit again in your
+   files as they are now and writes all of them directly from disk with zero model calls, or asks
+   the agent to repair them if one no longer matches. Accepting any candidate automatically stops
+   all sibling runs and moves the task to the **Applied** tab.
 
 ## Guides
 

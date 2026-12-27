@@ -15,11 +15,13 @@ import {
   EditToolServer,
   PlanStore,
   ReviewFileWatcher,
+  applyEditList,
+  buildRevisionPrompt,
   fileEditStore,
   previewEdits,
   previewEditsSettled,
 } from '@warden/engine';
-import type { AcpProfile, EditSubmission, EditVerdict } from '@warden/engine';
+import type { AcpProfile, EditSubmission } from '@warden/engine';
 import type { AcpBinding } from '@warden/shared';
 
 const fixtureAgent = fileURLToPath(new URL('./fixtures/acp-agent.mjs', import.meta.url));
@@ -30,26 +32,22 @@ let primary: string;
 const file = (name: string) => path.join(primary, name);
 const content = (name: string) => readFile(file(name), 'utf8');
 
-/** A reviewer the test answers by hand, like the user would. */
-function reviewer() {
-  const waiting: { submission: EditSubmission; signal: AbortSignal; decide(verdict: EditVerdict): void }[] = [];
-  const review = (submission: EditSubmission, signal: AbortSignal) =>
-    new Promise<EditVerdict>((decide, reject) => {
-      waiting.push({ submission, signal, decide });
-      signal.addEventListener('abort', () => reject(new Error('aborted')));
+function edits(options: { maxFailures?: number } = {}) {
+  const submissions: EditSubmission[] = [];
+  const storePath = path.join(directory, 'state', 'edits.json');
+  const store = fileEditStore(storePath);
+  const create = () =>
+    new EditSession({
+      root: primary,
+      store,
+      submitted: (sub) => {
+        submissions.push(sub);
+      },
+      ...options,
     });
-  const next = () => vi.waitFor(() => expect(waiting.length).toBeGreaterThan(0), { timeout: 10_000 }).then(() => waiting.shift()!);
-  return { review, next };
-}
-
-function edits(options: { maxFailures?: number; stale?: (failures: readonly { id: number; reason: string }[]) => void } = {}) {
-  const user = reviewer();
-  const applied = vi.fn();
-  const store = fileEditStore(path.join(directory, 'state', 'edits.json'));
-  const create = () => new EditSession({ root: primary, store, review: user.review, applied, ...options });
   const session = create();
   const call = (name: string, input: unknown, signal = new AbortController().signal) => session.call(name, input, signal);
-  return { session, create, call, user, applied };
+  return { session, create, call, submissions, storePath };
 }
 
 async function connected(session: EditSession, allowedTools: () => readonly string[] = () => ['*']) {
@@ -155,62 +153,49 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-describe('edit tools over ACP', () => {
-  it("serves the tools to the agent, returns the user's feedback and applies an accepted submission", async () => {
+describe('edit tools over ACP (stateless submit)', () => {
+  it('saves a submission immediately, supports stateless revision turns and applies edits with zero model calls', async () => {
     const f = edits();
     const { acp, reply, journal } = await connected(f.session);
-    const turn = acp.send(
+    await acp.send(
       `mcp ${JSON.stringify([
         ['add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 10;' }],
         ['add_edit', { path: 'src/a.ts', old_text: 'a = 1;\nconst b', new_text: 'x' }],
         ['add_file', { path: 'src/new/c.ts', content: 'export const c = 3;\n' }],
         ['submit', { summary: 'Raise a and add c.' }],
+      ])}`,
+    );
+
+    expect(f.submissions).toHaveLength(1);
+    expect(f.submissions[0]).toMatchObject({ summary: 'Raise a and add c.', records: [{ id: 1 }, { id: 2, kind: 'file' }] });
+    // Nothing touches user files on submit.
+    expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
+    const output = reply();
+    expect(output).toContain('tools: add_edit,add_file,remove_edit,submit');
+    expect(output).toContain('add_edit: Current edits:\n#1 src/a.ts: const a = 1;');
+    expect(output).toContain('add_edit failed: Error (overlap): This overlaps edit #1.');
+    expect(output).toContain('submit: Your edits have been submitted and saved for the user to review.');
+    const created = (await journal()).find((message) => message.method === 'session/new');
+    expect(created.params).toMatchObject({ cwd: primary, mcpServers: [{ name: 'warden' }], systemPrompt: { content: [{ text: EDIT_INSTRUCTIONS }] } });
+
+    // Stateless revision turn: a brand-new EditSession loads the saved edit list and revises edit #1.
+    const revisionSession = f.create();
+    const revConn = await connected(revisionSession);
+    await revConn.acp.send(
+      `mcp ${JSON.stringify([
         ['remove_edit', { id: 1 }],
         ['add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 100;' }],
         ['submit', { summary: 'Raise a further.' }],
       ])}`,
     );
-    const first = await f.user.next();
-    expect(first.submission).toMatchObject({ summary: 'Raise a and add c.', records: [{ id: 1 }, { id: 2, kind: 'file' }] });
-    // Nothing reaches the user's files, and the agent's turn stays open, while the user decides.
-    expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
-    expect(acp.currentStatus()).toBe('running');
-    first.decide({ decision: 'reject', comment: 'Use 100, not 10.' });
-    const second = await f.user.next();
-    expect(second.submission.records.map((row) => row.id)).toEqual([2, 3]);
-    second.decide({ decision: 'accept' });
-    await turn;
+    expect(f.submissions).toHaveLength(2);
+    expect(f.submissions[1]!.records.map((row) => row.id)).toEqual([2, 3]);
+
+    // Stateless apply writes atomically with zero model or ACP calls.
+    const applied = await applyEditList(primary, revisionSession.snapshot().list);
+    expect(applied).toEqual({ ok: true, written: ['src/new/c.ts', 'src/a.ts'] });
     expect(await content('src/a.ts')).toBe('const a = 100;\nconst b = 2;\n');
     expect(await content('src/new/c.ts')).toBe('export const c = 3;\n');
-    expect(f.applied).toHaveBeenCalledTimes(1);
-    expect(f.session.snapshot()).toMatchObject({ finished: true, pending: undefined, list: { records: [] } });
-    const output = reply();
-    expect(output).toContain('tools: add_edit,add_file,remove_edit,submit');
-    expect(output).toContain('add_edit: Current edits:\n#1 src/a.ts: const a = 1;');
-    expect(output).toContain('add_edit failed: Error (overlap): This overlaps edit #1.');
-    expect(output).toContain('Their feedback:\nUse 100, not 10.');
-    expect(output).toContain('submit: The user accepted the edits');
-    const created = (await journal()).find((message) => message.method === 'session/new');
-    expect(created.params).toMatchObject({ cwd: primary, mcpServers: [{ name: 'warden' }], systemPrompt: { content: [{ text: EDIT_INSTRUCTIONS }] } });
-  });
-
-  it('withdraws a pending submission when the agent process goes away', async () => {
-    const f = edits();
-    const { acp } = await connected(f.session);
-    const turn = acp.send(
-      `mcp ${JSON.stringify([
-        ['add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' }],
-        ['submit', { summary: 's' }],
-      ])}`,
-    );
-    turn.catch(() => {});
-    const pending = await f.user.next();
-    await acp.close();
-    await vi.waitFor(() => expect(pending.signal.aborted).toBe(true), { timeout: 10_000 });
-    await vi.waitFor(() => expect(f.session.snapshot().pending).toBeUndefined());
-    expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
-    // The list survives for the next session.
-    expect(f.session.snapshot().list.records).toHaveLength(1);
   });
 
   it("declines the agent's own writes and commands and approves configured tools without interactive prompts", async () => {
@@ -230,7 +215,7 @@ describe('edit tools over ACP', () => {
     expect(await ask({ kind: 'execute' }, [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }])).toContain('"outcome":"cancelled"');
     await expect(content('agent-wrote.txt')).rejects.toThrow('ENOENT');
 
-    // Warden's own four MCP edit tools are always approved once, even when allowedTools is empty.
+    // Warden's own MCP edit tools are always approved once, even when allowedTools is empty.
     allowed = [];
     expect(await ask({ kind: 'edit', title: 'warden: add_edit' })).toContain('"optionId":"allow"');
     expect(await ask({ kind: 'other', name: 'mcp__warden__submit' })).toContain('"optionId":"allow"');
@@ -251,7 +236,7 @@ describe('edit tool relay', () => {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-  it('reports whether the agent has connected and serves the five tools through the relay', async () => {
+  it('reports whether the agent has connected and serves the six tools through the relay', async () => {
     const tools = await EditToolServer.start(edits().session);
     try {
       expect(tools.connected).toBe(false);
@@ -283,7 +268,6 @@ describe('edit tool relay', () => {
   it('says why it could not reach Warden when the listener is gone', async () => {
     const tools = await EditToolServer.start(edits().session);
     const server = tools.descriptor();
-    // A session resumed by an agent that kept the previous window's server entry reaches a closed listener.
     await tools.close();
     const relay = launch(server);
     let stderr = '';
@@ -294,8 +278,8 @@ describe('edit tool relay', () => {
   });
 });
 
-describe('edit agent', () => {
-  it("lets the model read and propose, returns the user's feedback and applies an accepted submission", async () => {
+describe('edit agent (stateless turns)', () => {
+  it('ends the turn immediately when submit succeeds without an extra model request, and revises statelessly', async () => {
     const f = edits();
     const m = await model([
       [
@@ -313,27 +297,18 @@ describe('edit agent', () => {
       [
         { tool: 'remove_edit', input: { id: 1 } },
         { tool: 'add_edit', input: { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 100;' } },
+        { tool: 'submit', input: { summary: 'Raise a further.' } },
       ],
-      [{ tool: 'submit', input: { summary: 'Raise a further.' } }],
     ]);
     const text: string[] = [];
-    const agent = new EditAgent({ client: m.client, model: 'claude-haiku-5-5', root: primary, session: f.session, onText: (delta) => text.push(delta) });
-    const turn = agent.send('Raise a.', new AbortController().signal);
-    const first = await f.user.next();
-    expect(first.submission).toMatchObject({ summary: 'Raise a and add c.', records: [{ id: 1 }, { id: 2, kind: 'file' }] });
-    // Nothing reaches the user's files while the user decides.
+    const agent1 = new EditAgent({ client: m.client, model: 'claude-haiku-5-5', root: primary, session: f.session, onText: (delta) => text.push(delta) });
+    expect(await agent1.send('Raise a.', new AbortController().signal)).toBe('submitted');
+    // Only 3 requests needed: submit completes the turn immediately without a 4th confirmation call.
+    expect(m.requests).toHaveLength(3);
+    expect(f.submissions).toHaveLength(1);
     expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
-    first.decide({ decision: 'reject', comment: 'Use 100, not 10.' });
-    const second = await f.user.next();
-    expect(second.submission.records.map((row) => row.id)).toEqual([2, 3]);
-    second.decide({ decision: 'accept' });
-    // Acceptance ends the task without another model request.
-    expect(await turn).toBe('applied');
-    expect(m.requests).toHaveLength(5);
-    expect(await content('src/a.ts')).toBe('const a = 100;\nconst b = 2;\n');
-    expect(await content('src/new/c.ts')).toBe('export const c = 3;\n');
-    expect(f.applied).toHaveBeenCalledTimes(1);
     expect(text).toEqual(['Looking.']);
+
     expect(m.requests[0]).toMatchObject({
       model: 'claude-haiku-5-5',
       system: EDIT_INSTRUCTIONS,
@@ -357,8 +332,30 @@ describe('edit agent', () => {
       'failed: Error (overlap): This overlaps edit #1. Remove #1 first, then add one edit covering both changes.',
       'Current edits:\n#1 src/a.ts: const a = 1;\n#2 src/new/c.ts: (new file)',
     ]);
-    expect(results(m.requests[3]!)[0]).toContain('Their feedback:\nUse 100, not 10.');
-    await expect(agent.send('More.', new AbortController().signal)).rejects.toThrow('finished');
+    await expect(agent1.send('More.', new AbortController().signal)).rejects.toThrow('finished');
+
+    // Fresh stateless revision turn using a brand-new EditSession + EditAgent instance!
+    const revisionSession = f.create();
+    const revisionPrompt = buildRevisionPrompt({
+      originalPrompt: 'Raise a.',
+      previousSummary: f.submissions[0]!.summary,
+      currentList: f.session.snapshot().list,
+      comment: 'Use 100, not 10.',
+    });
+    expect(revisionPrompt).toContain('[Warden Revision Turn]');
+    expect(revisionPrompt).toContain('Their feedback:\nUse 100, not 10.');
+    expect(revisionPrompt).toContain('#1 src/a.ts: const a = 1;');
+
+    const agent2 = new EditAgent({ client: m.client, model: 'claude-haiku-5-5', root: primary, session: revisionSession });
+    expect(await agent2.send(revisionPrompt, new AbortController().signal)).toBe('submitted');
+    expect(m.requests).toHaveLength(4);
+
+    // Apply directly from the persisted edit list with zero further model calls!
+    const outcome = await applyEditList(primary, revisionSession.snapshot().list);
+    expect(outcome.ok).toBe(true);
+    expect(m.requests).toHaveLength(4);
+    expect(await content('src/a.ts')).toBe('const a = 100;\nconst b = 2;\n');
+    expect(await content('src/new/c.ts')).toBe('export const c = 3;\n');
   });
 
   it('keeps reading the original file after edits were added', async () => {
@@ -370,30 +367,6 @@ describe('edit agent', () => {
     const agent = new EditAgent({ client: m.client, model: 'm', root: primary, session: f.session });
     expect(await agent.send('Go.', new AbortController().signal)).toBe('replied');
     expect(results(m.requests[2]!)).toEqual(['const a = 1;\nconst b = 2;\n']);
-  });
-
-  it('withdraws a pending submission when the user stops the turn, and keeps the conversation usable', async () => {
-    const f = edits();
-    const m = await model([
-      [
-        { tool: 'add_edit', input: { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' } },
-        { tool: 'submit', input: { summary: 's' } },
-      ],
-      [{ text: 'Still here.' }],
-    ]);
-    const agent = new EditAgent({ client: m.client, model: 'm', root: primary, session: f.session });
-    const stop = new AbortController();
-    const turn = agent.send('Go.', stop.signal);
-    turn.catch(() => {});
-    const pending = await f.user.next();
-    stop.abort();
-    await expect(turn).rejects.toThrow('Stopped.');
-    expect(pending.signal.aborted).toBe(true);
-    expect(f.session.snapshot()).toMatchObject({ pending: undefined, finished: false, list: { records: [{ id: 1 }] } });
-    expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
-    // The stopped turn left no half-finished tool exchange behind.
-    expect(await agent.send('Again.', new AbortController().signal)).toBe('replied');
-    expect(m.requests[1]!.messages).toEqual([{ role: 'user', content: 'Again.' }]);
   });
 
   it('reports tool failures to the model and stops on API errors, truncated edits and runaway loops', async () => {
@@ -428,101 +401,70 @@ describe('edit agent', () => {
     await expect(send()).rejects.toThrow('declined');
     await expect(send()).rejects.toThrow('too many requests');
     expect(f.session.snapshot().list.records).toEqual([]);
-    // Each failed turn was dropped: the next request carries the one completed exchange and the new message.
     await send();
     expect(m.requests.at(-2)!.messages).toHaveLength(5);
   });
 });
 
-describe('edit session', () => {
-  it('applies nothing when one edit no longer matches, and names it', async () => {
+describe('edit session and stateless applyEditList', () => {
+  it('applies nothing when one edit no longer matches, names it, and succeeds after a stateless repair session', async () => {
     const f = edits();
     await f.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' });
     await f.call('add_edit', { path: 'src/b.ts', old_text: 'b = 1', new_text: 'b = 2' });
     await f.call('add_file', { path: 'c.ts', content: 'c' });
-    const submitted = f.call('submit', { summary: 's' });
-    const pending = await f.user.next();
+    expect((await f.call('submit', { summary: 's' })).isError).toBe(false);
+    // Further calls in the same submitted session are refused.
+    expect((await f.call('add_file', { path: 'd.ts', content: '' })).text).toContain('task_finished');
+
     await writeFile(file('src/a.ts'), 'const a = 5;\nconst b = 2;\n');
     await writeFile(file('c.ts'), 'mine');
-    pending.decide({ decision: 'accept' });
-    const result = await submitted;
-    expect(result.isError).toBe(true);
-    expect(result.text).toContain('Nothing was applied.');
-    expect(result.text).toContain('Edit #1 cannot be applied: its original text is no longer in src/a.ts.');
-    expect(result.text).toContain('Edit #3 cannot be applied: c.ts now exists.');
-    expect(result.text).not.toContain('Edit #2 cannot');
+    const failedApply = await applyEditList(primary, f.session.snapshot().list);
+    expect(failedApply).toEqual({
+      ok: false,
+      failures: [
+        { id: 1, reason: 'its original text is no longer in src/a.ts' },
+        { id: 3, reason: 'c.ts now exists' },
+      ],
+    });
     expect(await content('src/b.ts')).toBe('export const b = 1;\n');
     expect(await content('c.ts')).toBe('mine');
-    expect(f.applied).not.toHaveBeenCalled();
-    // The agent repairs the list and the second submission goes through.
-    await f.call('remove_edit', { id: 1 });
-    await f.call('remove_edit', { id: 3 });
-    expect((await f.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 5;', new_text: 'A' })).text).toBe(
+
+    // A stateless repair session reloads the persisted edit list, repairs #1 and #3, and submits again.
+    const repair = f.create();
+    const sig = new AbortController().signal;
+    await repair.call('remove_edit', { id: 1 }, sig);
+    await repair.call('remove_edit', { id: 3 }, sig);
+    expect((await repair.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 5;', new_text: 'A' }, sig)).text).toBe(
       'Current edits:\n#2 src/b.ts: b = 1\n#4 src/a.ts: const a = 5;',
     );
-    const again = f.call('submit', { summary: 's' });
-    (await f.user.next()).decide({ decision: 'accept' });
-    expect((await again).isError).toBe(false);
+    expect((await repair.call('submit', { summary: 'repaired' }, sig)).isError).toBe(false);
+
+    const applied = await applyEditList(primary, repair.snapshot().list);
+    expect(applied).toEqual({ ok: true, written: ['src/b.ts', 'src/a.ts'] });
     expect(await content('src/a.ts')).toBe('A\nconst b = 2;\n');
     expect(await content('src/b.ts')).toBe('export const b = 2;\n');
-    expect((await f.call('add_file', { path: 'd.ts', content: '' })).text).toContain('task_finished');
-  });
-
-  it('returns stale failures proactively when a waiting submission is invalidated on disk', async () => {
-    const staleHook = vi.fn();
-    const f = edits({ stale: staleHook });
-    await f.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 10;' });
-    const submitted = f.call('submit', { summary: 'proactive stale check' });
-    const pending = await f.user.next();
-
-    const fired = new Promise<void>((resolve) => {
-      const watcher = new ReviewFileWatcher(() => {
-        watcher.close();
-        resolve();
-      }, 20);
-      cleanup.push(async () => watcher.close());
-      void watcher.sync(primary, ['src/a.ts']).then(() => writeFile(file('src/a.ts'), 'const a = 99;\nconst b = 2;\n'));
-    });
-    await fired;
-
-    pending.decide({
-      decision: 'stale',
-      failures: [{ id: 1, reason: 'its original text is no longer in src/a.ts' }],
-      comment: 'Keep const naming consistent.',
-    });
-    const result = await submitted;
-    expect(result.isError).toBe(true);
-    expect(result.text).toContain('Edit #1 cannot be applied: its original text is no longer in src/a.ts.');
-    expect(result.text).toContain('Their feedback:\nKeep const naming consistent.');
-    expect(staleHook).toHaveBeenCalledWith([{ id: 1, reason: 'its original text is no longer in src/a.ts' }]);
-    expect(f.applied).not.toHaveBeenCalled();
   });
 
   it('applies edits against the file as it is when the user changed other lines', async () => {
     const f = edits();
     await f.call('add_edit', { path: 'src/a.ts', old_text: 'const b = 2;', new_text: 'const b = 3;' });
-    const submitted = f.call('submit', { summary: 's' });
-    const pending = await f.user.next();
+    await f.call('submit', { summary: 's' });
     await writeFile(file('src/a.ts'), '// mine\nconst a = 1;\nconst b = 2;\n');
-    pending.decide({ decision: 'accept' });
-    expect((await submitted).isError).toBe(false);
+    const applied = await applyEditList(primary, f.session.snapshot().list);
+    expect(applied.ok).toBe(true);
     expect(await content('src/a.ts')).toBe('// mine\nconst a = 1;\nconst b = 3;\n');
   });
 
-  it('stops accepting additions after repeated failures until user feedback or a new turn', async () => {
+  it('stops accepting additions after repeated failures until a new turn', async () => {
     const f = edits({ maxFailures: 2 });
     const bad = { path: 'src/a.ts', old_text: 'missing', new_text: 'x' };
     const good = { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' };
     expect((await f.call('add_edit', bad)).text).toContain('no_match');
     expect((await f.call('add_edit', good)).isError).toBe(false);
-    // A success resets the count, so only consecutive failures reach the limit.
     await f.call('add_edit', bad);
     await f.call('add_file', { path: 'src/a.ts', content: '' });
     expect((await f.call('add_edit', { ...good, old_text: 'const b = 2;' })).text).toContain('retry_limit');
-    // Rejection feedback inside the same turn resets the consecutive failure counter.
-    const submitted = f.call('submit', { summary: 's' });
-    (await f.user.next()).decide({ decision: 'reject', comment: 'Also update b.' });
-    await submitted;
+    f.session.turnStarted();
     expect((await f.call('add_edit', { path: 'src/a.ts', old_text: 'const b = 2;', new_text: 'const b = 20;' })).isError).toBe(false);
   });
 
@@ -537,7 +479,7 @@ describe('edit session', () => {
     await expect(f.create().call('remove_edit', { id: 1 }, new AbortController().signal)).rejects.toThrow('invalid');
   });
 
-  it('serializes parallel calls and rejects changes while a submission is pending', async () => {
+  it('serializes parallel calls and withdraws an aborted submit before marking the session finished', async () => {
     const f = edits();
     const results = await Promise.all([
       f.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'A' }),
@@ -546,14 +488,12 @@ describe('edit session', () => {
     ]);
     expect(results.map((row) => row.isError)).toEqual([false, true, false]);
     expect(results[1]!.text).toContain('overlaps edit #1');
+
     const controller = new AbortController();
-    const submitted = f.call('submit', { summary: 's' }, controller.signal);
-    await f.user.next();
-    expect((await f.call('remove_edit', { id: 1 })).text).toContain('pending_review');
-    expect((await f.call('submit', { summary: 'again' })).text).toContain('pending_review');
-    // The agent cancelling its call withdraws the submission and keeps the list.
     controller.abort();
-    expect((await submitted).text).toContain('withdrawn');
+    const abortedSubmit = await f.call('submit', { summary: 's' }, controller.signal);
+    expect(abortedSubmit.isError).toBe(true);
+    expect(abortedSubmit.text).toContain('withdrawn');
     expect((await f.call('remove_edit', { id: 1 })).text).toBe('Current edits:\n#2 n.ts: (new file)');
   });
 
@@ -574,12 +514,9 @@ describe('edit session', () => {
   it('normalizes agent-assigned titles from set_title and submit and reports edit activity', async () => {
     const titles: string[] = [];
     const activity: unknown[] = [];
-    const user = reviewer();
     const session = new EditSession({
       root: primary,
       store: fileEditStore(path.join(directory, 'state', 'titled-edits.json')),
-      review: user.review,
-      applied: () => {},
       titled: (title) => {
         titles.push(title);
       },
@@ -596,9 +533,8 @@ describe('edit session', () => {
     await session.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 2;' }, signal);
     await session.call('add_file', { path: 'src/c.ts', content: 'export const c = 3;\n' }, signal);
     await session.call('remove_edit', { id: 2 }, signal);
-    const submitted = session.call('submit', { summary: 'Update a.', title: '  Raise constant a  ' }, signal);
-    (await user.next()).decide({ decision: 'accept' });
-    expect((await submitted).isError).toBe(false);
+    const submitted = await session.call('submit', { summary: 'Update a.', title: '  Raise constant a  ' }, signal);
+    expect(submitted.isError).toBe(false);
     expect(titles).toEqual(['Extract auth middleware', 'Raise constant a']);
     expect(activity).toEqual([
       { action: 'editing', path: 'src/a.ts', count: 1 },
@@ -613,8 +549,6 @@ describe('edit session', () => {
     await f.call('add_edit', { path: 'src/a.ts', old_text: 'Footer: v1', new_text: 'Footer: v2' });
     const list = f.session.snapshot().list;
 
-    // Simulate O_TRUNC truncating the target file right before background reconciliation reads it,
-    // followed a few milliseconds later by the completed non-conflicting write.
     await writeFile(file('src/a.ts'), '');
     setTimeout(() => {
       void writeFile(file('src/a.ts'), 'Header: v2\nBody: keep\nFooter: v1\n');
@@ -623,7 +557,6 @@ describe('edit session', () => {
     expect(settledNonConflict.failures).toEqual([]);
     expect(settledNonConflict.files[0]?.proposed).toBe('Header: v2\nBody: keep\nFooter: v2\n');
 
-    // A genuine conflicting change still reports the unmatched edit after settling.
     await writeFile(file('src/a.ts'), 'Header: v2\nBody: keep\nFooter: conflict\n');
     const settledConflict = await previewEditsSettled(primary, list, 20);
     expect(settledConflict.failures).toHaveLength(1);
@@ -631,25 +564,19 @@ describe('edit session', () => {
   });
 
   it('reads, creates and updates external warden:plan.md atomically alongside workspace files', async () => {
-    // Sessions without planFile reject plan operations cleanly.
     const unconfigured = edits();
     expect((await unconfigured.call('read_plan', {})).text).toContain('invalid_input');
     expect((await unconfigured.call('add_file', { path: 'warden:plan.md', content: '# Plan\n' })).text).toContain('invalid_input');
 
     const plans = new PlanStore(primary, path.join(directory, 'state'));
     const planFile = await plans.ensureFile('main');
-    const user = reviewer();
-    const applied = vi.fn();
     const createPlanSession = (editsName: string) =>
       new EditSession({
         root: primary,
         planFile,
         store: fileEditStore(path.join(directory, 'state', editsName)),
-        review: user.review,
-        applied,
       });
 
-    // Even after ensureFile creates an empty 0-byte placeholder on disk, read_plan reports no plan and add_file works.
     const firstSession = createPlanSession('plan-1.json');
     const signal = new AbortController().signal;
     const initialRead = await firstSession.call('read_plan', {}, signal);
@@ -659,12 +586,10 @@ describe('edit session', () => {
       (await firstSession.call('add_file', { path: 'warden:plan.md', content: '# Rollout\n\n- [ ] Raise constant a\n- [ ] Document change\n' }, signal))
         .isError,
     ).toBe(false);
-    const createTurn = firstSession.call('submit', { summary: 'Create rollout plan' }, signal);
-    (await user.next()).decide({ decision: 'accept' });
-    expect((await createTurn).isError).toBe(false);
+    expect((await firstSession.call('submit', { summary: 'Create rollout plan' }, signal)).isError).toBe(false);
+    expect((await applyEditList(primary, firstSession.snapshot().list, { planFile })).ok).toBe(true);
     expect(await plans.read('main')).toBe('# Rollout\n\n- [ ] Raise constant a\n- [ ] Document change\n');
 
-    // Second task reads the saved plan, updates both src/a.ts and warden:plan.md, and watches external planFile saves.
     const stepSession = createPlanSession('plan-2.json');
     expect((await stepSession.call('read_plan', {}, signal)).text).toContain('- [ ] Raise constant a');
     expect((await stepSession.call('add_file', { path: 'warden:plan.md', content: 'overwrite' }, signal)).text).toContain('file_exists');
@@ -677,9 +602,6 @@ describe('edit session', () => {
     expect(preview.failures).toEqual([]);
     expect(preview.files.find((row) => row.path === 'warden:plan.md')?.absolute).toBe(planFile);
 
-    // ReviewFileWatcher watches the external plan directory and fires when planFile changes on disk.
-    const stepTurn = stepSession.call('submit', { summary: 'Implement step 1 and check off plan' }, signal);
-    const pending = await user.next();
     const planChanged = new Promise<void>((resolve) => {
       const watcher = new ReviewFileWatcher(() => {
         watcher.close();
@@ -693,19 +615,11 @@ describe('edit session', () => {
     await planChanged;
 
     // Atomic all-or-nothing guarantee: because warden:plan.md no longer matches, src/a.ts is NOT written either!
-    pending.decide({ decision: 'accept' });
-    const failedApply = await stepTurn;
-    expect(failedApply.isError).toBe(true);
-    expect(failedApply.text).toContain('Edit #1 cannot be applied');
+    const failedApply = await applyEditList(primary, stepSession.snapshot().list, { planFile });
+    expect(failedApply).toEqual({
+      ok: false,
+      failures: [{ id: 1, reason: 'its original text is no longer in warden:plan.md' }],
+    });
     expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
-
-    // Repair edit #1 against the updated external plan and accept cleanly.
-    await stepSession.call('remove_edit', { id: 1 }, signal);
-    await stepSession.call('add_edit', { path: 'warden:plan.md', old_text: '- [ ] Renamed step 1', new_text: '- [x] Renamed step 1' }, signal);
-    const repairedTurn = stepSession.call('submit', { summary: 'Repaired step 1' }, signal);
-    (await user.next()).decide({ decision: 'accept' });
-    expect((await repairedTurn).isError).toBe(false);
-    expect(await content('src/a.ts')).toBe('const a = 42;\nconst b = 2;\n');
-    expect(await plans.read('main')).toBe('# Rollout\n\n- [x] Renamed step 1\n- [ ] Document change\n');
   });
 });

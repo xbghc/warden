@@ -1,40 +1,41 @@
 import { randomUUID } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
-import { readdir, readFile, rm, stat } from 'node:fs/promises';
-import path from 'node:path';
+import { readFile, stat } from 'node:fs/promises';
 import readline from 'node:readline';
 import Anthropic from '@anthropic-ai/sdk';
 import {
   AcpReadinessCheck,
-  AcpSession,
-  ApiSession,
-  EDIT_INSTRUCTIONS,
-  EditSession,
-  EditToolServer,
-  PLAN_INSTRUCTIONS,
+  DataDirectoryWatcher,
   PlanStore,
   ReviewFileWatcher,
+  RunStore,
   TaskStore,
+  acceptPersistedCandidate,
   acpErrorMessage,
+  branchMismatchMessage,
   checkedOut,
-  composeSlotPrompt,
+  commentOnPersistedCandidate,
   dataDirectory,
+  editsFilePath,
+  executeCandidateTurn,
   extractCommentSnippet,
-  fileEditStore,
-  formatReviewComments,
+  flushPersistedQueuedComments,
   previewEdits,
   previewEditsSettled,
   previewSignature,
   readEditList,
   readPlanFileContent,
-  resolveAcpBinding,
+  rejectPersistedCandidate,
+  removePersistedQueuedComment,
+  removeTaskArtifacts,
   resolveInRoot,
   resolveMultiRunLabels,
-  validateAcpBinding,
+  startStaleRevisionIfReview,
+  stopPersistedTask,
 } from '@warden/engine';
-import type { AcpProfile, EditSubmission, EditVerdict, ReviewCommentInput } from '@warden/engine';
-import { DiagnosticLog, findTodos, formatPlanLabel, formatPlanStepPrompt, isPlanPath, parsePlanDocument } from '@warden/shared';
-import type { AcpBinding, Task } from '@warden/shared';
+import type { AcpProfile, AcpSession, ApiSession, PersistedCandidateState, PersistedTaskRun, ReviewCommentInput } from '@warden/engine';
+import { DiagnosticLog, findTodos, formatPlanLabel, formatPlanStepPrompt, isPlanPath, normalizePlanStepKey, parsePlanDocument } from '@warden/shared';
+import type { Task } from '@warden/shared';
 import type { ParsedCliArgs } from './args.js';
 import { loadCliConfig, resolveAcpProfile, type CliConfig, type LoadCliConfigOptions } from './config.js';
 import { formatUnifiedDiff } from './diff.js';
@@ -117,42 +118,14 @@ export interface RpcWorkbenchSnapshot {
   tasks: RpcTaskCard[];
 }
 
-type AcceptOutcome = { applied: true; files: string[] } | { applied: false; stale: Array<{ id: number; reason: string }> };
-
-interface RpcCandidateRun {
-  runId: string;
-  label: string;
-  agentLabel: string;
-  promptNote?: string;
-  fullPrompt: string;
-  target: { kind: 'acp'; profile: AcpProfile } | { kind: 'anthropic'; model: string };
-  binding: AcpBinding;
-  editsFile: string;
-  edits: EditSession;
-  tools?: EditToolServer;
-  session?: AcpSession | ApiSession;
-  review?: {
-    submission: EditSubmission;
-    decide: (verdict: EditVerdict) => void;
-  };
-  acceptResolver?: (outcome: AcceptOutcome) => void;
-  queuedComments: ReviewCommentInput[];
-  runningPromise?: Promise<void>;
-  active: boolean;
-  stopped: boolean;
-  outcome?: 'stopped' | 'rejected' | 'unsubmitted' | 'failed';
-  error?: string;
-}
-
-interface RpcTaskGroup {
+interface LocalRpcTurn {
   taskId: string;
-  binding: AcpBinding;
-  multi: boolean;
-  runs: Map<string, RpcCandidateRun>;
-  acceptedRunId?: string;
-  namedByRunId?: string;
-  userRenamed?: boolean;
-  titleQueue: Promise<void>;
+  runId: string;
+  token: string;
+  abort: AbortController;
+  stopping: boolean;
+  session?: AcpSession | ApiSession;
+  promise: Promise<unknown>;
 }
 
 interface JsonRpcRequest {
@@ -177,40 +150,28 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     }
   });
 
-  const store = new TaskStore(args.cwd, dataDirectory(args.cwd, io.env ?? process.env), log);
-  const plans = new PlanStore(args.cwd, store.directory, log);
+  const dir = dataDirectory(args.cwd, io.env ?? process.env);
+  const store = new TaskStore(args.cwd, dir, log);
+  const runs = new RunStore(args.cwd, dir, log);
+  const plans = new PlanStore(args.cwd, dir, log);
   let config: CliConfig = await loadCliConfig(configOpts);
   let multiRunPreference = Boolean(args.multi && config.multiRunAgents.length > 0);
   let branch: string | null = (await checkedOut(args.cwd)).branch;
   let headWatcher: { directory: string; watcher: FSWatcher } | undefined;
   let closed = false;
 
-  const groups = new Map<string, RpcTaskGroup>();
-  const deleting = new Set<string>();
+  const localTurns = new Map<string, LocalRpcTurn>();
+  const turnKey = (taskId: string, runId: string) => `${taskId}:${runId}`;
+  const isLocallyActive = (taskId: string) => (runId: string, token?: string) => {
+    const local = localTurns.get(turnKey(taskId, runId));
+    return Boolean(local && (!token || local.token === token));
+  };
+
   const rpcPreviewSignatures = new Map<string, string>();
   let reconcilingDisk = false;
   let reconcileDiskQueued = false;
   let triggerDiskReconcile = () => {};
   const reviewWatcher = new ReviewFileWatcher(() => triggerDiskReconcile());
-
-  const syncRpcReviewWatcher = async () => {
-    if (closed) return;
-    const paths = new Set<string>();
-    const planFiles = new Set<string>();
-    const { tasks } = await store.load().catch(() => ({ tasks: [] as Task[] }));
-    const tasksById = new Map(tasks.map((task) => [task.id, task]));
-    for (const group of groups.values()) {
-      const task = tasksById.get(group.taskId);
-      for (const run of group.runs.values()) {
-        if (!run.review) continue;
-        for (const record of run.review.submission.records) {
-          paths.add(record.path);
-          if (isPlanPath(record.path)) planFiles.add(plans.filePath(task ? task.branch : branch));
-        }
-      }
-    }
-    await reviewWatcher.sync(args.cwd, paths, { planFiles });
-  };
 
   const sendJson = (payload: Record<string, unknown>) => {
     if (closed) return;
@@ -221,6 +182,110 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
   let broadcasting = false;
   let broadcastQueued = false;
   let stateVersion = 0;
+
+  const scheduleBroadcast = (bumpVersion = true) => {
+    if (bumpVersion) stateVersion++;
+    if (closed) return;
+    if (broadcasting) {
+      broadcastQueued = true;
+      return;
+    }
+    if (broadcastTimer) return;
+    broadcastTimer = setTimeout(() => {
+      broadcastTimer = undefined;
+      void emitStateNow();
+    }, 15);
+  };
+
+  const dataWatcher = new DataDirectoryWatcher(dir, () => {
+    void syncRpcReviewWatcher();
+    reviewWatcher.poke();
+    scheduleBroadcast();
+  });
+  await dataWatcher.start();
+
+  const startLocalTurn = (taskId: string, runId: string, token: string) => {
+    if (closed) return;
+    const abort = new AbortController();
+    const key = turnKey(taskId, runId);
+    const entry: LocalRpcTurn = {
+      taskId,
+      runId,
+      token,
+      abort,
+      stopping: false,
+      promise: Promise.resolve(),
+    };
+    entry.promise = executeCandidateTurn({
+      folder: args.cwd,
+      taskId,
+      runId,
+      token,
+      tasks: store,
+      runs,
+      plans,
+      resolveProfile: (profileId) => resolveAcpProfile(config, profileId ?? args.profileId),
+      allowedTools: () => config.allowedTools,
+      client: io.client ?? (() => new Anthropic()),
+      signal: abort.signal,
+      log,
+      onChanged: () => scheduleBroadcast(),
+      onSessionChange: (session) => {
+        entry.session = session;
+        scheduleBroadcast();
+      },
+      onSubmissionReady: () => {
+        void syncRpcReviewWatcher();
+        reviewWatcher.poke();
+        scheduleBroadcast();
+      },
+    }).finally(() => {
+      if (localTurns.get(key) === entry) localTurns.delete(key);
+      void syncRpcReviewWatcher();
+      scheduleBroadcast();
+    });
+    localTurns.set(key, entry);
+    scheduleBroadcast();
+  };
+
+  const abortLocalTurns = async (taskId: string, runId?: string) => {
+    const matching = [...localTurns.values()].filter((item) => item.taskId === taskId && (!runId || item.runId === runId));
+    for (const item of matching) {
+      item.stopping = true;
+      item.abort.abort();
+    }
+    if (matching.length > 0) scheduleBroadcast();
+    await Promise.allSettled(matching.map((item) => item.promise));
+  };
+
+  const flushQueuedForTask = async (taskId: string) => {
+    const flushed = await flushPersistedQueuedComments(runs, taskId, false);
+    for (const item of flushed) {
+      startLocalTurn(taskId, item.runId, item.token);
+    }
+  };
+
+  const syncRpcReviewWatcher = async () => {
+    if (closed) return;
+    const paths = new Set<string>();
+    const planFiles = new Set<string>();
+    const { tasks } = await store.load().catch(() => ({ tasks: [] as Task[] }));
+    for (const task of tasks) {
+      if (task.status !== 'open' || !onBranch(task, branch)) continue;
+      const run = await runs.load(task.id).catch(() => undefined);
+      if (!run) continue;
+      for (const cand of run.candidates) {
+        if (cand.phase !== 'review') continue;
+        const list = await readEditList(editsFilePath(dir, task.id, run.multi, cand.runId)).catch(() => undefined);
+        if (!list) continue;
+        for (const record of list.records) {
+          paths.add(record.path);
+          if (isPlanPath(record.path)) planFiles.add(plans.filePath(task.branch));
+        }
+      }
+    }
+    await reviewWatcher.sync(args.cwd, paths, { planFiles });
+  };
 
   const emitStateNow = async () => {
     if (closed) return;
@@ -248,22 +313,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     }
   };
 
-  const scheduleBroadcast = (bumpVersion = true) => {
-    if (bumpVersion) stateVersion++;
-    if (closed) return;
-    if (broadcasting) {
-      broadcastQueued = true;
-      return;
-    }
-    if (broadcastTimer) return;
-    broadcastTimer = setTimeout(() => {
-      broadcastTimer = undefined;
-      void emitStateNow();
-    }, 15);
-  };
-
   const readinessCheck = new AcpReadinessCheck(() => scheduleBroadcast(), undefined, undefined, log);
-
   const effectiveChannel = () => args.channel ?? config.channel;
   const effectiveModel = () => args.model ?? config.anthropicModel;
 
@@ -294,8 +344,11 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     if (changed) {
       const { tasks } = await store.load().catch(() => ({ tasks: [] as Task[] }));
       for (const task of tasks) {
-        if (onBranch(task, branch)) flushQueuedForTask(task.id);
+        if (task.status === 'open' && onBranch(task, branch)) {
+          await flushQueuedForTask(task.id);
+        }
       }
+      await syncRpcReviewWatcher();
       reviewWatcher.poke();
     }
   };
@@ -311,42 +364,31 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     void readinessCheck.check(profile, args.cwd).catch(() => undefined);
   };
 
-  const taskBlockedReason = (task: Task | undefined): string | undefined => {
-    if (!task) return 'Task was not found.';
-    if (!onBranch(task, branch)) {
-      return `Check out ${task.branch} to continue this task, or move the task to the current branch.`;
-    }
-    return undefined;
-  };
-
-  const flushQueuedForTask = (taskId: string) => {
-    const group = groups.get(taskId);
-    if (!group) return;
-    for (const run of group.runs.values()) {
-      if (run.review && run.queuedComments.length > 0) {
-        const batch = run.queuedComments.splice(0);
-        run.review.decide({ decision: 'reject', comment: formatReviewComments(batch) });
+  const candidateStatus = (
+    taskId: string,
+    cand: PersistedCandidateState,
+  ): { status: Exclude<RpcCardStatus, 'applied'>; statusLabel: string; canStop: boolean } => {
+    if (cand.phase === 'review') return { status: 'review', statusLabel: 'Ready for Review', canStop: false };
+    if (cand.phase === 'running') {
+      const local = localTurns.get(turnKey(taskId, cand.runId));
+      const sessionStatus = local?.session?.currentStatus();
+      if (local?.stopping || sessionStatus === 'cancelling') {
+        return { status: 'stopping', statusLabel: 'Stopping…', canStop: false };
       }
-    }
-  };
-
-  const candidateStatus = (run: RpcCandidateRun): { status: Exclude<RpcCardStatus, 'applied'>; statusLabel: string } => {
-    if (run.review) return { status: 'review', statusLabel: 'Ready for Review' };
-    if (run.active) {
-      const sessionStatus = run.session?.currentStatus() ?? 'connecting';
-      if (run.stopped || sessionStatus === 'cancelling') return { status: 'stopping', statusLabel: 'Stopping…' };
-      const base = sessionStatus === 'connecting' || sessionStatus === 'disconnected' ? 'Connecting…' : 'Reading files & proposing edits…';
-      const queued = run.queuedComments.length;
+      const base =
+        local && (sessionStatus === 'connecting' || sessionStatus === 'disconnected' || !local.session) ? 'Connecting…' : 'Reading files & proposing edits…';
+      const queued = cand.queuedComments.length;
       return {
         status: 'running',
         statusLabel: queued > 0 ? `${base} · ${queued} queued ${queued === 1 ? 'comment' : 'comments'}` : base,
+        canStop: true,
       };
     }
-    if (run.outcome === 'failed') return { status: 'failed', statusLabel: 'Failed' };
-    if (run.outcome === 'unsubmitted') return { status: 'no_submission', statusLabel: 'No Submission' };
-    if (run.outcome === 'rejected') return { status: 'rejected', statusLabel: 'Rejected' };
-    if (run.outcome === 'stopped') return { status: 'stopped', statusLabel: 'Stopped' };
-    return { status: 'idle', statusLabel: 'Inactive' };
+    if (cand.phase === 'failed') return { status: 'failed', statusLabel: 'Failed', canStop: false };
+    if (cand.phase === 'no_submission') return { status: 'no_submission', statusLabel: 'No Submission', canStop: false };
+    if (cand.phase === 'rejected') return { status: 'rejected', statusLabel: 'Rejected', canStop: false };
+    if (cand.phase === 'stopped') return { status: 'stopped', statusLabel: 'Stopped', canStop: false };
+    return { status: 'idle', statusLabel: 'Inactive', canStop: false };
   };
 
   const previewEditFile = async (
@@ -424,9 +466,9 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           };
         }
 
-        const group = groups.get(task.id);
-        if (!group) {
-          const fallbackFile = path.join(store.directory, 'edits', `${task.id}.json`);
+        const run: PersistedTaskRun | undefined = await runs.loadReconciled(task.id, isLocallyActive(task.id)).catch(() => undefined);
+        if (!run) {
+          const fallbackFile = editsFilePath(dir, task.id, false, 'run-1');
           const fallbackPreview = await previewEditFile(fallbackFile, task.branch);
           return {
             id: task.id,
@@ -448,32 +490,36 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         }
 
         const candidateCards: RpcCandidateSnapshot[] = await Promise.all(
-          [...group.runs.values()].map(async (run): Promise<RpcCandidateSnapshot> => {
-            const { status, statusLabel } = candidateStatus(run);
-            const preview = run.review ? await previewEditFile(run.editsFile, task.branch, run.review.submission.id) : { files: [], notices: [] };
+          run.candidates.map(async (cand): Promise<RpcCandidateSnapshot> => {
+            const { status, statusLabel, canStop } = candidateStatus(task.id, cand);
+            const editsFile = editsFilePath(dir, task.id, run.multi, cand.runId);
+            const preview =
+              cand.phase === 'review' || (cand.phase === 'running' && Boolean(cand.previousSummary))
+                ? await previewEditFile(editsFile, task.branch, cand.phase === 'review' ? cand.submission?.id : undefined)
+                : { files: [], notices: [] };
             const summary =
               status === 'review'
-                ? run.review?.submission.summary
+                ? cand.submission?.summary
                 : status === 'failed' || status === 'no_submission'
-                  ? run.error
+                  ? cand.detail
                   : status === 'rejected'
                     ? 'Result discarded.'
                     : status === 'stopped'
                       ? 'Stopped before submitting edits.'
                       : undefined;
             return {
-              runId: run.runId,
-              label: run.label,
-              agentLabel: run.agentLabel,
-              ...(run.promptNote ? { promptNote: run.promptNote } : {}),
+              runId: cand.runId,
+              label: cand.label,
+              agentLabel: cand.agentLabel,
+              ...(cand.promptNote ? { promptNote: cand.promptNote } : {}),
               status,
               statusLabel,
               ...(summary ? { summary } : {}),
               notices: preview.notices,
               files: preview.files,
-              canStop: run.active && !run.stopped && !run.review && run.session?.currentStatus() !== 'cancelling',
-              queuedComments: run.queuedComments.length,
-              queuedCommentItems: run.queuedComments.map((item) => ({
+              canStop,
+              queuedComments: cand.queuedComments.length,
+              queuedCommentItems: cand.queuedComments.map((item) => ({
                 id: item.id,
                 path: item.path,
                 startLine: item.startLine,
@@ -485,7 +531,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           }),
         );
 
-        if (!group.multi) {
+        if (!run.multi) {
           const single = candidateCards[0]!;
           return {
             id: task.id,
@@ -562,6 +608,8 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       }),
     );
 
+    await syncRpcReviewWatcher();
+
     const hereOpen = cards.filter((c) => c.onCurrentBranch && c.taskStatus === 'open');
     const hereReview = hereOpen.filter((c) => c.status === 'review');
     const hereRunning = hereOpen.filter((c) => c.status === 'running' || c.canStop);
@@ -588,343 +636,6 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     };
   };
 
-  const launchTaskGroup = async (task: Task, prompt: string, useMulti: boolean, instructions = EDIT_INSTRUCTIONS) => {
-    const binding = await resolveAcpBinding(store, task.id);
-    const planFile = plans.filePath(task.branch);
-
-    const slotSpecs: Array<{
-      runId: string;
-      label: string;
-      agentLabel: string;
-      promptNote?: string;
-      fullPrompt: string;
-      target: RpcCandidateRun['target'];
-    }> = [];
-
-    if (useMulti) {
-      if (config.multiRunAgents.length === 0) {
-        throw new Error(`No Multi-Run agents are configured in ${config.source}.`);
-      }
-      const labels = resolveMultiRunLabels(config.multiRunAgents);
-      config.multiRunAgents.forEach((slot, index) => {
-        const runId = `run-${index + 1}`;
-        const label = labels[index]!;
-        const fullPrompt = composeSlotPrompt(prompt, slot.prompt);
-        if (slot.agent === 'anthropic') {
-          const slotModel = slot.model ?? effectiveModel();
-          slotSpecs.push({
-            runId,
-            label,
-            agentLabel: `Anthropic · ${slotModel}`,
-            ...(slot.prompt ? { promptNote: slot.prompt } : {}),
-            fullPrompt,
-            target: { kind: 'anthropic', model: slotModel },
-          });
-        } else {
-          const profile = resolveAcpProfile(config, slot.agent);
-          slotSpecs.push({
-            runId,
-            label,
-            agentLabel: profile.label,
-            ...(slot.prompt ? { promptNote: slot.prompt } : {}),
-            fullPrompt,
-            target: { kind: 'acp', profile },
-          });
-        }
-      });
-    } else if (effectiveChannel() === 'anthropic') {
-      const m = effectiveModel();
-      slotSpecs.push({
-        runId: 'run-1',
-        label: '#1',
-        agentLabel: `Anthropic · ${m}`,
-        fullPrompt: prompt,
-        target: { kind: 'anthropic', model: m },
-      });
-    } else {
-      const profile = resolveAcpProfile(config, args.profileId);
-      slotSpecs.push({
-        runId: 'run-1',
-        label: profile.label,
-        agentLabel: profile.label,
-        fullPrompt: prompt,
-        target: { kind: 'acp', profile },
-      });
-    }
-
-    const group: RpcTaskGroup = {
-      taskId: task.id,
-      binding,
-      multi: useMulti,
-      runs: new Map(),
-      titleQueue: Promise.resolve(),
-    };
-    groups.set(task.id, group);
-
-    const applyRpcTitle = (runId: string, newTitle: string, fromSessionInfo = false) => {
-      if (closed || deleting.has(task.id) || group.userRenamed) return;
-      if (fromSessionInfo && group.namedByRunId) return;
-      if (group.namedByRunId && group.namedByRunId !== runId) return;
-      group.namedByRunId = runId;
-      group.titleQueue = group.titleQueue
-        .then(async () => {
-          if (closed || deleting.has(task.id) || group.userRenamed) return;
-          const renamed = await store.rename(task.id, newTitle);
-          group.binding = { ...group.binding, title: renamed.title };
-          for (const run of group.runs.values()) {
-            run.binding = group.binding;
-            run.session?.retitle(renamed.title);
-          }
-          scheduleBroadcast();
-        })
-        .catch(() => undefined);
-      return group.titleQueue;
-    };
-
-    for (const spec of slotSpecs) {
-      const editsFile =
-        !useMulti && spec.runId === 'run-1'
-          ? path.join(store.directory, 'edits', `${task.id}.json`)
-          : path.join(store.directory, 'edits', `${task.id}.${spec.runId}.json`);
-
-      const candidate = {
-        runId: spec.runId,
-        label: spec.label,
-        agentLabel: spec.agentLabel,
-        ...(spec.promptNote ? { promptNote: spec.promptNote } : {}),
-        fullPrompt: spec.fullPrompt,
-        target: spec.target,
-        binding,
-        editsFile,
-        queuedComments: [],
-        active: true,
-        stopped: false,
-      } as unknown as RpcCandidateRun;
-
-      candidate.edits = new EditSession({
-        root: args.cwd,
-        planFile,
-        store: fileEditStore(editsFile),
-        log,
-        titled: (newTitle) => applyRpcTitle(spec.runId, newTitle),
-        review: (submission, signal) =>
-          new Promise<EditVerdict>((resolve, reject) => {
-            if (signal.aborted || closed || group.acceptedRunId) {
-              reject(new Error('The agent stopped waiting.'));
-              return;
-            }
-            if (candidate.queuedComments.length > 0 && onBranch(task, branch)) {
-              const batch = candidate.queuedComments.splice(0);
-              scheduleBroadcast();
-              resolve({ decision: 'reject', comment: formatReviewComments(batch) });
-              return;
-            }
-            const clearReview = () => {
-              if (candidate.review?.submission !== submission) return false;
-              candidate.review = undefined;
-              void syncRpcReviewWatcher();
-              scheduleBroadcast();
-              return true;
-            };
-            candidate.review = {
-              submission,
-              decide: (verdict) => {
-                if (!clearReview()) return;
-                if ((verdict.decision === 'reject' || verdict.decision === 'stale') && candidate.queuedComments.length > 0) {
-                  const batch = candidate.queuedComments.splice(0);
-                  if (verdict.decision === 'reject') {
-                    const merged = [formatReviewComments(batch), verdict.comment.trim()].filter(Boolean).join('\n\n');
-                    resolve({ decision: 'reject', comment: merged });
-                  } else {
-                    const merged = [formatReviewComments(batch), verdict.comment?.trim() ?? ''].filter(Boolean).join('\n\n');
-                    resolve({ decision: 'stale', failures: verdict.failures, ...(merged ? { comment: merged } : {}) });
-                  }
-                  return;
-                }
-                resolve(verdict);
-              },
-            };
-            signal.addEventListener('abort', () => clearReview() && reject(new Error('The agent stopped waiting.')), { once: true });
-            void syncRpcReviewWatcher();
-            reviewWatcher.poke();
-            scheduleBroadcast();
-          }),
-        applied: (submission) => {
-          group.acceptedRunId = candidate.runId;
-          const writtenFiles = [...new Set(submission.records.map((record) => record.path))];
-          const resolver = candidate.acceptResolver;
-          candidate.acceptResolver = undefined;
-          for (const sibling of group.runs.values()) {
-            if (sibling.runId === candidate.runId) continue;
-            sibling.stopped = true;
-            sibling.outcome = 'stopped';
-            sibling.error = undefined;
-            sibling.queuedComments.length = 0;
-            if (sibling.active) void sibling.session?.disconnect().catch(() => undefined);
-            void rm(sibling.editsFile, { force: true }).catch(() => undefined);
-          }
-          void rm(candidate.editsFile, { force: true }).catch(() => undefined);
-          if (broadcastTimer) {
-            clearTimeout(broadcastTimer);
-            broadcastTimer = undefined;
-          }
-          void store
-            .markApplied(task.id)
-            .catch(() => undefined)
-            .then(() => {
-              resolver?.({ applied: true, files: writtenFiles });
-              void syncRpcReviewWatcher();
-              reviewWatcher.poke();
-              scheduleBroadcast();
-            });
-        },
-        stale: (failures) => {
-          const resolver = candidate.acceptResolver;
-          candidate.acceptResolver = undefined;
-          resolver?.({ applied: false, stale: [...failures] });
-          scheduleBroadcast();
-        },
-      });
-
-      group.runs.set(spec.runId, candidate);
-    }
-
-    const validate = async () => {
-      if (closed || deleting.has(task.id) || group.acceptedRunId) throw new Error('Task stopped.');
-      const latest = (await store.load()).tasks.find((row) => row.id === task.id);
-      const nowBranch = (await checkedOut(args.cwd)).branch;
-      if (latest && !onBranch(latest, nowBranch)) {
-        throw new Error(`Check out ${latest.branch} to continue this task, or move the task to the current branch.`);
-      }
-      await validateAcpBinding(store, group.binding);
-    };
-
-    for (const candidate of group.runs.values()) {
-      const p = (async () => {
-        try {
-          if (closed || deleting.has(task.id) || candidate.stopped || group.acceptedRunId) {
-            candidate.outcome = 'stopped';
-            return;
-          }
-          if (candidate.target.kind === 'anthropic') {
-            const apiSession = new ApiSession({
-              binding: group.binding,
-              model: candidate.target.model,
-              edits: candidate.edits,
-              instructions,
-              client: io.client ?? (() => new Anthropic()),
-              validate,
-              changed: () => scheduleBroadcast(),
-              log,
-            });
-            candidate.session = apiSession;
-            await apiSession.connect();
-            if (!candidate.stopped && !closed && !group.acceptedRunId) {
-              await apiSession.send(candidate.fullPrompt);
-            }
-          } else {
-            const tools = await EditToolServer.start(candidate.edits, log);
-            candidate.tools = tools;
-            const acpSession = new AcpSession({
-              binding: group.binding,
-              validate,
-              tools: {
-                instructions,
-                mcpServers: [tools.descriptor()],
-                turnStarted: () => candidate.edits.turnStarted(),
-              },
-              allowedTools: () => config.allowedTools,
-              changed: () => scheduleBroadcast(),
-              sessionTitle: (newTitle) => void applyRpcTitle(candidate.runId, newTitle, true),
-              log,
-            });
-            candidate.session = acpSession;
-            await acpSession.connect(candidate.target.profile);
-            if (!candidate.stopped && !closed && !group.acceptedRunId) {
-              await acpSession.send(candidate.fullPrompt);
-            }
-          }
-
-          if (candidate.stopped || deleting.has(task.id) || closed || (group.acceptedRunId && group.acceptedRunId !== candidate.runId)) {
-            candidate.outcome = candidate.outcome ?? 'stopped';
-          } else if (!candidate.edits.snapshot().finished) {
-            candidate.outcome = 'unsubmitted';
-            const reply = candidate.session?.lastReply().trim() ?? '';
-            candidate.error = reply ? `The agent finished without submitting edits: ${reply.slice(0, 600)}` : 'The agent finished without submitting edits.';
-          }
-        } catch (error) {
-          if (!candidate.stopped && !deleting.has(task.id) && !closed && !group.acceptedRunId) {
-            candidate.outcome = 'failed';
-            candidate.error = candidate.session?.lastError() ?? acpErrorMessage(error);
-          } else {
-            candidate.outcome = candidate.outcome ?? 'stopped';
-            candidate.error = undefined;
-          }
-        } finally {
-          candidate.queuedComments.length = 0;
-          if (candidate.acceptResolver) {
-            const resolver = candidate.acceptResolver;
-            candidate.acceptResolver = undefined;
-            resolver({ applied: false, stale: [{ id: 0, reason: 'The candidate session ended before edits were applied' }] });
-          }
-          candidate.active = false;
-          await candidate.session?.close().catch(() => undefined);
-          await candidate.tools?.close().catch(() => undefined);
-          scheduleBroadcast();
-        }
-      })();
-      candidate.runningPromise = p;
-    }
-
-    scheduleBroadcast();
-  };
-
-  const resolveWaitingCandidate = (taskId: string, runId?: string): RpcCandidateRun => {
-    const group = groups.get(taskId);
-    if (!group) throw new Error('No active session exists for this task.');
-    if (runId) {
-      const target = group.runs.get(runId);
-      if (!target?.review) throw new Error('No submitted edits are waiting for a decision on this candidate.');
-      return target;
-    }
-    for (const run of group.runs.values()) {
-      if (run.review) return run;
-    }
-    throw new Error('No submitted edits are waiting for a decision.');
-  };
-
-  const deleteTaskInternal = async (taskId: string) => {
-    deleting.add(taskId);
-    try {
-      const group = groups.get(taskId);
-      if (group) {
-        for (const run of group.runs.values()) run.stopped = true;
-        await Promise.allSettled([...group.runs.values()].map((run) => run.session?.disconnect()));
-        await Promise.allSettled([...group.runs.values()].map((run) => run.runningPromise?.catch(() => undefined)));
-        await Promise.allSettled(
-          [...group.runs.values()].map(async (run) => {
-            run.queuedComments.length = 0;
-            await run.session?.close().catch(() => undefined);
-            await run.tools?.close().catch(() => undefined);
-            await rm(run.editsFile, { force: true }).catch(() => undefined);
-          }),
-        );
-        groups.delete(taskId);
-      }
-      const editsDir = path.join(store.directory, 'edits');
-      const entries = await readdir(editsDir).catch(() => [] as string[]);
-      await Promise.all(
-        entries
-          .filter((name) => name === `${taskId}.json` || (name.startsWith(`${taskId}.run-`) && name.endsWith('.json')))
-          .map((name) => rm(path.join(editsDir, name), { force: true })),
-      );
-      await store.remove(taskId);
-      scheduleBroadcast();
-    } finally {
-      deleting.delete(taskId);
-    }
-  };
-
   triggerDiskReconcile = () => {
     void (async () => {
       if (closed) return;
@@ -937,11 +648,18 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         await observeBranch();
         const activeBranch = branch;
         const { tasks } = await store.load().catch(() => ({ tasks: [] as Task[] }));
-        const tasksById = new Map(tasks.map((task) => [task.id, task]));
         const liveIds = new Set<string>();
-        for (const group of groups.values()) {
-          for (const run of group.runs.values()) {
-            if (run.review) liveIds.add(run.review.submission.id);
+        const activePairs: Array<{ task: Task; run: PersistedTaskRun; cand: PersistedCandidateState }> = [];
+
+        for (const task of tasks) {
+          if (task.status !== 'open' || !onBranch(task, activeBranch)) continue;
+          const run = await runs.load(task.id).catch(() => undefined);
+          if (!run) continue;
+          for (const cand of run.candidates) {
+            if (cand.phase === 'review' && cand.submission) {
+              liveIds.add(cand.submission.id);
+              activePairs.push({ task, run, cand });
+            }
           }
         }
         for (const subId of rpcPreviewSignatures.keys()) {
@@ -950,44 +668,47 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         await syncRpcReviewWatcher();
 
         let shouldBroadcast = false;
-        for (const group of groups.values()) {
-          if (closed || deleting.has(group.taskId) || group.acceptedRunId) continue;
-          const task = tasksById.get(group.taskId);
-          if (task?.status !== 'open' || !onBranch(task, activeBranch)) continue;
+        for (const { task, run, cand } of activePairs) {
+          if (closed || !cand.submission) continue;
+          const subId = cand.submission.id;
+          const editsFile = editsFilePath(dir, task.id, run.multi, cand.runId);
+          const list = await readEditList(editsFile).catch(() => undefined);
+          if (!list || list.records.length === 0) continue;
+          const preview = await previewEditsSettled(args.cwd, list, 60, { planFile: plans.filePath(task.branch) });
 
-          for (const run of group.runs.values()) {
-            if (!run.review || closed) continue;
-            const subId = run.review.submission.id;
-            const list = await readEditList(run.editsFile).catch(() => undefined);
-            if (!list || list.records.length === 0) continue;
-            const preview = await previewEditsSettled(args.cwd, list, 60, { planFile: plans.filePath(task.branch) });
+          const headAfter = await checkedOut(args.cwd);
+          if (headAfter.branch !== activeBranch || !onBranch(task, headAfter.branch)) {
+            await observeBranch();
+            continue;
+          }
 
-            const headAfter = await checkedOut(args.cwd);
-            if (headAfter.branch !== activeBranch || !onBranch(task, headAfter.branch)) {
-              await observeBranch();
-              continue;
-            }
-            if (!run.review || run.review.submission.id !== subId) continue;
-
-            if (preview.failures.length > 0) {
-              rpcPreviewSignatures.delete(subId);
+          if (preview.failures.length > 0) {
+            rpcPreviewSignatures.delete(subId);
+            const started = await startStaleRevisionIfReview({
+              runs,
+              taskId: task.id,
+              runId: cand.runId,
+              expectedSubmissionId: subId,
+              failures: preview.failures,
+            });
+            if (started.started) {
               log.write('info', 'rpc.review.auto_repropose.conflict', {
                 task: task.id,
-                run: run.runId,
+                run: cand.runId,
                 submission: subId,
                 failed: preview.failures.map((row) => row.id).join(','),
               });
-              run.review.decide({ decision: 'stale', failures: preview.failures });
+              startLocalTurn(task.id, cand.runId, started.token);
               shouldBroadcast = true;
-              continue;
             }
+            continue;
+          }
 
-            const sig = previewSignature(preview);
-            const prevSig = rpcPreviewSignatures.get(subId);
-            rpcPreviewSignatures.set(subId, sig);
-            if (prevSig !== undefined && prevSig !== sig) {
-              shouldBroadcast = true;
-            }
+          const sig = previewSignature(preview);
+          const prevSig = rpcPreviewSignatures.get(subId);
+          rpcPreviewSignatures.set(subId, sig);
+          if (prevSig !== undefined && prevSig !== sig) {
+            shouldBroadcast = true;
           }
         }
         if (shouldBroadcast && !closed) scheduleBroadcast();
@@ -1006,21 +727,15 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
   const shutdownAll = async () => {
     if (closed) return;
     closed = true;
+    dataWatcher.close();
     reviewWatcher.close();
     if (broadcastTimer) clearTimeout(broadcastTimer);
     headWatcher?.watcher.close();
     headWatcher = undefined;
     await readinessCheck.close().catch(() => undefined);
-    await Promise.allSettled(
-      [...groups.values()].flatMap((group) =>
-        [...group.runs.values()].map(async (run) => {
-          run.stopped = true;
-          await run.session?.close().catch(() => undefined);
-          await run.tools?.close().catch(() => undefined);
-          await run.runningPromise?.catch(() => undefined);
-        }),
-      ),
-    );
+    const active = [...localTurns.values()];
+    for (const item of active) item.abort.abort();
+    await Promise.allSettled(active.map((item) => item.promise));
   };
 
   const handleMethod = async (method: string, rawParams: unknown): Promise<unknown> => {
@@ -1077,30 +792,102 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         if (useMulti && config.multiRunAgents.length === 0) {
           throw new Error(`No Multi-Run agents are configured in ${config.source}.`);
         }
-        // Validate profile resolution upfront before persisting a task record.
+
+        const nowIso = new Date().toISOString();
+        let candidates: PersistedCandidateState[];
+        let taskAgent: Task['agent'];
+
         if (useMulti) {
-          for (const slot of config.multiRunAgents) {
-            if (slot.agent !== 'anthropic') resolveAcpProfile(config, slot.agent);
-          }
-        } else if (effectiveChannel() === 'acp') {
-          resolveAcpProfile(config, args.profileId);
+          const labels = resolveMultiRunLabels(config.multiRunAgents);
+          candidates = config.multiRunAgents.map((slot, index) => {
+            const runId = `run-${index + 1}`;
+            const label = labels[index]!;
+            const token = randomUUID();
+            if (slot.agent === 'anthropic') {
+              const slotModel = slot.model ?? effectiveModel();
+              return {
+                runId,
+                label,
+                agentLabel: `Anthropic · ${slotModel}`,
+                ...(slot.prompt ? { promptNote: slot.prompt } : {}),
+                target: { kind: 'anthropic', model: slotModel },
+                phase: 'running',
+                updatedAt: nowIso,
+                worker: { pid: process.pid, startedAt: nowIso, token },
+                queuedComments: [],
+              };
+            }
+            const profile = resolveAcpProfile(config, slot.agent);
+            return {
+              runId,
+              label,
+              agentLabel: profile.label,
+              ...(slot.prompt ? { promptNote: slot.prompt } : {}),
+              target: { kind: 'acp', profileId: profile.id },
+              phase: 'running',
+              updatedAt: nowIso,
+              worker: { pid: process.pid, startedAt: nowIso, token },
+              queuedComments: [],
+            };
+          });
+          const allAnthropic = candidates.every((c) => c.target.kind === 'anthropic');
+          taskAgent = allAnthropic ? { kind: 'anthropic', model: (candidates[0]!.target as { kind: 'anthropic'; model: string }).model } : { kind: 'acp' };
+        } else if (effectiveChannel() === 'anthropic') {
+          const m = effectiveModel();
+          const token = randomUUID();
+          taskAgent = { kind: 'anthropic', model: m };
+          candidates = [
+            {
+              runId: 'run-1',
+              label: '#1',
+              agentLabel: `Anthropic · ${m}`,
+              target: { kind: 'anthropic', model: m },
+              phase: 'running',
+              updatedAt: nowIso,
+              worker: { pid: process.pid, startedAt: nowIso, token },
+              queuedComments: [],
+            },
+          ];
+        } else {
+          const profile = resolveAcpProfile(config, args.profileId);
+          const token = randomUUID();
+          taskAgent = { kind: 'acp' };
+          candidates = [
+            {
+              runId: 'run-1',
+              label: profile.label,
+              agentLabel: profile.label,
+              target: { kind: 'acp', profileId: profile.id },
+              phase: 'running',
+              updatedAt: nowIso,
+              worker: { pid: process.pid, startedAt: nowIso, token },
+              queuedComments: [],
+            },
+          ];
         }
 
         const current = await checkedOut(args.cwd);
         branch = current.branch;
-        const allAnthropic = useMulti && config.multiRunAgents.length > 0 && config.multiRunAgents.every((slot) => slot.agent === 'anthropic');
-        const agent = allAnthropic
-          ? { kind: 'anthropic' as const, model: config.multiRunAgents[0]!.model ?? effectiveModel() }
-          : !useMulti && effectiveChannel() === 'anthropic'
-            ? { kind: 'anthropic' as const, model: effectiveModel() }
-            : { kind: 'acp' as const };
         const task = await store.create({
           title: deriveTitle(prompt, explicitTitle),
-          agent,
+          agent: taskAgent,
           branch: current.branch,
         });
         const isPlanTask = params.plan === true;
-        await launchTaskGroup(task, prompt, useMulti, isPlanTask ? PLAN_INSTRUCTIONS : EDIT_INSTRUCTIONS);
+        const stepKey = optStr('stepKey', 1_000);
+        await runs.create({
+          schemaVersion: 1,
+          taskId: task.id,
+          prompt,
+          kind: isPlanTask ? 'plan' : 'task',
+          ...(stepKey ? { stepKey } : {}),
+          multi: useMulti,
+          ...(explicitTitle !== undefined ? { named: true, userRenamed: true } : {}),
+          candidates,
+        });
+        for (const cand of candidates) {
+          startLocalTurn(task.id, cand.runId, cand.worker!.token);
+        }
         return { taskId: task.id, title: task.title, multi: useMulti };
       }
       case 'getPlan': {
@@ -1130,6 +917,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         return handleMethod('createTask', {
           prompt,
           title: deriveTitle(stepText),
+          stepKey: normalizePlanStepKey(stepText),
           ...(typeof params.multi === 'boolean' ? { multi: params.multi } : {}),
         });
       }
@@ -1171,46 +959,41 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         const taskId = str('taskId');
         const runId = optStr('runId', 100);
         await observeBranch();
-        const task = (await store.load()).tasks.find((row) => row.id === taskId);
-        const blocked = taskBlockedReason(task);
-        if (blocked) throw new Error(blocked);
-        const candidate = resolveWaitingCandidate(taskId, runId);
-        const outcome = await new Promise<AcceptOutcome>((resolve) => {
-          candidate.acceptResolver = resolve;
-          candidate.review!.decide({ decision: 'accept' });
+        const outcome = await acceptPersistedCandidate({
+          folder: args.cwd,
+          taskId,
+          runSelector: runId,
+          tasks: store,
+          runs,
+          plans,
+          log,
         });
-        return outcome;
+        if (outcome.applied) {
+          await abortLocalTurns(taskId);
+          void syncRpcReviewWatcher();
+          reviewWatcher.poke();
+          scheduleBroadcast();
+          return { applied: true, files: outcome.files };
+        }
+        startLocalTurn(taskId, outcome.runId, outcome.token);
+        scheduleBroadcast();
+        return { applied: false, stale: outcome.failures };
       }
       case 'rejectEdits': {
         const taskId = str('taskId');
         const runId = optStr('runId', 100);
         await observeBranch();
-        const task = (await store.load()).tasks.find((row) => row.id === taskId);
-        const blocked = taskBlockedReason(task);
-        if (blocked) throw new Error(blocked);
-        const candidate = resolveWaitingCandidate(taskId, runId);
-        const group = groups.get(taskId)!;
-
-        candidate.stopped = true;
-        candidate.outcome = 'rejected';
-        candidate.error = undefined;
-        candidate.review = undefined;
-        candidate.queuedComments.length = 0;
+        const outcome = await rejectPersistedCandidate({
+          folder: args.cwd,
+          taskId,
+          runSelector: runId,
+          tasks: store,
+          runs,
+        });
+        await abortLocalTurns(taskId, outcome.rejectedRunId);
+        void syncRpcReviewWatcher();
         scheduleBroadcast();
-
-        await candidate.session?.disconnect().catch(() => undefined);
-        await candidate.runningPromise?.catch(() => undefined);
-        await candidate.session?.close().catch(() => undefined);
-        await candidate.tools?.close().catch(() => undefined);
-        await rm(candidate.editsFile, { force: true }).catch(() => undefined);
-
-        const hasRemaining = [...group.runs.values()].some((run) => run.runId !== candidate.runId && ((run.active && !run.stopped) || Boolean(run.review)));
-        if (!hasRemaining) {
-          await deleteTaskInternal(taskId);
-          return { ok: true, taskDeleted: true };
-        }
-        scheduleBroadcast();
-        return { ok: true, taskDeleted: false };
+        return { ok: true, taskDeleted: outcome.deleteTask };
       }
       case 'submitComment': {
         const taskId = str('taskId');
@@ -1222,20 +1005,18 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         const endLine = typeof params.endLine === 'number' && Number.isInteger(params.endLine) && params.endLine >= startLine ? params.endLine : startLine;
 
         await observeBranch();
-        const task = (await store.load()).tasks.find((row) => row.id === taskId);
-        const blocked = taskBlockedReason(task);
+        const task = await store.task(taskId);
+        const blocked = branchMismatchMessage(task, branch);
         if (blocked) throw new Error(blocked);
-
-        const group = groups.get(taskId);
-        const candidate = group?.runs.get(runId);
-        if (!candidate?.active || candidate.stopped) {
-          throw new Error('This candidate session is no longer active.');
-        }
+        const run = await runs.loadReconciled(taskId, isLocallyActive(taskId));
+        if (!run) throw new Error('This candidate session is no longer active.');
 
         let sourceText = '';
-        const planFile = plans.filePath(task ? task.branch : branch);
+        const planFile = plans.filePath(task.branch);
+        const editsFile = editsFilePath(dir, taskId, run.multi, runId);
         if (side === 'proposed') {
-          const preview = await previewEdits(args.cwd, candidate.edits.snapshot().list, { planFile }).catch(() => undefined);
+          const list = await readEditList(editsFile).catch(() => undefined);
+          const preview = list ? await previewEdits(args.cwd, list, { planFile }).catch(() => undefined) : undefined;
           sourceText = preview?.files.find((f) => f.path === filePath)?.proposed ?? '';
         } else if (isPlanPath(filePath)) {
           sourceText = (await readPlanFileContent(planFile).catch(() => undefined)) ?? '';
@@ -1253,63 +1034,58 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           body,
         };
 
-        if (candidate.review) {
-          const batch = [...candidate.queuedComments.splice(0), comment];
-          candidate.review.decide({ decision: 'reject', comment: formatReviewComments(batch) });
-          scheduleBroadcast();
+        const outcome = await commentOnPersistedCandidate({
+          folder: args.cwd,
+          taskId,
+          runSelector: runId,
+          comment,
+          tasks: store,
+          runs,
+        });
+        if (outcome.status === 'started') {
+          startLocalTurn(taskId, outcome.runId, outcome.token);
           return { status: 'sent', commentId: comment.id };
         }
-        candidate.queuedComments.push(comment);
         scheduleBroadcast();
-        return { status: 'queued', commentId: comment.id };
+        return { status: 'queued', commentId: outcome.commentId };
       }
       case 'deleteQueuedComment': {
         const taskId = str('taskId');
         const runId = optStr('runId', 100) ?? 'run-1';
         const commentId = str('commentId');
-        const candidate = groups.get(taskId)?.runs.get(runId);
-        if (!candidate) return { removed: false };
-        const idx = candidate.queuedComments.findIndex((item) => item.id === commentId);
-        if (idx < 0) return { removed: false };
-        candidate.queuedComments.splice(idx, 1);
-        scheduleBroadcast();
-        return { removed: true };
+        const removed = await removePersistedQueuedComment(runs, taskId, commentId, runId);
+        if (removed) scheduleBroadcast();
+        return { removed };
       }
       case 'stopTask': {
         const taskId = str('taskId');
         const runId = optStr('runId', 100);
-        const group = groups.get(taskId);
-        if (!group) return { ok: true };
-        const targets = runId ? (group.runs.get(runId) ? [group.runs.get(runId)!] : []) : [...group.runs.values()];
-        for (const target of targets) {
-          if (!target.active && target.outcome) continue;
-          target.stopped = true;
-          target.outcome = 'stopped';
-          target.error = undefined;
-        }
-        scheduleBroadcast();
-        await Promise.allSettled(targets.map((target) => (target.active ? target.session?.disconnect() : Promise.resolve())));
-        await Promise.allSettled(targets.map((target) => target.runningPromise?.catch(() => undefined)));
+        await stopPersistedTask(runs, taskId, runId);
+        await abortLocalTurns(taskId, runId);
         scheduleBroadcast();
         return { ok: true };
       }
       case 'deleteTask': {
         const taskId = str('taskId');
-        await deleteTaskInternal(taskId);
+        await stopPersistedTask(runs, taskId).catch(() => undefined);
+        await abortLocalTurns(taskId);
+        await removeTaskArtifacts(dir, taskId);
+        await store.remove(taskId);
+        void syncRpcReviewWatcher();
+        scheduleBroadcast();
         return { ok: true };
       }
       case 'renameTask': {
         const taskId = str('taskId');
         const title = str('title', 200);
         const renamed = await store.rename(taskId, title);
-        const group = groups.get(taskId);
-        if (group) {
-          group.userRenamed = true;
-          group.binding = { ...group.binding, title: renamed.title };
-          for (const run of group.runs.values()) {
-            run.binding = group.binding;
-            run.session?.retitle(renamed.title);
-          }
+        await runs.changeIfExists(taskId, (run) => {
+          run.userRenamed = true;
+          run.named = true;
+          return { save: true, value: true };
+        });
+        for (const item of localTurns.values()) {
+          if (item.taskId === taskId) item.session?.retitle(renamed.title);
         }
         scheduleBroadcast();
         return { title: renamed.title };
@@ -1336,7 +1112,8 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         const taskId = str('taskId');
         await observeBranch();
         await store.setBranch(taskId, branch);
-        flushQueuedForTask(taskId);
+        await flushQueuedForTask(taskId);
+        await syncRpcReviewWatcher();
         reviewWatcher.poke();
         scheduleBroadcast();
         return { branch };

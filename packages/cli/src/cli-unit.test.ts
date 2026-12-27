@@ -119,23 +119,25 @@ describe('CLI JSONC configuration parser', () => {
 });
 
 describe('CLI argument parser', () => {
-  it('parses subcommands, implicit task prompts and global options', () => {
+  it('parses subcommands, non-interactive review commands, --wait and global options', () => {
     const cwd = path.resolve('/workspace/app');
     expect(parseCliArgs(['Fix the retry loop'], cwd, false)).toEqual({
       cwd,
       multi: false,
+      wait: false,
       json: false,
       color: false,
       command: { kind: 'run', prompt: 'Fix the retry loop' },
     });
 
     expect(
-      parseCliArgs(['run', '-M', '--channel', 'anthropic', '-m', 'claude-sonnet-4-5', '--title', 'Custom title', 'list', 'all', 'routes'], cwd, true),
+      parseCliArgs(['run', '-M', '-w', '--channel', 'anthropic', '-m', 'claude-sonnet-4-5', '--title', 'Custom title', 'list', 'all', 'routes'], cwd, true),
     ).toEqual({
       cwd,
       channel: 'anthropic',
       model: 'claude-sonnet-4-5',
       multi: true,
+      wait: true,
       json: false,
       color: true,
       command: { kind: 'run', prompt: 'list all routes', title: 'Custom title' },
@@ -144,9 +146,43 @@ describe('CLI argument parser', () => {
     expect(parseCliArgs(['-C', 'packages/sub', 'list', '--json', '--no-color'], cwd, true)).toEqual({
       cwd: path.resolve(cwd, 'packages/sub'),
       multi: false,
+      wait: false,
       json: true,
       color: false,
       command: { kind: 'list' },
+    });
+
+    expect(parseCliArgs(['diff', 'a1b2', '--run', 'Minimal'], cwd, false).command).toEqual({
+      kind: 'diff',
+      taskId: 'a1b2',
+      runSelector: 'Minimal',
+    });
+    expect(parseCliArgs(['accept'], cwd, false).command).toEqual({
+      kind: 'accept',
+    });
+    expect(parseCliArgs(['reject', 'a1b2', '--run=2'], cwd, false).command).toEqual({
+      kind: 'reject',
+      taskId: 'a1b2',
+      runSelector: '2',
+    });
+    expect(
+      parseCliArgs(['comment', '--wait', '--run', 'run-1', '--file', 'src/app.ts', '--line', '10-14', '--side', 'current', 'a1b2', 'Use', 'Map'], cwd, false),
+    ).toMatchObject({
+      wait: true,
+      command: {
+        kind: 'comment',
+        taskId: 'a1b2',
+        body: 'Use Map',
+        runSelector: 'run-1',
+        file: 'src/app.ts',
+        startLine: 10,
+        endLine: 14,
+        side: 'current',
+      },
+    });
+    expect(parseCliArgs(['stop', 'a1b2'], cwd, false).command).toEqual({
+      kind: 'stop',
+      taskId: 'a1b2',
     });
 
     expect(parseCliArgs(['todo', 'src/index.ts:18'], cwd, false).command).toEqual({
@@ -182,6 +218,8 @@ describe('CLI argument parser', () => {
     });
     expect(() => parseCliArgs(['--clear', 'run', 'task'], cwd, false)).toThrow(/only valid with "warden plan"/);
     expect(() => parseCliArgs(['--step', '1', 'run', 'task'], cwd, false)).toThrow(/only valid with "warden plan"/);
+    expect(() => parseCliArgs(['--file', 'src/a.ts', 'run', 'task'], cwd, false)).toThrow(/only valid with "warden comment"/);
+    expect(() => parseCliArgs(['comment', '--line', '5', 'a1b2', 'fix'], cwd, false)).toThrow(/require --file/);
     expect(() => parseCliArgs(['plan', '--clear', 'Design rollout'], cwd, false)).toThrow(/Cannot combine --clear/);
     expect(() => parseCliArgs(['plan', '--clear', '--step', '1'], cwd, false)).toThrow(/Cannot combine --clear/);
     expect(() => parseCliArgs(['plan', '--step', '1', 'Design rollout'], cwd, false)).toThrow(/Cannot combine --step/);

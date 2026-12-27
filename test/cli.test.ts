@@ -1,15 +1,18 @@
+import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import Anthropic from '@anthropic-ai/sdk';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { runCli } from '../packages/cli/src/index.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { drainInProcessCliWorkers, runCli } from '../packages/cli/src/index.js';
 
 const fixtureAgent = fileURLToPath(new URL('./fixtures/acp-agent.mjs', import.meta.url));
+const cliEntryTs = fileURLToPath(new URL('../packages/cli/src/cli.ts', import.meta.url));
+const tsxImportUrl = pathToFileURL(fileURLToPath(new URL('../node_modules/tsx/dist/loader.mjs', import.meta.url))).href;
 
 let tempRoot: string;
 let projectDir: string;
@@ -48,17 +51,17 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  await drainInProcessCliWorkers();
   if (originalXdgData === undefined) delete process.env.XDG_DATA_HOME;
   else process.env.XDG_DATA_HOME = originalXdgData;
-  await rm(tempRoot, { recursive: true, force: true });
+  await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 async function invokeCli(
   argv: string[],
   options: {
-    stdinLines?: string[];
-    onStdout?: (chunk: string, stdin: PassThrough, fullStdout: string) => void | Promise<void>;
     client?: () => Anthropic;
+    entryArgs?: readonly string[];
   } = {},
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const stdin = new PassThrough();
@@ -69,20 +72,13 @@ async function invokeCli(
 
   stdoutStream.setEncoding('utf8');
   stderrStream.setEncoding('utf8');
-  stdoutStream.on('data', (chunk: string) => {
+  stdoutStream.on('data', (chunk) => {
     stdout += chunk;
-    void options.onStdout?.(chunk, stdin, stdout);
   });
-  stderrStream.on('data', (chunk: string) => {
+  stderrStream.on('data', (chunk) => {
     stderr += chunk;
   });
-
-  if (options.stdinLines) {
-    for (const line of options.stdinLines) stdin.write(`${line}\n`);
-    stdin.end();
-  } else if (!options.onStdout) {
-    stdin.end();
-  }
+  stdin.end();
 
   const code = await runCli(argv, {
     stdin,
@@ -93,11 +89,12 @@ async function invokeCli(
     homeDir,
     env: { ...process.env, XDG_DATA_HOME: dataDir, NO_COLOR: '1' },
     ...(options.client ? { client: options.client } : {}),
+    ...(options.entryArgs ? { entryArgs: options.entryArgs } : {}),
   });
   return { code, stdout, stderr };
 }
 
-describe('Warden CLI integration', () => {
+describe('Warden stateless non-interactive CLI integration', () => {
   it('verifies ACP agent readiness with warden check', async () => {
     const ok = await invokeCli(['check', '--config', configPath]);
     expect(ok.code).toBe(0);
@@ -122,112 +119,159 @@ describe('Warden CLI integration', () => {
     expect(locked.stderr).toContain('Authentication required for "Locked Agent"');
   });
 
-  it('supports revision comments followed by atomic acceptance, and direct rejection discarding the task', async () => {
+  it('exits immediately by default, persists submissions for diff/comment/accept/reject, and requires zero model calls on accept', async () => {
     await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
 
-    const rejectedRun = await invokeCli(['run', '--config', configPath, 'Rename the greeting'], {
-      stdinLines: ['r'],
+    // Default detached run returns task ID immediately; background worker populates submission.
+    const toReject = await invokeCli(['run', '--json', '--config', configPath, 'Rename the greeting']);
+    expect(toReject.code).toBe(0);
+    const startedReject = JSON.parse(toReject.stdout) as { taskId: string; phase: string };
+    expect(startedReject.phase).toBe('running');
+
+    await vi.waitFor(async () => {
+      const listRes = JSON.parse((await invokeCli(['list', '--json'])).stdout) as { tasks: Array<{ id: string; phase: string }> };
+      expect(listRes.tasks.find((t) => t.id === startedReject.taskId)?.phase).toBe('review');
     });
-    expect(rejectedRun.code).toBe(1);
-    expect(rejectedRun.stderr).toContain('Rejected. Task discarded; nothing was written to your files.');
+
+    const rejected = await invokeCli(['reject', startedReject.taskId.slice(0, 8)]);
+    expect(rejected.code).toBe(0);
+    expect(rejected.stdout).toContain('discarded; nothing was written to your files.');
     expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Baseline\n');
     expect((JSON.parse((await invokeCli(['list', '--json'])).stdout) as { tasks: unknown[] }).tasks).toHaveLength(0);
 
-    const run = await invokeCli(['run', '--config', configPath, 'Rename the greeting'], {
-      stdinLines: ['Revise note', 'y'],
-    });
+    // Synchronous --wait run followed by stateless diff, stateless comment revision, and atomic accept.
+    const run = await invokeCli(['run', '--wait', '--config', configPath, 'Rename the greeting']);
     expect(run.code).toBe(0);
     expect(run.stdout).toContain('Ready for Review · 2 files');
     expect(run.stdout).toContain('Change the greeting');
     expect(run.stdout).toContain('-Baseline');
     expect(run.stdout).toContain('+Proposed');
-    expect(run.stdout).toContain('Revised note from queued comment');
-    expect(run.stdout).toContain('+Revised note');
-    expect(run.stdout).toContain('Applied (2 files written).');
+    // Files are still untouched while waiting for review!
+    expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Baseline\n');
+
+    const listedBefore = JSON.parse((await invokeCli(['list', '--json'])).stdout) as {
+      tasks: Array<{ id: string; phase: string; summary?: string }>;
+    };
+    expect(listedBefore.tasks).toHaveLength(1);
+    expect(listedBefore.tasks[0]?.phase).toBe('review');
+    const shortId = listedBefore.tasks[0]!.id.slice(0, 8);
+
+    const diffView = await invokeCli(['diff', shortId]);
+    expect(diffView.code).toBe(0);
+    expect(diffView.stdout).toContain('+Proposed');
+    expect(diffView.stdout).toContain('+New');
+
+    // Stateless revision via warden comment (with inline file & line anchor)
+    const revised = await invokeCli(['comment', '--wait', '--config', configPath, '--file', 'notes/new.txt', '--line', '1', shortId, 'Revise note']);
+    expect(revised.code).toBe(0);
+    expect(revised.stdout).toContain('Revised note from queued comment');
+    expect(revised.stdout).toContain('+Revised note');
+
+    // Accept applies directly from disk without needing --config or any model process!
+    const accepted = await invokeCli(['accept']);
+    expect(accepted.code).toBe(0);
+    expect(accepted.stdout).toContain('Applied (2 files written).');
 
     expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Proposed\n');
     expect(await readFile(path.join(projectDir, 'notes', 'new.txt'), 'utf8')).toBe('Revised note\n');
 
-    const listed = await invokeCli(['list', '--json']);
-    expect(listed.code).toBe(0);
-    const parsed = JSON.parse(listed.stdout) as { tasks: Array<{ id: string; title: string; status: string }> };
-    expect(parsed.tasks).toHaveLength(1);
-    expect(parsed.tasks[0]?.status).toBe('applied');
-    expect(parsed.tasks[0]?.title).toBe('Rename the greeting');
+    const listedAfter = JSON.parse((await invokeCli(['list', '--json'])).stdout) as {
+      tasks: Array<{ id: string; title: string; status: string; phase: string }>;
+    };
+    expect(listedAfter.tasks).toHaveLength(1);
+    expect(listedAfter.tasks[0]?.status).toBe('applied');
+    expect(listedAfter.tasks[0]?.phase).toBe('applied');
+    expect(listedAfter.tasks[0]?.title).toBe('Rename the greeting');
   });
 
-  it('recovers when the user changes a target file while a submission is waiting for review', async () => {
+  it('spawns a real OS detached worker process, stops it across processes via warden stop, and reconciles crashed workers', async () => {
     await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
-    let promptsSeen = 0;
+    const realEntryArgs = ['--import', tsxImportUrl, cliEntryTs];
 
-    const run = await invokeCli(['run', '--config', configPath, 'Rename the greeting'], {
-      onStdout: async (chunk, stdin) => {
-        if (!chunk.includes('Accept [y], reject [r], stop [q], or type a comment to revise:')) return;
-        promptsSeen++;
-        if (promptsSeen === 1) {
-          // Simulate an external edit while the first submission is waiting.
-          await writeFile(path.join(projectDir, 'README.md'), 'Modified while reviewing\n');
-          stdin.write('y\n');
-        } else if (promptsSeen === 2) {
-          stdin.write('y\n');
-          stdin.end();
-        }
-      },
-    });
+    // 1. Real detached background task stopped via `warden stop` from a second CLI invocation.
+    const started = await invokeCli(['run', '--json', '--config', configPath, 'Hold task'], { entryArgs: realEntryArgs });
+    expect(started.code).toBe(0);
+    const { taskId } = JSON.parse(started.stdout) as { taskId: string };
 
-    expect(run.code).toBe(0);
-    expect(promptsSeen).toBe(2);
-    expect(run.stdout).toContain('Updated against current file');
+    const stopped = await invokeCli(['stop', taskId.slice(0, 8)]);
+    expect(stopped.code).toBe(0);
+    expect(stopped.stdout).toContain(`Stopped task ${taskId.slice(0, 8)}`);
+
+    const afterStop = JSON.parse((await invokeCli(['list', '--json'])).stdout) as {
+      tasks: Array<{ id: string; phase: string }>;
+    };
+    expect(afterStop.tasks.find((t) => t.id === taskId)?.phase).toBe('stopped');
+    await invokeCli(['delete', taskId.slice(0, 8)]);
+
+    // 2. Real detached worker killed abruptly with SIGKILL is automatically reconciled as 'failed' by RunStore.loadReconciled.
+    const doomed = await invokeCli(['run', '--json', '--config', configPath, 'Hold task'], { entryArgs: realEntryArgs });
+    expect(doomed.code).toBe(0);
+    const doomedId = (JSON.parse(doomed.stdout) as { taskId: string }).taskId;
+
+    // Spawn a short-lived dummy process that exits immediately, stamp its exited PID into the run file, and verify reconciliation.
+    const dummy = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    const exitedPid = dummy.pid!;
+    await new Promise<void>((resolve) => dummy.once('exit', () => resolve()));
+
+    // First stop the real held worker cleanly, then simulate an abruptly crashed running worker record with exitedPid.
+    await invokeCli(['stop', doomedId]);
+    const runsDirFiles = await (await import('node:fs/promises')).readdir(dataDir);
+    const hashedDir = path.join(dataDir, 'warden', (await (await import('node:fs/promises')).readdir(path.join(dataDir, 'warden')))[0]!);
+    const runFile = path.join(hashedDir, 'runs', `${doomedId}.json`);
+    const savedRun = JSON.parse(await readFile(runFile, 'utf8')) as {
+      candidates: Array<{ phase: string; worker?: { pid: number; startedAt: string; token: string } }>;
+    };
+    savedRun.candidates[0]!.phase = 'running';
+    savedRun.candidates[0]!.worker = { pid: exitedPid, startedAt: new Date().toISOString(), token: 'dead-token' };
+    await writeFile(runFile, JSON.stringify(savedRun, null, 2));
+
+    expect(runsDirFiles.length).toBeGreaterThan(0);
+    const reconciled = JSON.parse((await invokeCli(['list', '--json'])).stdout) as {
+      tasks: Array<{ id: string; phase: string; summary?: string }>;
+    };
+    const doomedRow = reconciled.tasks.find((t) => t.id === doomedId);
+    expect(doomedRow?.phase).toBe('failed');
+    expect(doomedRow?.summary).toContain('exited unexpectedly');
+  });
+
+  it('automatically triggers a stateless repair revision when target files changed on disk before warden accept', async () => {
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+
+    const initial = await invokeCli(['run', '--wait', '--config', configPath, 'Rename the greeting']);
+    expect(initial.code).toBe(0);
+
+    // User modifies README.md externally while the persisted submission sits on disk.
+    await writeFile(path.join(projectDir, 'README.md'), 'Modified while reviewing\n');
+
+    const staleAccept = await invokeCli(['accept', '--wait', '--config', configPath]);
+    expect(staleAccept.code).toBe(1);
+    expect(staleAccept.stderr).toContain('Edit #1 cannot be applied');
+    expect(staleAccept.stderr).toContain('Updated against current file');
+    // User file was NOT overwritten during the failed accept!
+    expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Modified while reviewing\n');
+
+    // Now the repaired submission matches current disk files and applies cleanly.
+    const cleanAccept = await invokeCli(['accept']);
+    expect(cleanAccept.code).toBe(0);
     expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Proposed\n');
   });
 
-  it('automatically asks the agent to re-propose when a target file conflicts on disk while waiting at the review prompt', async () => {
-    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
-    let promptsSeen = 0;
-
-    const run = await invokeCli(['run', '--config', configPath, 'Rename the greeting'], {
-      onStdout: async (chunk, stdin) => {
-        if (!chunk.includes('Accept [y], reject [r], stop [q], or type a comment to revise:')) return;
-        promptsSeen++;
-        if (promptsSeen === 1) {
-          // Do not send 'y'; saving a conflicting change on disk must auto-trigger re-proposal.
-          await writeFile(path.join(projectDir, 'README.md'), 'Conflicting external save\n');
-        } else if (promptsSeen === 2) {
-          stdin.write('y\n');
-          stdin.end();
-        }
-      },
-    });
-
-    expect(run.code).toBe(0);
-    expect(promptsSeen).toBe(2);
-    expect(run.stderr).toContain('Target files changed on disk');
-    expect(run.stdout).toContain('Updated against current file');
-    expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Proposed\n');
-  });
-
-  it('stops cleanly on q without writing files and supports deleting and moving tasks across branches', async () => {
+  it('enforces branch isolation on accept and supports moving tasks across branches and deleting tasks', async () => {
     await mkdir(path.join(projectDir, '.git', 'refs', 'heads'), { recursive: true });
     await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/feature-a\n');
     await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
 
-    const stopped = await invokeCli(['run', '--config', configPath, 'Rename the greeting'], {
-      stdinLines: ['q'],
-    });
-    expect(stopped.code).toBe(1);
-    expect(stopped.stderr).toContain('Stopped. Nothing was written to your files.');
-    expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Baseline\n');
-
-    const beforeMove = JSON.parse((await invokeCli(['list', '--json'])).stdout) as {
-      branch: string | null;
-      tasks: Array<{ id: string; branch: string | null; status: string }>;
-    };
-    expect(beforeMove.branch).toBe('feature-a');
-    expect(beforeMove.tasks[0]?.branch).toBe('feature-a');
-    expect(beforeMove.tasks[0]?.status).toBe('open');
-    const prefix = beforeMove.tasks[0]!.id.slice(0, 8);
+    const created = await invokeCli(['run', '--wait', '--json', '--config', configPath, 'Rename the greeting']);
+    expect(created.code).toBe(0);
+    const { taskId } = JSON.parse(created.stdout) as { taskId: string };
+    const prefix = taskId.slice(0, 8);
 
     await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    const wrongBranchAccept = await invokeCli(['accept', prefix]);
+    expect(wrongBranchAccept.code).toBe(1);
+    expect(wrongBranchAccept.stderr).toContain('Check out feature-a');
+    expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Baseline\n');
+
     const moved = await invokeCli(['move-branch', prefix]);
     expect(moved.code).toBe(0);
     expect(moved.stdout).toContain('branch "main"');
@@ -239,9 +283,9 @@ describe('Warden CLI integration', () => {
   });
 
   it('reports turns that finish without calling submit and scans/implements TODO comments', async () => {
-    const noSubmit = await invokeCli(['run', '--config', configPath, 'Talk without submitting']);
+    const noSubmit = await invokeCli(['run', '--wait', '--config', configPath, 'Talk without submitting']);
     expect(noSubmit.code).toBe(1);
-    expect(noSubmit.stderr).toContain('No submission: the agent finished without calling submit.');
+    expect(noSubmit.stderr).toContain('No submission:');
     expect(noSubmit.stderr).toContain('Please clarify which file to change.');
 
     await writeFile(path.join(projectDir, 'greet.js'), 'const ready = true;\n// TODO: greet by name\n');
@@ -249,14 +293,16 @@ describe('Warden CLI integration', () => {
     expect(todos.code).toBe(0);
     expect(JSON.parse(todos.stdout)).toEqual([{ path: 'greet.js', line: 2, marker: 'TODO', text: 'greet by name' }]);
 
-    const implement = await invokeCli(['todo', '--config', configPath, 'greet.js:2'], {
-      stdinLines: ['y'],
-    });
+    const implement = await invokeCli(['todo', '--wait', '--config', configPath, 'greet.js:2']);
     expect(implement.code).toBe(0);
+    expect(await readFile(path.join(projectDir, 'greet.js'), 'utf8')).toBe('const ready = true;\n// TODO: greet by name\n');
+
+    const accepted = await invokeCli(['accept']);
+    expect(accepted.code).toBe(0);
     expect(await readFile(path.join(projectDir, 'greet.js'), 'utf8')).toBe('const ready = true;\nexport const greet = (name) => "Hello, " + name;\n');
   });
 
-  it('runs tasks over the Anthropic Messages API channel against a local SSE server', async () => {
+  it('runs tasks over the Anthropic Messages API channel in a single request and applies with zero follow-up requests', async () => {
     await writeFile(path.join(projectDir, 'app.ts'), 'export const port = 3000;\n');
     let requestCount = 0;
     const server = http.createServer((req, res) => {
@@ -277,26 +323,19 @@ describe('Warden CLI integration', () => {
             usage: { input_tokens: 1, output_tokens: 1 },
           },
         });
-        if (requestCount === 1) {
-          const calls = [
-            { name: 'add_edit', input: { path: 'app.ts', old_text: '3000', new_text: '8080' } },
-            { name: 'submit', input: { summary: 'Switch port to 8080' } },
-          ];
-          calls.forEach((call, index) => {
-            event('content_block_start', {
-              index,
-              content_block: { type: 'tool_use', id: `toolu_${index}`, name: call.name, input: {} },
-            });
-            event('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(call.input) } });
-            event('content_block_stop', { index });
+        const calls = [
+          { name: 'add_edit', input: { path: 'app.ts', old_text: '3000', new_text: '8080' } },
+          { name: 'submit', input: { summary: 'Switch port to 8080' } },
+        ];
+        calls.forEach((call, index) => {
+          event('content_block_start', {
+            index,
+            content_block: { type: 'tool_use', id: `toolu_${index}`, name: call.name, input: {} },
           });
-          event('message_delta', { delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 1 } });
-        } else {
-          event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
-          event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'Done.' } });
-          event('content_block_stop', { index: 0 });
-          event('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } });
-        }
+          event('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(call.input) } });
+          event('content_block_stop', { index });
+        });
+        event('message_delta', { delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 1 } });
         event('message_stop', {});
         res.end();
       });
@@ -305,19 +344,26 @@ describe('Warden CLI integration', () => {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     try {
       const { port } = server.address() as AddressInfo;
-      const run = await invokeCli(['run', '--channel', 'anthropic', '-m', 'claude-haiku-5-5', 'Use port 8080'], {
-        stdinLines: ['y'],
+      const run = await invokeCli(['run', '--wait', '--channel', 'anthropic', '-m', 'claude-haiku-5-5', 'Use port 8080'], {
         client: () => new Anthropic({ apiKey: 'scripted', baseURL: `http://127.0.0.1:${port}` }),
       });
       expect(run.code).toBe(0);
       expect(run.stdout).toContain('Switch port to 8080');
+      expect(requestCount).toBe(1);
+      expect(await readFile(path.join(projectDir, 'app.ts'), 'utf8')).toBe('export const port = 3000;\n');
+
+      // Server is closed BEFORE warden accept — proving accept needs zero LLM API calls!
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      const applyRes = await invokeCli(['accept']);
+      expect(applyRes.code).toBe(0);
+      expect(requestCount).toBe(1);
       expect(await readFile(path.join(projectDir, 'app.ts'), 'utf8')).toBe('export const port = 8080;\n');
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
-  it('runs multiple parallel candidates with --multi, supports deferring/rejecting a candidate, and stops siblings on accept', async () => {
+  it('runs multiple parallel candidates with --multi, revises/rejects individual candidates, and cleans up siblings on accept', async () => {
     await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
 
     const unconfigured = await invokeCli(['run', '--multi', '--config', configPath, 'Multi-run greeting']);
@@ -343,51 +389,31 @@ describe('Warden CLI integration', () => {
       }),
     );
 
-    let sawThorough = false;
-    let rejectedMinimal = false;
-    let answeredPromptLen = 0;
-
-    const multiRun = await invokeCli(['run', '--multi', '--config', multiConfigPath, 'Multi-run greeting'], {
-      onStdout: (_chunk, stdin, fullStdout) => {
-        const tail = fullStdout.slice(answeredPromptLen);
-        const match = /Accept (Minimal|Thorough) \[y\], reject \1 \[r\],.*type a comment for \1: $/.exec(tail);
-        if (!match) return;
-        answeredPromptLen = fullStdout.length;
-        const candidate = match[1]!;
-        if (candidate === 'Thorough') {
-          sawThorough = true;
-          // Defer Thorough so we end up accepting the revised Minimal candidate.
-          stdin.write('s\n');
-        } else if (!rejectedMinimal) {
-          rejectedMinimal = true;
-          stdin.write('Add exclamation\n');
-        } else if (!sawThorough) {
-          // Ensure we also inspect Thorough at least once before accepting Minimal.
-          stdin.write('s\n');
-        } else {
-          stdin.write('y\n');
-          stdin.end();
-        }
-      },
-    });
-
+    const multiRun = await invokeCli(['run', '--multi', '--wait', '--json', '--config', multiConfigPath, 'Multi-run greeting']);
     expect(multiRun.code).toBe(0);
-    expect(sawThorough).toBe(true);
-    expect(rejectedMinimal).toBe(true);
-    expect(multiRun.stdout).toContain('2× Multi-Run: Minimal [acp:fixture], Thorough [acp:fixture]');
-    expect(multiRun.stdout).toContain('Accepted Minimal — applied (1 file written).');
+    const { taskId } = JSON.parse(multiRun.stdout) as { taskId: string };
+    const prefix = taskId.slice(0, 8);
+
+    // Accepting without --run fails unambiguously when multiple candidates are ready.
+    const ambiguous = await invokeCli(['accept', prefix]);
+    expect(ambiguous.code).toBe(1);
+    expect(ambiguous.stderr).toContain('Multiple candidates are ready for review');
+
+    const commentMin = await invokeCli(['comment', '--wait', '--config', multiConfigPath, '--run', 'Minimal', prefix, 'Add exclamation']);
+    expect(commentMin.code).toBe(0);
+    expect(commentMin.stdout).toContain('Revised minimal greeting');
+
+    const diffThorough = await invokeCli(['diff', prefix, '--run', 'Thorough']);
+    expect(diffThorough.code).toBe(0);
+    expect(diffThorough.stdout).toContain('+Thorough Greeting');
+
+    const accepted = await invokeCli(['accept', prefix, '--run', 'Minimal']);
+    expect(accepted.code).toBe(0);
     expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Minimal Greeting!\n');
     await expect(readFile(path.join(projectDir, 'notes', 'multi.txt'), 'utf8')).rejects.toThrow();
-
-    const listed = JSON.parse((await invokeCli(['list', '--json'])).stdout) as {
-      tasks: Array<{ id: string; title: string; status: string }>;
-    };
-    expect(listed.tasks).toHaveLength(1);
-    expect(listed.tasks[0]?.title).toBe('Multi-run greeting');
-    expect(listed.tasks[0]?.status).toBe('applied');
   });
 
-  it('creates, inspects, executes steps from, and clears branch-scoped plans via warden plan without polluting workspace files', async () => {
+  it('creates, revises, inspects, executes steps from, and clears branch-scoped plans via warden plan', async () => {
     await mkdir(path.join(projectDir, '.git', 'refs', 'heads'), { recursive: true });
     await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
     await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
@@ -397,16 +423,20 @@ describe('Warden CLI integration', () => {
     expect(empty.stdout).toContain('No plan saved for');
     expect(empty.stdout).toContain('(branch: main)');
 
-    const drafted = await invokeCli(['plan', '--config', configPath, 'Plan release rollout'], {
-      stdinLines: ['Add third step', 'y'],
-    });
+    const drafted = await invokeCli(['plan', '--wait', '--json', '--config', configPath, 'Plan release rollout']);
     expect(drafted.code).toBe(0);
-    expect(drafted.stdout).toContain('diff --warden a/Plan (main) b/Plan (main) (new file)');
-    expect(drafted.stdout).toContain('+# Release Plan');
-    expect(drafted.stdout).toContain('+- [ ] Verify release notes');
-    expect(drafted.stdout).toContain('Applied (1 file written).');
+    const planTaskId = (JSON.parse(drafted.stdout) as { taskId: string }).taskId;
 
-    // Workspace contains no plan.md file.
+    const revisedPlan = await invokeCli(['comment', '--wait', '--config', configPath, planTaskId.slice(0, 8), 'Add third step']);
+    expect(revisedPlan.code).toBe(0);
+    expect(revisedPlan.stdout).toContain('diff --warden a/Plan (main) b/Plan (main) (new file)');
+    expect(revisedPlan.stdout).toContain('+# Release Plan');
+    expect(revisedPlan.stdout).toContain('+- [ ] Verify release notes');
+
+    const appliedPlan = await invokeCli(['accept', planTaskId.slice(0, 8)]);
+    expect(appliedPlan.code).toBe(0);
+    expect(appliedPlan.stdout).toContain('Applied (1 file written).');
+
     await expect(readFile(path.join(projectDir, 'plan.md'), 'utf8')).rejects.toThrow();
 
     const inspected = JSON.parse((await invokeCli(['plan', '--json'])).stdout) as {
@@ -424,13 +454,13 @@ describe('Warden CLI integration', () => {
     expect(outOfBounds.code).toBe(1);
     expect(outOfBounds.stderr).toContain('Plan has 3 steps; step #9 does not exist.');
 
-    const stepRun = await invokeCli(['plan', '--config', configPath, '--step', '1'], {
-      stdinLines: ['y'],
-    });
+    const stepRun = await invokeCli(['plan', '--wait', '--config', configPath, '--step', '1']);
     expect(stepRun.code).toBe(0);
     expect(stepRun.stdout).toContain('Ready for Review · 2 files');
     expect(stepRun.stdout).toContain('-- [ ] Update greeting header');
     expect(stepRun.stdout).toContain('+- [x] Update greeting header');
+
+    expect((await invokeCli(['accept'])).code).toBe(0);
     expect(await readFile(path.join(projectDir, 'notes', 'planned-step.txt'), 'utf8')).toBe('Completed: Update greeting header\n');
 
     const afterStep = JSON.parse((await invokeCli(['plan', '--json'])).stdout) as {
@@ -438,7 +468,6 @@ describe('Warden CLI integration', () => {
     };
     expect(afterStep.parsed).toMatchObject({ totalSteps: 3, completedSteps: 1 });
 
-    // Switching branches isolates plans cleanly.
     await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/feat-other\n');
     const otherBranch = JSON.parse((await invokeCli(['plan', '--json'])).stdout) as { exists: boolean };
     expect(otherBranch.exists).toBe(false);

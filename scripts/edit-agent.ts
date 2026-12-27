@@ -1,12 +1,14 @@
-// Runs the Messages API edit agent from a terminal, with the same loop and tools as the workbench:
+// Runs the Messages API edit agent from a terminal, with the same stateless tools as the workbench:
 //   node --import tsx scripts/edit-agent.ts <folder> [model]
 // Credentials come from ANTHROPIC_API_KEY or an `ant auth login` profile.
 import { createHash } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import Anthropic from '@anthropic-ai/sdk';
-import { EditAgent, EditSession, fileEditStore } from '@warden/engine';
+import { EditAgent, EditSession, applyEditList, buildRevisionPrompt, fileEditStore } from '@warden/engine';
+import type { EditSubmission } from '@warden/engine';
 
 const [folder, model = 'claude-haiku-5-5'] = process.argv.slice(2);
 if (!folder) {
@@ -14,51 +16,88 @@ if (!folder) {
   process.exit(2);
 }
 const root = path.resolve(folder);
+const editsFile = path.join(os.homedir(), '.cache', 'warden', 'edits', `${createHash('sha256').update(root).digest('hex').slice(0, 16)}.json`);
 const terminal = createInterface({ input: process.stdin, output: process.stdout });
 const indent = (text: string, mark: string) =>
   text
     .split('\n')
     .map((line) => `${mark} ${line}`)
     .join('\n');
-let applied = false;
 
-const session = new EditSession({
-  root,
-  store: fileEditStore(path.join(os.homedir(), '.cache', 'warden', 'edits', `${createHash('sha256').update(root).digest('hex').slice(0, 16)}.json`)),
-  async review(submission) {
-    console.log(`\n\n=== Submitted: ${submission.summary}`);
-    for (const row of submission.records) {
-      console.log(`\n#${row.id} ${row.path}${row.kind === 'file' ? ' (new file)' : ''}`);
-      if (row.kind === 'edit') console.log(indent(row.oldText, '-'));
-      console.log(indent(row.kind === 'edit' ? row.newText : row.content, '+'));
-    }
-    const answer = (await terminal.question('\nType y to accept, or your feedback to reject: ')).trim();
-    return answer.toLowerCase() === 'y' ? { decision: 'accept' } : { decision: 'reject', comment: answer || 'Rejected without comment.' };
-  },
-  applied() {
-    applied = true;
-  },
-});
-const agent = new EditAgent({
-  client: new Anthropic(),
-  model,
-  root,
-  session,
-  onText: (delta) => process.stdout.write(delta),
-  onTool: ({ name, input, result }) => {
-    const target = (input as { path?: string; id?: number } | null)?.path ?? (input as { id?: number } | null)?.id ?? '';
-    console.log(`\n[${name} ${target}]${result.isError ? ` ${result.text}` : ''}`);
-  },
-});
-
-while (!applied) {
-  const message = (await terminal.question('\n> ')).trim();
-  if (!message) break;
-  try {
-    await agent.send(message, new AbortController().signal);
-  } catch (error) {
-    console.error(`\n${error instanceof Error ? error.message : String(error)}`);
-  }
+const initialPrompt = (await terminal.question('\nTask> ')).trim();
+if (!initialPrompt) {
+  terminal.close();
+  process.exit(0);
 }
-if (applied) console.log('\nApplied. The task is finished.');
+
+await rm(editsFile, { force: true }).catch(() => undefined);
+let nextPrompt = initialPrompt;
+let previousSummary: string | undefined;
+
+for (;;) {
+  let latestSubmission: EditSubmission | undefined;
+  const session = new EditSession({
+    root,
+    store: fileEditStore(editsFile),
+    submitted(submission) {
+      latestSubmission = submission;
+    },
+  });
+  const agent = new EditAgent({
+    client: new Anthropic(),
+    model,
+    root,
+    session,
+    onText: (delta) => process.stdout.write(delta),
+    onTool: ({ name, input, result }) => {
+      const target = (input as { path?: string; id?: number } | null)?.path ?? (input as { id?: number } | null)?.id ?? '';
+      console.log(`\n[${name} ${target}]${result.isError ? ` ${result.text}` : ''}`);
+    },
+  });
+
+  await agent.send(nextPrompt, new AbortController().signal);
+  if (!latestSubmission) {
+    console.log('\nAgent finished without submitting edits.');
+    break;
+  }
+
+  console.log(`\n\n=== Submitted: ${latestSubmission.summary}`);
+  for (const row of latestSubmission.records) {
+    console.log(`\n#${row.id} ${row.path}${row.kind === 'file' ? ' (new file)' : ''}`);
+    if (row.kind === 'edit') console.log(indent(row.oldText, '-'));
+    console.log(indent(row.kind === 'edit' ? row.newText : row.content, '+'));
+  }
+
+  const answer = (await terminal.question('\nType y to accept, r to reject, or feedback to revise: ')).trim();
+  if (answer.toLowerCase() === 'r') {
+    await rm(editsFile, { force: true }).catch(() => undefined);
+    console.log('\nRejected.');
+    break;
+  }
+  if (answer.toLowerCase() === 'y') {
+    const list = session.snapshot().list;
+    const outcome = await applyEditList(root, list);
+    if (outcome.ok) {
+      await rm(editsFile, { force: true }).catch(() => undefined);
+      console.log(`\nApplied (${outcome.written.length} file(s) written).`);
+      break;
+    }
+    previousSummary = latestSubmission.summary;
+    nextPrompt = buildRevisionPrompt({
+      originalPrompt: initialPrompt,
+      previousSummary,
+      currentList: list,
+      failures: outcome.failures,
+    });
+    continue;
+  }
+  previousSummary = latestSubmission.summary;
+  nextPrompt = buildRevisionPrompt({
+    originalPrompt: initialPrompt,
+    previousSummary,
+    currentList: session.snapshot().list,
+    comment: answer,
+  });
+}
+
 terminal.close();

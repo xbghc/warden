@@ -14,7 +14,7 @@ enforces as much of it as it can.
 | Tools the model has | The agent's own, plus Warden's MCP tools (`add_edit`, `add_file`, `remove_edit`, `submit`, `set_title`, `read_plan`) | Nine supplied by Warden: read, list, search and the six task/plan tools |
 | Can the model write or run commands | Only if the agent does so without asking; requests are declined | No such tool exists |
 | Permission prompts | None: configured tools are approved once and all others declined | None |
-| How long `submit` may wait | Until the agent's MCP tool timeout | Without limit |
+| How long `submit` waits | Returns immediately after saving the submission to disk | Returns immediately after saving the submission to disk |
 | Credentials | The agent's own | The SDK's default lookup in the extension host environment |
 
 Choose the channel in `warden.agent`. A task keeps the channel it was created with.
@@ -65,8 +65,7 @@ writable and stdio untouched. Warden has tested no particular launcher and suppl
 | Answers `initialize` with protocol version 1 over stdio | The connection fails and its reason is announced | `acp.negotiated` at the Debug log level |
 | Starts the stdio MCP server named in `session/new` | It can read but cannot propose; Warden warns once for that task | `edits.mcp.connected`, `edits.mcp.initialized` with the agent's MCP client name, `edits.mcp.tools_listed`; `edits.mcp.unconnected` when a turn starts without the relay |
 | Asks before writing or running a command, or has no such tool | Warden declines what is asked; it cannot stop an agent that does not ask | `acp.permission.declined_mutation` |
-| Keeps a tool call open for as long as a review takes | `submit` returns only when the user decides; if the agent gives up first the submission is withdrawn and the run ends | `edits.submit.withdrawn` |
-| Calls `submit` before ending its turn | A turn that ends without an accepted submission closes its session as **No Submission** and must be deleted and recreated | `task.turn.no_submission` |
+| Calls `submit` before ending its turn | `submit` persists the proposal and completes immediately; a turn that ends without calling `submit` closes its session as **No Submission** and must be deleted and recreated | `task.turn.no_submission` |
 | Gives its mode, model and reasoning selectors the categories `mode`, `model` and `thought_level` when configured via `mode`, `model` or `thoughtLevel` | Use `configOptions` with the agent's exact option ID instead | |
 
 A relay that cannot reach Warden exits with the reason on its stderr, prefixed `warden edit tools:`.
@@ -91,9 +90,10 @@ immediately in this order:
 
 Warden connects to the configured ACP agent at startup and after profile changes, with an empty
 session and no prompt, validating any configured session options. The workbench appears once that
-succeeds. Each created task starts its own connection and process in the user's folder and closes
-it as soon as the task's turn ends, is accepted or is stopped. Reopening Warden resumes no work.
-**Configure ACP → Agent Processes** lists and ends the processes this window started.
+succeeds. Each proposal or revision turn starts its own connection and process in the user's folder
+and closes it as soon as `submit` succeeds, the turn ends or the task is stopped. Persisted
+**Ready for Review** submissions remain on disk with zero idle agent processes. **Configure ACP →
+Agent Processes** lists and ends the processes currently running in this window.
 
 The profile setting is described in [VS Code](vscode.md#acp-agent-configuration);
 the protocol details are in the [ACP design](acp-design.md).

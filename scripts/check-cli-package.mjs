@@ -141,12 +141,36 @@ try {
   assert.equal(checkResult.code, 0, checkResult.stderr);
   assert(checkResult.stdout.includes('Ready: ACP profile'), `Unexpected check output: ${checkResult.stdout}`);
 
-  const runResult = await runProcess([cliEntry, 'run', '--config', configFile, '--title', 'Smoke edit', 'Rename the greeting'], {
+  // Default detached CLI launch: returns 0 immediately while background worker submits edits to disk.
+  const runResult = await runProcess([cliEntry, 'run', '--json', '--config', configFile, '--title', 'Smoke edit', 'Rename the greeting'], {
     cwd: fixtureDir,
     env,
-    stdin: 'y\n',
   });
-  assert.equal(runResult.code, 0, `Packaged CLI task failed:\nSTDOUT:\n${runResult.stdout}\nSTDERR:\n${runResult.stderr}`);
+  assert.equal(runResult.code, 0, `Packaged CLI task launch failed:\nSTDOUT:\n${runResult.stdout}\nSTDERR:\n${runResult.stderr}`);
+  const launched = JSON.parse(runResult.stdout);
+  assert.equal(launched.title, 'Smoke edit');
+
+  const deadline = Date.now() + 20_000;
+  let readyTask;
+  while (Date.now() < deadline) {
+    const polled = await runProcess([cliEntry, 'list', '--json'], { cwd: fixtureDir, env });
+    assert.equal(polled.code, 0, polled.stderr);
+    const items = JSON.parse(polled.stdout).tasks;
+    if (items[0]?.phase === 'review') {
+      readyTask = items[0];
+      break;
+    }
+    await new Promise((resolveRun) => setTimeout(resolveRun, 40));
+  }
+  assert(readyTask, 'Detached packaged CLI worker did not reach Ready for Review in time.');
+  assert.equal(readFileSync(join(fixtureDir, 'README.md'), 'utf8'), 'Baseline\n', 'Files must remain untouched until warden accept.');
+
+  const diffResult = await runProcess([cliEntry, 'diff', launched.shortId], { cwd: fixtureDir, env });
+  assert.equal(diffResult.code, 0, diffResult.stderr);
+  assert(diffResult.stdout.includes('+Proposed'), `Unexpected diff output: ${diffResult.stdout}`);
+
+  const acceptResult = await runProcess([cliEntry, 'accept', launched.shortId], { cwd: fixtureDir, env });
+  assert.equal(acceptResult.code, 0, acceptResult.stderr);
   assert.equal(readFileSync(join(fixtureDir, 'README.md'), 'utf8'), 'Proposed\n');
   assert.equal(readFileSync(join(fixtureDir, 'notes', 'new.txt'), 'utf8'), 'New\n');
 

@@ -219,7 +219,11 @@ export function formatUnifiedDiff(filePath: string, original: string | undefined
   return out.join('\n');
 }
 
-export function formatSubmissionReview(preview: EditPreview, submission: EditSubmission, options: DiffFormatOptions = {}): string {
+export function formatSubmissionReview(
+  preview: EditPreview,
+  submission: Pick<EditSubmission, 'summary'> & Partial<Pick<EditSubmission, 'id' | 'records'>>,
+  options: DiffFormatOptions = {},
+): string {
   const color = options.color === true;
   const out: string[] = [];
   const badge = paint(color, '1;34', 'Ready for Review');

@@ -12,8 +12,9 @@ hex digits of the SHA-1 of the folder path.
 | Path | Content | Written by |
 | --- | --- | --- |
 | `tasks.json` | `{ schemaVersion: 3, tasks: Task[] }` in the user's order | `TaskStore` in `packages/engine/src/tasks.ts` |
+| `runs/<taskId>.json` | Stateless task prompt, candidate slots, phase (`running`, `review`, `stopped`, `rejected`, `no_submission`, `failed`), worker PID/token, persisted submission summary and queued comments | `RunStore` in `packages/engine/src/runs.ts` |
 | `edits/<taskId>.json` (or `edits/<taskId>.run-<N>.json` in Multi-Run) | A task or candidate run's edit list, `{ schemaVersion: 1, nextId, records }` | `fileEditStore` in `packages/engine/src/edits/session.ts` |
-| `plans/<branchHash>/<slug>.md` (or `plans/no-branch/plan.md`) | Branch-scoped Markdown planning document exposed to edit tools as `warden:plan.md` | `PlanStore` in `packages/engine/src/plan-store.ts`, `EditSession.apply`, or the user's editor |
+| `plans/<branchHash>/<slug>.md` (or `plans/no-branch/plan.md`) | Branch-scoped Markdown planning document exposed to edit tools as `warden:plan.md` | `PlanStore` in `packages/engine/src/plan-store.ts`, `applyEditList`, or the user's editor |
 
 A task is `{ id, title, createdAt, agent, status, branch }`. `agent` is `{ kind: 'acp' }` or
 `{ kind: 'anthropic', model }`; `status` is `open` or `applied`; `branch` is the branch name checked
@@ -36,15 +37,22 @@ Review snapshots, the selected Workbench face (`warden.viewFace`) and composer i
 (`warden.inputHistory`, `warden.planInputHistory`) live in VS Code's own workspace storage.
 Snapshots that no open tab refers to are removed at startup.
 
-Active runs and waiting submissions live in the window that started the task and do not survive a
-window reload: when the window closes, its agent processes end, and reopening Warden resumes no
-work. An unapplied task left from a previous window or a finished turn takes no further runs and
-can be deleted from the sidebar.
+Persisted `Ready for Review` submissions (`runs/<taskId>.json` + `edits/<taskId>.json`) survive
+window reloads and process exits, and are shared live across the CLI, VS Code and Neovim through
+`DataDirectoryWatcher`. When an agent calls `submit`, its proposal turn finishes and its agent
+process closes immediately. If an active `running` worker process crashes or exits when a window
+closes before calling `submit`, `RunStore.loadReconciled` checks the recorded worker PID and start
+time (`processExited` in `packages/engine/src/liveness.ts`) and marks the interrupted candidate
+`failed`; reopening Warden resumes no interrupted agent turn. Stopping a task from any front end
+updates `runs/<taskId>.json` under lock and signals `SIGTERM` to a live worker process started by
+another front end on the same host.
 
 ## Security model
 
-**What reaches the user's files.** Only `EditSession.apply` writes, and only after the user accepted
-that submission. It reads every target, matches every edit again and writes nothing if one fails.
+**What reaches the user's files.** Only `applyEditList` (`packages/engine/src/edits/session.ts`)
+writes, and only after the user explicitly accepted that submission (`Accept` in VS Code or Neovim,
+or `warden accept` in the CLI). Acceptance reads every target directly from disk, matches every
+saved edit again with zero model calls, and writes nothing if one fails.
 New workspace files are created with an exclusive flag, so a file that appeared in the meantime is
 not replaced; accepted changes to `warden:plan.md` write atomically to that branch's external plan
 file in the folder's Warden data directory (`replaceFile`). If a write fails midway the error names

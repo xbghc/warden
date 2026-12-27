@@ -1,5 +1,6 @@
 import path from 'node:path';
 import os from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { mkdtemp, mkdir, rm, writeFile, readFile, realpath, readdir } from 'node:fs/promises';
 import { unzipSync } from 'fflate';
 import { runTests } from '@vscode/test-electron';
@@ -14,7 +15,13 @@ try {
   const fixture = path.join(directory, 'fixture.json');
   await writeFile(
     fixture,
-    JSON.stringify({ root, node: process.execPath, agent: path.resolve('test/fixtures/acp-agent.mjs'), journal: path.join(directory, 'acp.jsonl') }),
+    JSON.stringify({
+      root,
+      node: process.execPath,
+      cliArgs: ['--import', pathToFileURL(path.resolve('node_modules/tsx/dist/loader.mjs')).href, path.resolve('packages/cli/src/cli.ts')],
+      agent: path.resolve('test/fixtures/acp-agent.mjs'),
+      journal: path.join(directory, 'acp.jsonl'),
+    }),
   );
   const manifest = JSON.parse(await readFile('packages/vscode/package.json', 'utf8'));
   const archive = unzipSync(await readFile(`packages/vscode/warden-${manifest.version}.vsix`));

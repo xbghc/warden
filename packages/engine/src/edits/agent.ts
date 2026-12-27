@@ -49,12 +49,12 @@ export interface EditAgentOptions {
   maxRequests?: number;
 }
 
-export type EditAgentOutcome = 'replied' | 'applied';
+export type EditAgentOutcome = 'replied' | 'submitted';
 
 /**
  * A task's conversation with the model over the Messages API. Warden runs the loop and owns
  * every tool, so the model can read the user's files and propose edits and has no way to write
- * or execute anything. A pending submission is an ordinary awaited tool call with no timeout.
+ * or execute anything. Once `submit` saves a proposal, the turn ends without another request.
  */
 export class EditAgent {
   private readonly log: DiagnosticLog;
@@ -123,8 +123,8 @@ export class EditAgent {
           }),
         );
         this.messages.push({ role: 'user', content: results });
-        // Accepted edits end the task; the model has nothing further to do.
-        if (session.snapshot().finished) return 'applied';
+        // Persisted submission ends the proposal turn immediately without another API request.
+        if (session.snapshot().submitted) return 'submitted';
         if (signal.aborted) throw new Error('Stopped.');
       }
       throw new Error('The model made too many requests for one message. Nothing was applied.');

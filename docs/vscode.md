@@ -56,8 +56,10 @@ Each open task on the checked-out branch renders as its own card under segmented
 Stopped, failed and unsubmitted tasks take no further work and must be deleted and recreated with a
 clearer prompt. Accepted tasks move into the **Applied** tab, and tasks created on other Git
 branches appear under the **Branches** tab. The view badge, the **Review** tab counter and a status
-bar item count the submissions waiting for review. The list refreshes itself; **Warden: Refresh** in
-the Command Palette reads it again on request.
+bar item count the submissions waiting for review. Warden watches the folder's shared data
+directory (`DataDirectoryWatcher`), so tasks launched, revised, accepted or rejected from the
+`warden` CLI or Neovim update live in the sidebar without reloading or refocusing the window;
+**Warden: Refresh** in the Command Palette reads it again on request.
 
 ### Plan view
 
@@ -169,34 +171,35 @@ its proposal. Background tasks finishing while you review another task never ste
 focus.
 
 - **Inline diff comments** send the commented file path, 1-based line range, side (`proposed file`
-  or `current file`), quoted lines and comment text directly to the agent. If a submission is
-  currently waiting for review, **Send Comment** returns that feedback to `submit` immediately so
-  the agent starts revising at once. If the agent is already working on an earlier comment, new
-  inline comments queue on the task (shown on the thread and the running card, where a queued
-  comment can still be cancelled) and flush together automatically as soon as the agent calls
-  `submit` again. Open diff snapshots refresh in place when the revised submission arrives.
-- **Reject** discards that result without applying edits or opening a feedback prompt. On a
-  single-run task (or when no sibling Multi-Run candidate remains active or ready), it closes the
-  agent session, closes any open review diff tabs for that result and removes the task; on a
-  Multi-Run task with remaining candidates, it discards only the selected candidate.
-- **Accept** matches every edit again in the files as they are then and writes all of them, or
-  none. After a successful write the task moves to the **Applied** tab and its agent session is
-  closed. If an edit does not match, nothing is written, the card lists `Edit #N cannot be
-  applied`, and the running agent receives the same message so it can redo those edits and submit
-  again.
+  or `current file`), quoted lines and comment text to a fresh stateless revision turn pre-loaded
+  with that candidate's saved edit list. If a submission is currently waiting for review, **Send
+  Comment** starts the revision turn immediately. If the candidate is already revising an earlier
+  comment, new inline comments queue on disk (shown on the thread and the running card, where a
+  queued comment can still be cancelled) and flush together automatically as soon as that turn
+  calls `submit`. Open diff snapshots refresh in place when the revised submission arrives.
+- **Reject** discards that result with zero model calls without applying edits or opening a feedback
+  prompt. On a single-run task (or when no sibling Multi-Run candidate remains active or ready), it
+  closes any open review diff tabs for that result and removes the task; on a Multi-Run task with
+  remaining candidates, it discards only the selected candidate.
+- **Accept** matches every saved edit again in the files as they are then and writes all of them
+  with zero model calls, or none. After a successful write the task moves to the **Applied** tab and
+  any running sibling candidates stop automatically. If an edit does not match, nothing is written,
+  the card lists `Edit #N cannot be applied`, and Warden starts a stateless revision turn so the
+  agent repairs those edits and submits again.
 - **Automatic conflict re-proposal on saved files**: while a submission is waiting on the
   checked-out branch, saving a target file (or accepting another task that touches the same file)
   re-checks the submission automatically. If any edit conflicts with the new disk content, Warden
-  immediately sends the unmatched edit notices back to that candidate session so it repairs and
-  resubmits without waiting for **Accept**; if the disk change touches unrelated lines of the same
-  file, open review diff snapshots refresh in place without re-running the agent. Unsaved editor
-  buffers and branch checkouts never trigger re-proposal.
+  immediately launches a stateless revision turn with the unmatched-edit notices without waiting for
+  **Accept**; if the disk change touches unrelated lines of the same file, open review diff
+  snapshots refresh in place without re-running the agent. Unsaved editor buffers and branch
+  checkouts never trigger re-proposal.
 - Accepting is refused while a file the submission changes has unsaved changes in an editor. Save or
   revert it first.
 
-If the agent's process ends or the window reloads while a submission waits, the submission is
-withdrawn and the run is over; delete the task and create a new one. See [Edit lists](edits.md) for
-the matching rules.
+Persisted **Ready for Review** submissions survive window reloads and CLI exits. If an active
+`Running` agent process crashes or the window reloads before the turn calls `submit`, that
+interrupted turn does not resume and is reconciled as **Failed**; delete the task and create a new
+one. See [Edit lists](edits.md) for the matching rules.
 
 ## Stopping
 

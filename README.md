@@ -20,10 +20,11 @@ npm install -g @xbghc/warden
 warden "Extract duplicate retry logic into a helper"
 ```
 
-The CLI (`@xbghc/warden`) runs on Node.js 20+, reads `~/.config/warden/config.json` (or falls back
-to `warden.*` entries in your global VS Code User `settings.json`), renders submissions as unified
-diffs in the terminal, and shares the folder's saved task list with the VS Code extension and
-Neovim plugin.
+The CLI (`@xbghc/warden`) runs non-interactively on Node.js 20+, reads
+`~/.config/warden/config.json` (or falls back to `warden.*` entries in your global VS Code User
+`settings.json`), launches tasks in the background by default (`--wait` to wait for submission),
+and shares live running tasks, persisted **Ready for Review** submissions, edit lists and branch
+plans with the VS Code extension and Neovim plugin.
 
 ### Neovim plugin (`warden.nvim`)
 
@@ -78,18 +79,22 @@ code --install-extension packages/vscode/warden-1.15.0.vsix
    different ACP profiles, Anthropic models or per-slot instructions without worktrees. Use **Stop**
    on the card to stop a running task or candidate; if a run finishes without calling `submit`,
    delete the card and create a clearer task.
-2. **Review.** When an agent submits, the task card shows **Ready for Review** (with candidate tabs
-   when Multi-Run is enabled) alongside the summary and changed files. Selecting a file opens a
-   native diff of your current file against that candidate's proposed content.
-3. **Decide.** Leave inline comments directly in the diff editor (`+` in the gutter) to ask the
-   agent to revise its proposal; comments added while the agent is already working queue
-   automatically and flush as soon as it returns. If a saved file on the checked-out branch changes
-   and conflicts with a waiting submission, Warden automatically sends the unmatched edits back to
-   that running agent to re-propose (while non-conflicting saves refresh open review diffs in
-   place). Click **Reject** on the card to discard a result without changing your files. **Accept**
-   matches every edit again in your files as they are now and writes all of them, or none if one no
-   longer matches. Accepting any candidate automatically stops all sibling candidate runs and moves
-   the task to the **Applied** tab.
+2. **Review.** When an agent calls `submit`, the submission is persisted statelessly on disk and
+   its agent process closes immediately. The task card shows **Ready for Review** across VS Code,
+   Neovim and `warden diff` / `warden list` (even across window reloads or CLI → VS Code hand-off)
+   alongside the summary and changed files. Selecting a file opens a native diff of your current
+   file against that candidate's proposed content.
+3. **Decide.** Leave inline comments directly in the diff editor (`+` in the gutter, or
+   `warden comment` in the CLI) to start a stateless revision turn seeded with the candidate's
+   saved edit list; comments added while the agent is already working queue on disk and flush
+   automatically when that turn submits. If a saved file on the checked-out branch changes and
+   conflicts with a waiting submission, Warden automatically launches a revision turn with the
+   unmatched-edit notices (while non-conflicting saves refresh open review diffs in place). Click
+   **Reject** on the card (`warden reject`) to discard a result with zero model calls. **Accept**
+   (`warden accept`) matches every edit again in your files as they are now and writes all of them
+   directly from disk with zero model calls, or starts a repair revision if one no longer matches.
+   Accepting any candidate automatically stops all sibling candidate runs and moves the task to the
+   **Applied** tab.
 
 ## Keyboard
 

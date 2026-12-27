@@ -33,8 +33,13 @@ export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Di
   constructor(
     private readonly documents: Documents,
     private readonly canCommentTask: (folder: string, taskId: string, runId: string) => boolean,
-    private readonly submitComment: (folder: string, taskId: string, comment: ReviewCommentInput, runId: string) => 'sent' | 'queued',
-    private readonly cancelQueuedComment: (folder: string, taskId: string, commentId: string, runId: string) => boolean,
+    private readonly submitComment: (
+      folder: string,
+      taskId: string,
+      comment: ReviewCommentInput,
+      runId: string,
+    ) => Promise<'sent' | 'queued'> | 'sent' | 'queued',
+    private readonly cancelQueuedComment: (folder: string, taskId: string, commentId: string, runId: string) => Promise<boolean> | boolean,
   ) {
     this.controller = vscode.comments.createCommentController('warden-review', 'Warden Review');
     this.controller.commentingRangeProvider = this;
@@ -110,7 +115,7 @@ export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Di
     const snippet = extractCommentSnippet(document.getText(), startLine, endLine);
     const id = randomUUID();
 
-    const status = this.submitComment(
+    const status = await this.submitComment(
       target.folder,
       target.taskId,
       {
@@ -158,10 +163,10 @@ export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Di
     tracked.thread.collapsibleState = sent ? vscode.CommentThreadCollapsibleState.Collapsed : vscode.CommentThreadCollapsibleState.Expanded;
   }
 
-  deleteQueued(target: vscode.CommentThread | vscode.Comment | string | undefined): boolean {
+  async deleteQueued(target: vscode.CommentThread | vscode.Comment | string | undefined): Promise<boolean> {
     const tracked = [...this.threads.values()].find((item) => item.id === target || item.thread === target || item.comment === target);
     if (tracked?.status !== 'queued') return false;
-    this.cancelQueuedComment(tracked.folder, tracked.taskId, tracked.id, tracked.runId);
+    await this.cancelQueuedComment(tracked.folder, tracked.taskId, tracked.id, tracked.runId);
     this.threads.delete(tracked.id);
     tracked.thread.dispose();
     return true;

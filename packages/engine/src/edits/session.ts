@@ -15,34 +15,29 @@ import {
   removeEdit,
   WARDEN_PLAN_PATH,
 } from '@warden/shared';
-import type { EditList, EditRecord } from '@warden/shared';
+import type { EditFailure, EditList, EditRecord } from '@warden/shared';
 
 export interface EditSubmission {
   id: string;
   /** The agent's own description of the change. */
   summary: string;
+  submittedAt: string;
   records: EditRecord[];
 }
-export type EditVerdict =
-  | { decision: 'accept' }
-  | { decision: 'reject'; comment: string }
-  | { decision: 'stale'; failures: readonly { id: number; reason: string }[]; comment?: string };
+
 export interface EditStore {
   load(): Promise<EditList | undefined>;
   save(list: EditList): Promise<void>;
 }
+
 export interface EditSessionOptions {
   /** The user's folder. Edits are matched against, and applied to, the files in it. */
   root: string;
   /** Optional external Markdown file holding the checked-out branch's planning document (`warden:plan.md`). */
   planFile?: string;
   store: EditStore;
-  /** Resolves when the user decides. The signal aborts when the agent stops waiting. */
-  review(submission: EditSubmission, signal: AbortSignal): Promise<EditVerdict>;
-  /** The edits are in the user's files; the task and its agent session are over. */
-  applied(submission: EditSubmission): void;
-  /** An accepted submission no longer matched the files on disk; nothing was written and the agent was asked to redo them. */
-  stale?(failures: readonly { id: number; reason: string }[]): void;
+  /** Persists the submission metadata when the agent calls `submit`. */
+  submitted?(submission: EditSubmission): void | Promise<void>;
   /** The agent assigned or refined a concise title for this task. */
   titled?(title: string): void | Promise<void>;
   /** Reports live edit-list mutations so the host can display the active target file and edit count. */
@@ -51,12 +46,16 @@ export interface EditSessionOptions {
   log?: DiagnosticLog;
   maxFailures?: number;
 }
+
 export interface EditToolResult {
   text: string;
   isError: boolean;
 }
+
+export type ApplyEditListResult = { ok: true; written: string[] } | { ok: false; failures: EditFailure[] };
+
 const string = { type: 'string' };
-/** The five edit tools, independent of how they reach the model. */
+/** The six task tools, independent of how they reach the model. */
 export const EDIT_TOOL_SPECS: { name: string; description: string; properties: Record<string, object>; required: string[] }[] = [
   {
     name: 'add_edit',
@@ -78,7 +77,7 @@ export const EDIT_TOOL_SPECS: { name: string; description: string; properties: R
   },
   {
     name: 'submit',
-    description: 'Submit all current edits for the user to review. Returns only after the user has decided.',
+    description: 'Submit all current edits and save them for the user to review. Completes your proposal turn immediately.',
     properties: { summary: string, title: string },
     required: ['summary'],
   },
@@ -134,9 +133,81 @@ export async function resolveInRoot(root: string, input: unknown, allowRoot = fa
   return { absolute, relative: parts.join('/') };
 }
 
+async function readRegularFile(absolute: string): Promise<string | undefined> {
+  const info = await lstat(absolute).catch(missing);
+  if (!info) return undefined;
+  if (!info.isFile()) throw new EditError('invalid_input', 'The path is not a regular file.');
+  return readFile(absolute, 'utf8');
+}
+
+async function readSavedPlan(planFile: string | undefined): Promise<string | undefined> {
+  if (!planFile) throw new EditError('invalid_input', 'Branch planning is not configured for this session.');
+  const saved = await readRegularFile(planFile);
+  return saved !== undefined && saved.trim().length > 0 ? saved : undefined;
+}
+
+async function resolveEditTarget(root: string, planFile: string | undefined, input: unknown): Promise<{ absolute: string; relative: string; isPlan: boolean }> {
+  if (isPlanPath(input)) {
+    if (!planFile) throw new EditError('invalid_input', 'Branch planning is not configured for this session.');
+    return { absolute: planFile, relative: WARDEN_PLAN_PATH, isPlan: true };
+  }
+  const resolved = await resolveInRoot(root, input);
+  return { ...resolved, isPlan: false };
+}
+
 /**
- * One task's edit list and its five agent tools. The agent keeps reading the user's files as
- * they are; only an accepted submission writes to them.
+ * Statelessly matches every record in a persisted edit list against the current files on disk and
+ * writes all of them, or none if any edit no longer matches. Invokes no model.
+ */
+export async function applyEditList(root: string, list: EditList, options?: { planFile?: string; log?: DiagnosticLog }): Promise<ApplyEditListResult> {
+  const log = (options?.log ?? new DiagnosticLog()).child({ component: 'edits' });
+  if (!list.records.length) throw new EditError('nothing_to_submit', 'There are no edits to apply.');
+
+  const files = new Map<string, { absolute: string; isPlan: boolean; content: string | undefined }>();
+  for (const row of list.records) {
+    if (files.has(row.path)) continue;
+    const target = await resolveEditTarget(root, options?.planFile, row.path);
+    files.set(row.path, {
+      absolute: target.absolute,
+      isPlan: target.isPlan,
+      content: target.isPlan ? await readSavedPlan(options?.planFile) : await readRegularFile(target.absolute),
+    });
+  }
+
+  const plan = planEdits(list, (file) => files.get(file)!.content);
+  if (!plan.ok) {
+    log.write('info', 'edits.apply.stale', { failed: plan.failures.map((row) => row.id).join(',') });
+    return { ok: false, failures: plan.failures };
+  }
+
+  const written: string[] = [];
+  try {
+    for (const write of plan.writes) {
+      const { absolute, isPlan } = files.get(write.path)!;
+      if (isPlan) {
+        await replaceFile(absolute, write.content);
+      } else {
+        if (write.create) await mkdir(path.dirname(absolute), { recursive: true });
+        // wx: a file that appeared since the check above is the user's and must not be replaced.
+        await writeFile(absolute, write.content, { flag: write.create ? 'wx' : 'w' });
+      }
+      written.push(write.path);
+      log.write('debug', 'edits.apply.written', { created: write.create, plan: isPlan });
+    }
+  } catch (error) {
+    log.write('error', 'edits.apply.failed', { written: written.length, total: plan.writes.length });
+    throw new Error(
+      `Applying the edits failed after writing ${written.length} of ${plan.writes.length} files (${written.join(', ') || 'none'}): ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  log.write('info', 'edits.apply.ok', { files: written.length });
+  return { ok: true, written };
+}
+
+/**
+ * One turn's edit list and its six agent tools. `submit` saves the submission metadata immediately
+ * and ends the turn statelessly; only an explicit user acceptance later calls `applyEditList`.
  */
 export class EditSession {
   private readonly log: DiagnosticLog;
@@ -145,8 +216,7 @@ export class EditSession {
   private loaded?: Promise<void>;
   private queue: Promise<unknown> = Promise.resolve();
   private failures = 0;
-  private pending?: EditSubmission;
-  private finished = false;
+  private submittedSubmission?: EditSubmission;
 
   constructor(private readonly options: EditSessionOptions) {
     this.log = (options.log ?? new DiagnosticLog()).child({ component: 'edits' });
@@ -154,7 +224,11 @@ export class EditSession {
   }
 
   snapshot() {
-    return { list: this.list, pending: this.pending, finished: this.finished };
+    return {
+      list: this.list,
+      submitted: this.submittedSubmission,
+      finished: Boolean(this.submittedSubmission),
+    };
   }
 
   /** A new user message gives the agent a fresh retry allowance. */
@@ -165,15 +239,14 @@ export class EditSession {
   /** Tool calls can arrive in parallel; each sees the list its predecessor left. */
   call(name: string, input: unknown, signal: AbortSignal): Promise<EditToolResult> {
     const run = this.queue.then(() => this.run(name, input, signal));
-    // submit holds its caller, not the queue: the user may take minutes to decide.
     this.queue = run.then(
       () => undefined,
       () => undefined,
     );
-    return run.then((step) => step.result);
+    return run;
   }
 
-  private async run(name: string, input: unknown, signal: AbortSignal): Promise<{ result: Promise<EditToolResult> | EditToolResult }> {
+  private async run(name: string, input: unknown, signal: AbortSignal): Promise<EditToolResult> {
     const fail = (error: unknown): EditToolResult => {
       if (!(error instanceof EditError)) throw error;
       this.log.write('info', 'edits.tool.rejected', { tool: name, code: error.code, failures: this.failures });
@@ -182,37 +255,39 @@ export class EditSession {
     try {
       this.loaded ??= this.load();
       await this.loaded;
-      if (this.finished) throw new EditError('task_finished', 'The edits were applied and this task is finished.');
-      if (this.pending) throw new EditError('pending_review', 'A submission is waiting for the user. Wait for submit to return.');
+      if (this.submittedSubmission) {
+        throw new EditError('task_finished', 'Edits have already been submitted for review. Do not call any more tools.');
+      }
       const args = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
       if (name === 'set_title') {
         const cleanTitle = typeof args.title === 'string' ? args.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
         if (!cleanTitle) throw new EditError('invalid_input', 'title must be a non-empty string.');
         await this.options.titled?.(cleanTitle);
         this.log.write('info', 'edits.title.set', { length: cleanTitle.length });
-        return { result: { text: `Task title set to "${cleanTitle}".`, isError: false } };
+        return { text: `Task title set to "${cleanTitle}".`, isError: false };
       }
       if (name === 'read_plan') {
-        const plan = await this.readPlan();
+        const plan = await readSavedPlan(this.options.planFile);
         this.log.write('debug', 'edits.plan.read', { exists: plan !== undefined });
         return {
-          result: {
-            text: plan ?? `No plan exists for this branch yet. Use add_file with path "${WARDEN_PLAN_PATH}" to propose one.`,
-            isError: false,
-          },
+          text: plan ?? `No plan exists for this branch yet. Use add_file with path "${WARDEN_PLAN_PATH}" to propose one.`,
+          isError: false,
         };
       }
-      if (name === 'submit') return { result: this.submit(args, signal).catch(fail) };
+      if (name === 'submit') return await this.submit(args, signal);
       if (name === 'remove_edit') {
         if (!Number.isSafeInteger(args.id)) throw new EditError('invalid_input', 'id must be an edit number.');
         await this.replace(removeEdit(this.list, args.id as number));
         this.options.editActivity?.({ action: 'removed', count: this.list.records.length });
-      } else if (name === 'add_edit' || name === 'add_file') await this.add(name, args);
-      else throw new EditError('invalid_input', `Unknown tool ${name}.`);
+      } else if (name === 'add_edit' || name === 'add_file') {
+        await this.add(name, args);
+      } else {
+        throw new EditError('invalid_input', `Unknown tool ${name}.`);
+      }
       this.log.write('info', 'edits.tool.ok', { tool: name, records: this.list.records.length });
-      return { result: { text: `Current edits:\n${editSummary(this.list)}`, isError: false } };
+      return { text: `Current edits:\n${editSummary(this.list)}`, isError: false };
     } catch (error) {
-      return { result: fail(error) };
+      return fail(error);
     }
   }
 
@@ -231,15 +306,15 @@ export class EditSession {
     if (this.failures >= this.maxFailures)
       throw new EditError('retry_limit', `${this.maxFailures} edits in a row were rejected. Stop adding edits and tell the user what went wrong.`);
     try {
-      const file = await this.resolveTarget(args.path);
+      const file = await resolveEditTarget(this.options.root, this.options.planFile, args.path);
       if (name === 'add_file') {
         if (typeof args.content !== 'string') throw new EditError('invalid_input', 'content must be a string.');
-        const exists = file.isPlan ? (await this.readPlan()) !== undefined : !!(await lstat(file.absolute).catch(missing));
+        const exists = file.isPlan ? (await readSavedPlan(this.options.planFile)) !== undefined : !!(await lstat(file.absolute).catch(missing));
         await this.replace(addFile(this.list, exists, { path: file.relative, content: args.content }).list);
       } else {
         if (typeof args.old_text !== 'string' || typeof args.new_text !== 'string')
           throw new EditError('invalid_input', 'old_text and new_text must be strings.');
-        const original = file.isPlan ? await this.readPlan() : await this.read(file.absolute);
+        const original = file.isPlan ? await readSavedPlan(this.options.planFile) : await readRegularFile(file.absolute);
         await this.replace(addEdit(this.list, original, { path: file.relative, oldText: args.old_text, newText: args.new_text }).list);
       }
       this.options.editActivity?.({ action: 'editing', path: file.relative, count: this.list.records.length });
@@ -252,6 +327,9 @@ export class EditSession {
 
   private async submit(args: Record<string, unknown>, signal: AbortSignal): Promise<EditToolResult> {
     if (!this.list.records.length) throw new EditError('nothing_to_submit', 'There are no edits to submit.');
+    if (signal.aborted) {
+      return { text: 'The submission was withdrawn before saving. Nothing was applied.', isError: true };
+    }
     if (typeof args.title === 'string') {
       const cleanTitle = args.title.replace(/\s+/g, ' ').trim().slice(0, 120);
       if (cleanTitle) await this.options.titled?.(cleanTitle);
@@ -259,110 +337,20 @@ export class EditSession {
     const submission: EditSubmission = {
       id: randomUUID(),
       summary: typeof args.summary === 'string' ? args.summary.slice(0, 4_000) : '',
+      submittedAt: new Date().toISOString(),
       records: this.list.records,
     };
-    this.pending = submission;
+    await this.options.submitted?.(submission);
+    if (signal.aborted) {
+      this.log.write('info', 'edits.submit.withdrawn', { submission: submission.id, aborted: true });
+      return { text: 'The submission was withdrawn before saving. Nothing was applied.', isError: true };
+    }
+    this.submittedSubmission = submission;
     this.options.changed?.();
-    this.log.write('info', 'edits.submit.waiting', { submission: submission.id, records: submission.records.length });
-    let verdict: EditVerdict;
-    try {
-      verdict = await this.options.review(submission, signal);
-    } catch (error) {
-      this.log.write('info', 'edits.submit.withdrawn', { submission: submission.id, aborted: signal.aborted });
-      if (!signal.aborted) throw error;
-      return { text: 'The submission was withdrawn before the user decided. Nothing was applied.', isError: true };
-    } finally {
-      this.pending = undefined;
-      this.options.changed?.();
-    }
-    if (verdict.decision === 'reject') {
-      this.failures = 0;
-      this.log.write('info', 'edits.submit.rejected', { submission: submission.id });
-      return { text: `The user did not accept these edits. Their feedback:\n${verdict.comment}\n\nCurrent edits:\n${editSummary(this.list)}`, isError: false };
-    }
-    if (verdict.decision === 'stale') {
-      this.failures = 0;
-      this.log.write('info', 'edits.submit.stale', { submission: submission.id, failed: verdict.failures.map((row) => row.id).join(',') });
-      this.options.stale?.(verdict.failures);
-      const lines = verdict.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}.`).join('\n');
-      const feedbackBlock = verdict.comment?.trim() ? `\n\nTheir feedback:\n${verdict.comment.trim()}` : '';
-      return {
-        text: `Nothing was applied. The user changed files after you read them.\n${lines}${feedbackBlock}\nRead each file again, remove those edits, add them against the new content, then submit again.\n\nCurrent edits:\n${editSummary(this.list)}`,
-        isError: true,
-      };
-    }
-    return this.apply(submission);
-  }
-
-  /** Read every target, match all records again, then write. A failed match writes nothing. */
-  private async apply(submission: EditSubmission): Promise<EditToolResult> {
-    const files = new Map<string, { absolute: string; isPlan: boolean; content: string | undefined }>();
-    for (const row of this.list.records) {
-      if (files.has(row.path)) continue;
-      const target = await this.resolveTarget(row.path);
-      files.set(row.path, {
-        absolute: target.absolute,
-        isPlan: target.isPlan,
-        content: target.isPlan ? await this.readPlan() : await this.read(target.absolute),
-      });
-    }
-    const plan = planEdits(this.list, (file) => files.get(file)!.content);
-    if (!plan.ok) {
-      this.failures = 0;
-      this.log.write('info', 'edits.apply.stale', { submission: submission.id, failed: plan.failures.map((row) => row.id).join(',') });
-      this.options.stale?.(plan.failures);
-      const lines = plan.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}.`).join('\n');
-      return {
-        text: `Nothing was applied. The user changed files after you read them.\n${lines}\nRead each file again, remove those edits, add them against the new content, then submit again.\n\nCurrent edits:\n${editSummary(this.list)}`,
-        isError: true,
-      };
-    }
-    const written: string[] = [];
-    try {
-      for (const write of plan.writes) {
-        const { absolute, isPlan } = files.get(write.path)!;
-        if (isPlan) {
-          await replaceFile(absolute, write.content);
-        } else {
-          if (write.create) await mkdir(path.dirname(absolute), { recursive: true });
-          // wx: a file that appeared since the check above is the user's and must not be replaced.
-          await writeFile(absolute, write.content, { flag: write.create ? 'wx' : 'w' });
-        }
-        written.push(write.path);
-        this.log.write('debug', 'edits.apply.written', { submission: submission.id, created: write.create, plan: isPlan });
-      }
-    } catch (error) {
-      this.log.write('error', 'edits.apply.failed', { submission: submission.id, written: written.length, total: plan.writes.length });
-      throw new Error(
-        `Applying the edits failed after writing ${written.length} of ${plan.writes.length} files (${written.join(', ') || 'none'}): ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-    this.finished = true;
-    await this.replace(emptyEditList());
-    this.log.write('info', 'edits.apply.ok', { submission: submission.id, files: written.length });
-    this.options.applied(submission);
-    return { text: 'The user accepted the edits and they were applied. This task is finished; do not call any more tools.', isError: false };
-  }
-
-  private async read(absolute: string) {
-    const info = await lstat(absolute).catch(missing);
-    if (!info) return undefined;
-    if (!info.isFile()) throw new EditError('invalid_input', 'The path is not a regular file.');
-    return readFile(absolute, 'utf8');
-  }
-
-  private async readPlan(): Promise<string | undefined> {
-    if (!this.options.planFile) throw new EditError('invalid_input', 'Branch planning is not configured for this session.');
-    const saved = await this.read(this.options.planFile);
-    return saved !== undefined && saved.trim().length > 0 ? saved : undefined;
-  }
-
-  private async resolveTarget(input: unknown): Promise<{ absolute: string; relative: string; isPlan: boolean }> {
-    if (isPlanPath(input)) {
-      if (!this.options.planFile) throw new EditError('invalid_input', 'Branch planning is not configured for this session.');
-      return { absolute: this.options.planFile, relative: WARDEN_PLAN_PATH, isPlan: true };
-    }
-    const resolved = await resolveInRoot(this.options.root, input);
-    return { ...resolved, isPlan: false };
+    this.log.write('info', 'edits.submit.saved', { submission: submission.id, records: submission.records.length });
+    return {
+      text: 'Your edits have been submitted and saved for the user to review. This turn is complete; do not call any more tools.',
+      isError: false,
+    };
   }
 }

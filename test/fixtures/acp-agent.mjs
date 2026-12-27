@@ -140,6 +140,14 @@ async function openMcp() {
   };
 }
 
+function parsePreloadedEditIds(promptText) {
+  const byPath = new Map();
+  for (const match of promptText.matchAll(/^#(\d+)\s+([^\s:]+):/gm)) {
+    byPath.set(match[2], Number(match[1]));
+  }
+  return byPath;
+}
+
 async function handleWorkbenchPrompt(id, text) {
   if (text === 'Hold task' || text === 'Second task' || text.includes('VARIANT_HOLD')) return;
   if (text === 'Talk without submitting') {
@@ -148,6 +156,105 @@ async function handleWorkbenchPrompt(id, text) {
   }
   const mcp = await openMcp();
   try {
+    if (text.startsWith('[Warden Revision Turn]')) {
+      appendFileSync(`${journal}.submits`, `${JSON.stringify(text)}\n`);
+      const byPath = parsePreloadedEditIds(text);
+
+      if (text.includes('WAIT_FOR_GATE')) {
+        writeFileSync(`${journal}.working`, '1');
+        const deadline = Date.now() + 15_000;
+        while (!existsSync(`${journal}.release`) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+        try {
+          unlinkSync(`${journal}.release`);
+        } catch {}
+        try {
+          unlinkSync(`${journal}.working`);
+        } catch {}
+        await mcp.call('submit', { summary: 'Addressed gated comment' });
+        answer(id, 'Addressed gated comment');
+        return;
+      }
+
+      if (text.includes('Original task request:\nMulti-run greeting')) {
+        const readmeEditId = byPath.get('README.md') ?? 1;
+        await mcp.call('remove_edit', { id: readmeEditId });
+        const latest = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trim();
+        await mcp.call('add_edit', {
+          path: 'README.md',
+          old_text: latest,
+          new_text: text.includes('Add exclamation') ? 'Minimal Greeting!' : 'Revised Greeting',
+        });
+        await mcp.call('submit', { summary: 'Revised minimal greeting' });
+        answer(id, 'Revised multi-run candidate');
+        return;
+      }
+
+      if (text.includes('Original task request:\nRename the greeting')) {
+        if (text.includes('Revise note')) {
+          const noteId = byPath.get('notes/new.txt') ?? 2;
+          await mcp.call('remove_edit', { id: noteId });
+          await mcp.call('add_file', { path: 'notes/new.txt', content: 'Revised note\n' });
+        } else if (text.includes('Say Hello instead')) {
+          const noteId = byPath.get('notes/new.txt');
+          if (noteId && noteId !== 2) {
+            await mcp.call('remove_edit', { id: noteId });
+            await mcp.call('add_file', { path: 'notes/new.txt', content: 'New\n' });
+          }
+        }
+        if (text.includes('cannot be applied')) {
+          const readmeId = byPath.get('README.md') ?? 1;
+          const current = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trim();
+          await mcp.call('remove_edit', { id: readmeId });
+          await mcp.call('add_edit', { path: 'README.md', old_text: current, new_text: 'Proposed' });
+        }
+        const summary = text.includes('cannot be applied')
+          ? 'Updated against current file'
+          : text.includes('Revise note')
+            ? 'Revised note from queued comment'
+            : 'Resubmitted after rejection';
+        await mcp.call('submit', { summary });
+        answer(id, 'Revised greeting changes');
+        return;
+      }
+
+      if (text.includes('Original task request:\nEdit footer line')) {
+        const editId = byPath.get('README.md') ?? 1;
+        await mcp.call('remove_edit', { id: editId });
+        const lines = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trimEnd().split('\n');
+        const footerLine = lines.at(-1) ?? '';
+        await mcp.call('add_edit', { path: 'README.md', old_text: footerLine, new_text: 'Footer: v2' });
+        await mcp.call('submit', { summary: 'Repaired footer line' });
+        answer(id, 'Updated footer');
+        return;
+      }
+
+      if (text.includes('Original task request:\nPlan ')) {
+        const planEditId = byPath.get('warden:plan.md') ?? 1;
+        await mcp.call('remove_edit', { id: planEditId });
+        const latestPlan = (await mcp.call('read_plan', {})).result?.content?.[0]?.text ?? '';
+        if (latestPlan.startsWith('No plan exists')) {
+          await mcp.call('add_file', {
+            path: 'warden:plan.md',
+            content: text.includes('Add third step')
+              ? '# Release Plan\n\nCoordinate greeting rollout.\n\n## Steps\n- [ ] Update greeting header\n- [ ] Add rollout note\n- [ ] Verify release notes\n'
+              : '# Release Plan\n\nCoordinate greeting rollout (revised).\n\n## Steps\n- [ ] Update greeting header\n- [ ] Add rollout note\n',
+          });
+        } else {
+          const lastLine = latestPlan.trimEnd().split('\n').at(-1) ?? '';
+          await mcp.call('add_edit', {
+            path: 'warden:plan.md',
+            old_text: lastLine,
+            new_text: `${lastLine}\n- [ ] Follow-up check`,
+          });
+        }
+        await mcp.call('submit', { summary: 'Revised branch release plan' });
+        answer(id, 'Updated branch plan');
+        return;
+      }
+    }
+
     if (text.startsWith('Long verbose prompt:')) {
       writeFileSync(`${journal}.naming-wait`, '1');
       const d1 = Date.now() + 15_000;
@@ -191,74 +298,16 @@ async function handleWorkbenchPrompt(id, text) {
       if (!minimal) {
         await mcp.call('add_file', { path: 'notes/multi.txt', content: 'Thorough extra note\n' });
       }
-      let readmeEditId = 1;
-      let reply = await mcp.call('submit', { summary: minimal ? 'Minimal 1-line greeting' : 'Thorough greeting with note' });
-      while (reply.result.isError || reply.result.content[0].text.includes('Their feedback:')) {
-        const feedback = reply.result.content[0].text;
-        appendFileSync(`${journal}.submits`, `${JSON.stringify(feedback)}\n`);
-        await mcp.call('remove_edit', { id: readmeEditId });
-        const latest = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trim();
-        const added = await mcp.call('add_edit', {
-          path: 'README.md',
-          old_text: latest,
-          new_text: feedback.includes('Add exclamation') ? 'Minimal Greeting!' : 'Revised Greeting',
-        });
-        const match = /#(\d+)\s+README\.md/.exec(added.result?.content?.[0]?.text ?? '');
-        if (match) readmeEditId = Number(match[1]);
-        reply = await mcp.call('submit', { summary: 'Revised minimal greeting' });
-      }
+      await mcp.call('submit', { summary: minimal ? 'Minimal 1-line greeting' : 'Thorough greeting with note' });
       answer(id, 'Finished multi-run candidate');
       return;
     }
     if (text === 'Rename the greeting') {
       await mcp.call('add_edit', { path: 'README.md', old_text: 'Baseline', new_text: 'Proposed' });
       await mcp.call('add_file', { path: 'notes/new.txt', content: 'New\n' });
-      let readmeId = 1;
-      let noteId = 2;
-      let reply = await mcp.call('submit', { summary: 'Change the greeting' });
-      while (reply.result.isError || reply.result.content[0].text.includes('Their feedback:')) {
-        const feedback = reply.result.content[0].text;
-        appendFileSync(`${journal}.submits`, `${JSON.stringify(feedback)}\n`);
-        if (feedback.includes('WAIT_FOR_GATE')) {
-          writeFileSync(`${journal}.working`, '1');
-          const deadline = Date.now() + 15_000;
-          while (!existsSync(`${journal}.release`) && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 15));
-          }
-          try {
-            unlinkSync(`${journal}.release`);
-          } catch {}
-          try {
-            unlinkSync(`${journal}.working`);
-          } catch {}
-          reply = await mcp.call('submit', { summary: 'Addressed gated comment' });
-        } else if (feedback.includes('Revise note')) {
-          await mcp.call('remove_edit', { id: noteId });
-          const addedNote = await mcp.call('add_file', { path: 'notes/new.txt', content: 'Revised note\n' });
-          const noteMatch = /#(\d+)\s+notes\/new\.txt/.exec(addedNote.result?.content?.[0]?.text ?? '');
-          noteId = noteMatch ? Number(noteMatch[1]) : noteId + 1;
-          reply = await mcp.call('submit', { summary: 'Revised note from queued comment' });
-        } else if (feedback.includes('Say Hello instead')) {
-          if (noteId !== 2) {
-            await mcp.call('remove_edit', { id: noteId });
-            const addedNote = await mcp.call('add_file', { path: 'notes/new.txt', content: 'New\n' });
-            const noteMatch = /#(\d+)\s+notes\/new\.txt/.exec(addedNote.result?.content?.[0]?.text ?? '');
-            noteId = noteMatch ? Number(noteMatch[1]) : noteId + 1;
-          }
-          reply = await mcp.call('submit', { summary: 'Resubmitted after rejection' });
-        } else if (feedback.includes('cannot be applied')) {
-          const current = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trim();
-          await mcp.call('remove_edit', { id: readmeId });
-          const addedReadme = await mcp.call('add_edit', { path: 'README.md', old_text: current, new_text: 'Proposed' });
-          const readmeMatch = /#(\d+)\s+README\.md/.exec(addedReadme.result?.content?.[0]?.text ?? '');
-          if (readmeMatch) readmeId = Number(readmeMatch[1]);
-          reply = await mcp.call('submit', { summary: 'Updated against current file' });
-        } else {
-          reply = await mcp.call('submit', { summary: 'Resubmitted after rejection' });
-        }
-      }
+      const reply = await mcp.call('submit', { summary: 'Change the greeting' });
       appendFileSync(`${journal}.submits`, `${JSON.stringify(reply.result.content[0].text)}\n`);
-      answer(id, 'Applied greeting changes');
+      answer(id, 'Proposed greeting changes');
       return;
     }
     if (text.startsWith('Propose edits that implement the TODO comment at greet.js:2')) {
@@ -273,19 +322,7 @@ async function handleWorkbenchPrompt(id, text) {
     }
     if (text === 'Edit footer line') {
       await mcp.call('add_edit', { path: 'README.md', old_text: 'Footer: v1', new_text: 'Footer: v2' });
-      let editId = 1;
-      let reply = await mcp.call('submit', { summary: 'Update footer line' });
-      while (reply.result.isError || reply.result.content[0].text.includes('Their feedback:')) {
-        const feedback = reply.result.content[0].text;
-        appendFileSync(`${journal}.submits`, `${JSON.stringify(feedback)}\n`);
-        await mcp.call('remove_edit', { id: editId });
-        const lines = readFileSync(path.join(process.cwd(), 'README.md'), 'utf8').trimEnd().split('\n');
-        const footerLine = lines.at(-1) ?? '';
-        const added = await mcp.call('add_edit', { path: 'README.md', old_text: footerLine, new_text: 'Footer: v2' });
-        const match = /#(\d+)\s+README\.md/.exec(added.result?.content?.[0]?.text ?? '');
-        if (match) editId = Number(match[1]);
-        reply = await mcp.call('submit', { summary: 'Repaired footer line' });
-      }
+      await mcp.call('submit', { summary: 'Update footer line' });
       answer(id, 'Updated footer');
       return;
     }
@@ -298,48 +335,19 @@ async function handleWorkbenchPrompt(id, text) {
     if (text.startsWith('Plan ')) {
       const planRead = await mcp.call('read_plan', {});
       const currentPlan = planRead.result?.content?.[0]?.text ?? '';
-      let planEditId = 1;
       if (currentPlan.startsWith('No plan exists')) {
         await mcp.call('add_file', {
           path: 'warden:plan.md',
           content: '# Release Plan\n\nCoordinate greeting rollout.\n\n## Steps\n- [ ] Update greeting header\n- [ ] Add rollout note\n',
         });
       } else {
-        const added = await mcp.call('add_edit', {
+        await mcp.call('add_edit', {
           path: 'warden:plan.md',
           old_text: '- [ ] Add rollout note',
           new_text: '- [ ] Add rollout note\n- [ ] Verify release notes',
         });
-        const match = /#(\d+)\s+warden:plan\.md/.exec(added.result?.content?.[0]?.text ?? '');
-        if (match) planEditId = Number(match[1]);
       }
-      let reply = await mcp.call('submit', { summary: 'Propose branch release plan' });
-      while (reply.result.isError || reply.result.content[0].text.includes('Their feedback:')) {
-        const feedback = reply.result.content[0].text;
-        appendFileSync(`${journal}.submits`, `${JSON.stringify(feedback)}\n`);
-        await mcp.call('remove_edit', { id: planEditId });
-        const latestPlan = (await mcp.call('read_plan', {})).result?.content?.[0]?.text ?? '';
-        if (latestPlan.startsWith('No plan exists')) {
-          const added = await mcp.call('add_file', {
-            path: 'warden:plan.md',
-            content: feedback.includes('Add third step')
-              ? '# Release Plan\n\nCoordinate greeting rollout.\n\n## Steps\n- [ ] Update greeting header\n- [ ] Add rollout note\n- [ ] Verify release notes\n'
-              : '# Release Plan\n\nCoordinate greeting rollout (revised).\n\n## Steps\n- [ ] Update greeting header\n- [ ] Add rollout note\n',
-          });
-          const match = /#(\d+)\s+warden:plan\.md/.exec(added.result?.content?.[0]?.text ?? '');
-          if (match) planEditId = Number(match[1]);
-        } else {
-          const lastLine = latestPlan.trimEnd().split('\n').at(-1) ?? '';
-          const added = await mcp.call('add_edit', {
-            path: 'warden:plan.md',
-            old_text: lastLine,
-            new_text: `${lastLine}\n- [ ] Follow-up check`,
-          });
-          const match = /#(\d+)\s+warden:plan\.md/.exec(added.result?.content?.[0]?.text ?? '');
-          if (match) planEditId = Number(match[1]);
-        }
-        reply = await mcp.call('submit', { summary: 'Revised branch release plan' });
-      }
+      await mcp.call('submit', { summary: 'Propose branch release plan' });
       answer(id, 'Updated branch plan');
       return;
     }

@@ -25,16 +25,18 @@ feedback from a submission decision arrives.
 | `add_edit` | `path`, `old_text`, `new_text` | Current edits, one line each: number, path, first line of the original text |
 | `add_file` | `path`, `content` | Current edits; fails if the path exists |
 | `remove_edit` | `id` | Current edits; removes either kind of record |
-| `submit` | `summary`, optional `title` | Returns only after the user decides |
+| `submit` | `summary`, optional `title` | Persists the submission for review and completes the proposal turn immediately |
 
-`submit` stays pending while the user reviews. A comment from the user returns to the running turn
-as the result and keeps the list. A rejection sends nothing back: the agent session is closed and
-the list is removed. An acceptance matches every record again in the files as they are
-then. If all still match exactly once, Warden writes them and the task is finished; otherwise
-nothing is written and the result names each record that no longer applies so the running turn can
-redo it. There is no three-way merge and there are no conflict markers. The list cannot change
-while a submission is pending. If the agent cancels the call or its process exits, the submission
-is withdrawn.
+`submit` is stateless: it saves the submission summary and `review` phase on disk and completes the
+agent's proposal turn immediately so its agent process closes. Waiting submissions survive window
+reloads and are shared across the CLI, VS Code and Neovim. A comment from the user keeps the saved
+edit list and launches a stateless revision turn (`buildRevisionPrompt`) carrying the original
+prompt, previous summary, pre-loaded edit list and feedback. A rejection discards the saved list
+with zero model calls. An acceptance (`applyEditList`) matches every record again in the files as
+they are then with zero model calls: if all still match exactly once, Warden writes them and the
+task is finished; otherwise nothing is written and a stateless revision turn starts with each
+record that no longer applies so the agent can repair it. There is no three-way merge and there are
+no conflict markers.
 
 ## Two ways to reach a model
 
@@ -43,10 +45,8 @@ either of two transports.
 
 **Messages API.** `EditAgent` calls the Anthropic Messages API and runs the loop itself. The model
 has nine tools and nothing else: `read_file`, `list_files`, `search_files` and the six above.
-It cannot write a file or run a command, because no such tool exists. `submit` is an ordinary
-awaited call with no timeout. Accepting a submission ends the loop without another request.
-`ApiSession` runs one task turn for the workbench, and `scripts/edit-agent.ts` runs the agent from
-a terminal.
+It cannot write a file or run a command, because no such tool exists. Once `submit` succeeds, the
+turn completes immediately without another API request.
 
 **ACP.** An ACP agent owns its tools, and the protocol lets a client add tools only as MCP servers
 named in `session/new`. `EditToolServer` listens on a local socket inside a directory private to
@@ -57,9 +57,9 @@ Warden approves its own six MCP tools and any non-mutating tools matched by
 `warden.acpAllowedTools` (or the profile's `allowedTools`), and answers permission requests for
 edits, deletions, moves and commands with the one-time rejection the agent offers, or cancels them
 when it offers none. That stops an agent that asks before writing. It does not stop one configured
-to write without asking, so the agent's read-only or ask-first mode still has to be selected. How
-long an agent waits for an MCP tool result is the agent's setting too: a waiting `submit` can time
-out there unless that limit is raised.
+to write without asking, so the agent's read-only or ask-first mode still has to be selected. Because
+`submit` saves the submission and returns immediately, no MCP tool call stays open while the user
+reviews.
 
 Paths are relative to the user's folder, except the reserved virtual path `warden:plan.md`, which
 targets the external Markdown plan for the task's branch (`PlanStore`) so planning and checking off

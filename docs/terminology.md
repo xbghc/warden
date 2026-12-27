@@ -14,10 +14,10 @@ paths, agent-provided text and file content keep their original language and spe
 | Edit | One exact replacement in one file: path, original text, new text. Always written against the user's file. |
 | New file | A path and the complete content of a file that does not exist yet. |
 | Edit list | A task's numbered edits and new files. Numbers are never reused. |
-| Submission | The edit list as the agent handed it over with `submit`, waiting for one decision. |
+| Submission | The edit list as the agent persisted it with `submit`, waiting on disk for one decision across any front end. |
 | Review | Reading a submission as native diffs of the current file against the proposed content. |
-| Comment | The user's request for changes to a waiting submission: an inline diff comment, or typed text in the CLI. It returns to the running agent as the `submit` result and the edit list is kept. |
-| Accept / Reject | The user's decision on a whole submission. Accept applies it; Reject discards it and sends the agent nothing. |
+| Comment | The user's request for changes to a submission: an inline diff comment in VS Code or Neovim, or `warden comment` in the CLI. It keeps the saved edit list and starts a stateless revision turn. |
+| Accept / Reject | The user's decision on a whole submission. Accept applies it directly from disk with zero model calls; Reject discards it with zero model calls. |
 | Apply | Matching every edit again in the current files and writing all of them, or none. Only an accepted submission is applied. |
 | Applied | The status of a task whose submission was applied. The task is finished. |
 | Multi-Run / Candidate | Multi-Run starts every slot of `warden.multiRunAgents` in parallel for one task. Each is a candidate with its own agent session and edit list; accepting one discards the others. |

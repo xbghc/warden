@@ -1,5 +1,29 @@
 export { TaskStore, dataDirectory } from './tasks.js';
 export { PlanStore } from './plan-store.js';
+export { DataDirectoryWatcher, RunStore, editsFilePath, parsePersistedTaskRun, removeTaskArtifacts } from './runs.js';
+export type {
+  CandidatePhase,
+  CandidateTarget,
+  PersistedCandidateState,
+  PersistedPendingRevision,
+  PersistedSubmissionMeta,
+  PersistedTaskRun,
+  PersistedWorkerOwner,
+} from './runs.js';
+export {
+  acceptPersistedCandidate,
+  branchMismatchMessage,
+  commentOnPersistedCandidate,
+  executeCandidateTurn,
+  flushPersistedQueuedComments,
+  rejectPersistedCandidate,
+  removePersistedQueuedComment,
+  resolveCandidateSelector,
+  signalForeignWorker,
+  startStaleRevisionIfReview,
+  stopPersistedTask,
+} from './coordinator.js';
+export type { AcceptCandidateResult, CandidateTurnOutcome, CommentCandidateResult, ExecuteCandidateTurnOptions } from './coordinator.js';
 export { withFileLock } from './lock.js';
 export { WardenError } from './errors.js';
 export { processExited } from './liveness.js';
@@ -8,9 +32,10 @@ export { checkedOut } from './branch.js';
 export type { CheckedOut } from './branch.js';
 export { PerformanceLog, PerformanceSpan } from './performance.js';
 export type { PerformanceOutcome, PerformanceRecord, PerformanceStage } from './performance.js';
-export { EDIT_INSTRUCTIONS, PLAN_INSTRUCTIONS } from './edits/instructions.js';
-export { EDIT_TOOL_SPECS, EditSession, fileEditStore, resolveInRoot } from './edits/session.js';
-export type { EditSessionOptions, EditStore, EditSubmission, EditToolResult, EditVerdict } from './edits/session.js';
+export { EDIT_INSTRUCTIONS, PLAN_INSTRUCTIONS, buildRevisionPrompt } from './edits/instructions.js';
+export type { RevisionPromptInput } from './edits/instructions.js';
+export { EDIT_TOOL_SPECS, EditSession, applyEditList, fileEditStore, resolveInRoot } from './edits/session.js';
+export type { ApplyEditListResult, EditSessionOptions, EditStore, EditSubmission, EditToolResult } from './edits/session.js';
 export { EditToolServer } from './edits/mcp.js';
 export { previewEdits, readEditList, readPlanFileContent } from './edits/preview.js';
 export type { EditPreview, EditPreviewFile, PreviewEditsOptions } from './edits/preview.js';
