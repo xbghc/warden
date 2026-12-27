@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { replaceFile } from './atomic.js';
 import { withFileLock } from './lock.js';
-import { TaskStore } from './tasks.js';
+import { TaskStore, dataDirectory } from './tasks.js';
 
 let directory: string;
 beforeEach(async () => {
@@ -97,6 +97,11 @@ describe('TaskStore', () => {
     );
     const saved = (await store().load()).tasks;
     expect(saved.map((task) => task.id).sort()).toEqual(created.map((task) => task.id).sort());
+  });
+
+  it('derives the same dataDirectory on Windows regardless of drive-letter or directory casing', () => {
+    const env = { XDG_DATA_HOME: '/xdg' };
+    expect(dataDirectory('C:\\Users\\Dev\\Project', env, 'win32')).toBe(dataDirectory('c:\\users\\dev\\project', env, 'win32'));
   });
 });
 

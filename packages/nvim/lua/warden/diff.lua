@@ -715,7 +715,8 @@ local function attach_review_keymaps(buf)
     local side = vim.api.nvim_get_current_win() == sess.left_win and "current" or "proposed"
     local task = find_task(rpc.state, sess.task_id)
     local cand = task and pick_candidate(task, sess.run_id) or nil
-    local file = cand and (cand.files or {})[sess.file_idx] or nil
+    local active_files = cand and (#(cand.files or {}) > 0 and cand.files or (sess.last_files_run_id == cand.runId and sess.last_files or {})) or {}
+    local file = active_files[sess.file_idx]
     if not file then
       return
     end
@@ -744,7 +745,8 @@ local function attach_review_keymaps(buf)
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
     local task = find_task(rpc.state, sess.task_id)
     local cand = task and pick_candidate(task, sess.run_id) or nil
-    local file = cand and (cand.files or {})[sess.file_idx] or nil
+    local active_files = cand and (#(cand.files or {}) > 0 and cand.files or (sess.last_files_run_id == cand.runId and sess.last_files or {})) or {}
+    local file = active_files[sess.file_idx]
     if not file then
       return
     end
@@ -767,14 +769,16 @@ local function attach_review_keymaps(buf)
     end
     local task = find_task(rpc.state, sess.task_id)
     local cand = task and pick_candidate(task, sess.run_id) or nil
-    local file = cand and (cand.files or {})[sess.file_idx] or nil
-    if not cand or not file then
+    local active_files = cand and (#(cand.files or {}) > 0 and cand.files or (sess.last_files_run_id == cand.runId and sess.last_files or {})) or {}
+    local file = active_files[sess.file_idx]
+    local active_path = (file and file.path) or sess.file_path
+    if not cand or not active_path then
       return
     end
     local line = vim.api.nvim_win_get_cursor(0)[1]
     local target_id
     for _, item in ipairs(cand.queuedCommentItems or {}) do
-      if item.path == file.path and line >= item.startLine and line <= item.endLine then
+      if item.path == active_path and line >= item.startLine and line <= item.endLine then
         target_id = item.id
         break
       end
@@ -847,20 +851,29 @@ local function render_session(opts)
   sess.run_id = cand.runId
 
   local files = cand.files or {}
+  if cand.status == "review" and #files > 0 then
+    sess.last_files = files
+    sess.last_files_run_id = cand.runId
+  end
   if #files == 0 then
-    local empty_sig = session_signature(task, cand, nil)
-    sess.last_sig = empty_sig
-    -- Candidate is running/revising right now; keep right buffer waiting for next submission without stealing focus.
-    if sess.right_win and vim.api.nvim_win_is_valid(sess.right_win) then
-      pcall(
-        vim.api.nvim_set_option_value,
-        "winbar",
-        string.format(" %%#WardenRunning#%s — %s%%* │ q:Close", cand.label:gsub("%%", "%%%%"), cand.statusLabel:gsub("%%", "%%%%")),
-        { win = sess.right_win }
-      )
+    local cached = (sess.last_files_run_id == cand.runId) and sess.last_files or nil
+    if should_focus and cached and #cached > 0 then
+      files = cached
+    else
+      local empty_sig = session_signature(task, cand, nil)
+      sess.last_sig = empty_sig
+      -- Candidate is running/revising right now; keep right buffer waiting for next submission without stealing focus.
+      if sess.right_win and vim.api.nvim_win_is_valid(sess.right_win) then
+        pcall(
+          vim.api.nvim_set_option_value,
+          "winbar",
+          string.format(" %%#WardenRunning#%s — %s%%* │ q:Close", cand.label:gsub("%%", "%%%%"), cand.statusLabel:gsub("%%", "%%%%")),
+          { win = sess.right_win }
+        )
+      end
+      render_comment_extmarks()
+      return
     end
-    render_comment_extmarks()
-    return
   end
 
   -- Clear sent comment placeholders once a revised submission is live.
@@ -1021,6 +1034,9 @@ function M.step_file(delta)
   local task = find_task(rpc.state, sess.task_id)
   local cand = task and pick_candidate(task, sess.run_id) or nil
   local files = cand and (cand.files or {}) or {}
+  if #files == 0 and cand and sess.last_files_run_id == cand.runId then
+    files = sess.last_files or {}
+  end
   if #files <= 1 then
     return
   end

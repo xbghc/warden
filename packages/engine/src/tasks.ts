@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { replaceFile } from './atomic.js';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -8,10 +9,22 @@ import type { Task, TaskAgent, WardenState } from '@warden/shared';
 import { WardenError } from './errors.js';
 import { withFileLock } from './lock.js';
 
+export function normalizeFolderKey(folder: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== 'win32') return folder;
+  let resolved = path.win32.resolve(folder);
+  try {
+    resolved = realpathSync.native(resolved);
+  } catch {
+    // Keep the resolved path when the folder does not exist on disk yet.
+  }
+  return resolved.toLowerCase();
+}
+
 /** Warden's records live outside the user's folder, one directory per folder. */
-export function dataDirectory(folder: string, env: NodeJS.ProcessEnv = process.env): string {
+export function dataDirectory(folder: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
   const base = env.XDG_DATA_HOME?.trim() ? env.XDG_DATA_HOME : path.join(os.homedir(), '.local', 'share');
-  return path.join(base, 'warden', createHash('sha1').update(folder).digest('hex').slice(0, 12));
+  const key = normalizeFolderKey(folder, platform);
+  return path.join(base, 'warden', createHash('sha1').update(key).digest('hex').slice(0, 12));
 }
 
 const emptyState = (): WardenState => ({ schemaVersion: 3, tasks: [] });

@@ -493,10 +493,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           run.candidates.map(async (cand): Promise<RpcCandidateSnapshot> => {
             const { status, statusLabel, canStop } = candidateStatus(task.id, cand);
             const editsFile = editsFilePath(dir, task.id, run.multi, cand.runId);
-            const preview =
-              cand.phase === 'review' || (cand.phase === 'running' && Boolean(cand.previousSummary))
-                ? await previewEditFile(editsFile, task.branch, cand.phase === 'review' ? cand.submission?.id : undefined)
-                : { files: [], notices: [] };
+            const preview = cand.phase === 'review' ? await previewEditFile(editsFile, task.branch, cand.submission?.id) : { files: [], notices: [] };
             const summary =
               status === 'review'
                 ? cand.submission?.summary
