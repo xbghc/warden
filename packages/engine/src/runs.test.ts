@@ -140,11 +140,17 @@ describe('RunStore and DataDirectoryWatcher', () => {
     try {
       await writeFile(path.join(dataDir, 'tasks.json.abc.tmp'), '{}');
       await mkdir(path.join(dataDir, 'tasks.json.lock')).catch(() => undefined);
+      await mkdir(path.join(dataDir, 'runs', 't1.json.lock')).catch(() => undefined);
       await new Promise((r) => setTimeout(r, 80));
       expect(events).toBe(0);
 
       await writeFile(path.join(dataDir, 'runs', 't1.json'), '{}');
       await vi.waitFor(() => expect(events).toBeGreaterThan(0), { timeout: 2_000 });
+
+      const afterRun = events;
+      await mkdir(path.join(dataDir, 'plans', 'no-branch'), { recursive: true });
+      await writeFile(path.join(dataDir, 'plans', 'no-branch', 'plan.md'), '- [ ] Step 1\n');
+      await vi.waitFor(() => expect(events).toBeGreaterThan(afterRun), { timeout: 2_000 });
     } finally {
       watcher.close();
     }

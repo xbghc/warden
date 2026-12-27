@@ -301,15 +301,17 @@ export class RunStore {
   }
 }
 
-function isTransientWatchFilename(name: string | null | undefined): boolean {
-  if (!name) return false;
+function isTransientWatchFilename(name: string): boolean {
   return name.endsWith('.tmp') || name.endsWith('.lock') || name.endsWith('.stale') || name.includes('.lock.');
 }
 
+type WatchedDirKind = 'root' | 'json-records' | 'plans-root' | 'plan-branch';
+
 /**
- * Watches `$XDG_DATA_HOME/warden/<id>/` (`tasks.json`, `runs/`, `edits/`, `plans/`) for changes
- * written by sibling processes (such as detached CLI runs or another editor frontend), ignoring
- * lock directories and atomic-rename `.tmp` files.
+ * Watches `$XDG_DATA_HOME/warden/<id>/` (`tasks.json`, `runs/<id>.json`, `edits/<id>.json`, `plans/<branch>/<slug>.md`)
+ * for changes written by sibling processes (such as detached CLI runs or another editor frontend),
+ * ignoring lock directories, directory-self metadata events (such as macOS FSEvents `filename = null`
+ * when `mkdir` creates a `.lock` directory) and atomic-rename `.tmp` files.
  */
 export class DataDirectoryWatcher {
   private readonly watchers = new Map<string, FSWatcher>();
@@ -324,35 +326,57 @@ export class DataDirectoryWatcher {
 
   async start(): Promise<void> {
     if (this.closed) return;
-    const dirs = [this.directory, path.join(this.directory, 'runs'), path.join(this.directory, 'edits'), path.join(this.directory, 'plans')];
+    const runsDir = path.join(this.directory, 'runs');
+    const editsDir = path.join(this.directory, 'edits');
+    const plansDir = path.join(this.directory, 'plans');
+    const dirs = [this.directory, runsDir, editsDir, plansDir];
     await Promise.all(dirs.map((dir) => mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => undefined)));
     if (this.closed) return;
 
-    for (const dir of dirs) this.watchDir(dir);
-    await this.syncPlanSubdirs();
+    this.watchDir(this.directory, 'root');
+    this.watchDir(runsDir, 'json-records');
+    this.watchDir(editsDir, 'json-records');
+    this.watchDir(plansDir, 'plans-root');
+    await this.syncPlanSubdirs(false);
   }
 
-  private async syncPlanSubdirs(): Promise<void> {
+  private async syncPlanSubdirs(notifyOnNew: boolean): Promise<void> {
     if (this.closed) return;
     const plansDir = path.join(this.directory, 'plans');
     const entries = await readdir(plansDir, { withFileTypes: true }).catch(() => []);
     if (this.closed) return;
+    let added = false;
     for (const entry of entries) {
-      if (entry.isDirectory()) {
-        this.watchDir(path.join(plansDir, entry.name));
+      if (entry.isDirectory() && !isTransientWatchFilename(entry.name)) {
+        const subDir = path.join(plansDir, entry.name);
+        if (!this.watchers.has(subDir)) {
+          this.watchDir(subDir, 'plan-branch');
+          added = true;
+        }
       }
     }
+    if (added && notifyOnNew) this.poke();
   }
 
-  private watchDir(dir: string): void {
+  private watchDir(dir: string, kind: WatchedDirKind): void {
     if (this.closed || this.watchers.has(dir)) return;
     try {
-      const plansDir = path.join(this.directory, 'plans');
       const watcher = watch(dir, (_event, filename) => {
         const name = typeof filename === 'string' ? filename : undefined;
-        if (isTransientWatchFilename(name)) return;
-        if (dir === plansDir) void this.syncPlanSubdirs();
-        this.poke();
+        if (!name || isTransientWatchFilename(name)) return;
+        if (kind === 'root') {
+          if (name === 'tasks.json') this.poke();
+          return;
+        }
+        if (kind === 'json-records') {
+          if (name.endsWith('.json')) this.poke();
+          return;
+        }
+        if (kind === 'plans-root') {
+          void this.syncPlanSubdirs(true);
+          return;
+        }
+        if (name.endsWith('.md')) this.poke();
       });
       watcher.on('error', () => {
         watcher.close();
