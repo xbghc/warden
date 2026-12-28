@@ -167,6 +167,19 @@ async function handleWorkbenchPrompt(id, text) {
       appendFileSync(`${journal}.submits`, `${JSON.stringify(text)}\n`);
       const byPath = parsePreloadedEditIds(text);
 
+      if (text.includes('Original task request:\nPanel order task')) {
+        if (text.includes('Grow alpha')) {
+          await mcp.call('remove_edit', { id: byPath.get('alpha.txt') });
+          await mcp.call('add_file', { path: 'alpha.txt', content: 'alpha\nbeta\n' });
+        }
+        if (text.includes('Drop deep')) {
+          await mcp.call('remove_edit', { id: byPath.get('src/a/deep.txt') });
+        }
+        await mcp.call('submit', { summary: 'Revised panel order files' });
+        answer(id, 'Revised panel order task');
+        return;
+      }
+
       if (text.includes('WAIT_FOR_GATE')) {
         writeFileSync(`${journal}.working`, '1');
         const deadline = Date.now() + 15_000;
@@ -307,6 +320,16 @@ async function handleWorkbenchPrompt(id, text) {
       }
       await mcp.call('submit', { summary: minimal ? 'Minimal 1-line greeting' : 'Thorough greeting with note' });
       answer(id, 'Finished multi-run candidate');
+      return;
+    }
+    if (text === 'Panel order task') {
+      // Submission order differs from the order of a directory tree, so a front end's file list can be told apart.
+      await mcp.call('add_edit', { path: 'zeta.txt', old_text: 'one', new_text: 'uno' });
+      await mcp.call('add_file', { path: 'src/b.txt', content: 'b\n' });
+      await mcp.call('add_file', { path: 'src/a/deep.txt', content: 'deep\n' });
+      await mcp.call('add_file', { path: 'alpha.txt', content: 'alpha\n' });
+      await mcp.call('submit', { summary: 'Four files in three directories' });
+      answer(id, 'Proposed panel order files');
       return;
     }
     if (text === 'Rename the greeting') {

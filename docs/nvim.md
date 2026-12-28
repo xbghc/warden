@@ -76,7 +76,7 @@ Opens a centered dual-pane floating panel:
 | `j` / `k` | Select task or candidate row |
 | `1` / `2` / `3` / `4` | Switch `Active`, `Review`, `Applied`, `Branches` view |
 | `<Tab>` / `<S-Tab>` (`]a` / `[a`) | Cycle Multi-Run candidate slots |
-| `<CR>` | Close Cockpit and open Fullscreen Native Dual-Pane Review Diff |
+| `<CR>` | Close Cockpit and open the Fullscreen Native Review Diff |
 | `a` | Accept selected candidate (refuses when target buffers have unsaved changes; runs `:checktime` after writing) |
 | `r` | Reject and discard selected candidate (removes task if no candidates remain; use `gc` in Review Diff to request changes) |
 | `x` / `X` | Stop selected candidate / Stop all running candidates of the task |
@@ -93,16 +93,41 @@ Opens a dedicated Neovim tabpage comparing your current file on the left against
 `warden://proposed/...` snapshot buffer on the right with native `:diffthis` and full file-type
 syntax / Treesitter highlighting (new files compare against an empty read-only base buffer).
 
+A file panel at the far left lists the candidate's changed files, laid out and keyed like
+`diffview.nvim`'s. It needs no Git repository: the list, each file's status (`M` modified, `A` new
+file) and its added and removed line counts come from the submission itself; the counts are left
+out while an edit of the submission no longer matches and the agent repairs it. Files are shown as
+a directory tree, directories first, or as a flat list in submission order, and the review opens on
+the panel's first file. The panel only navigates: a decision covers the whole submission, so no key
+accepts, rejects or restores a single file.
+
+Hiding the panel (`<leader>b`, or closing its window) or switching its listing holds for the rest
+of the Neovim session. In a terminal narrower than 115 columns the panel stays hidden so each diff
+pane keeps at least 40 columns, and comes back when the terminal is wide enough; `<leader>b` and
+`<leader>e` show it regardless. Closing either diff pane closes the review.
+
 | Key | Action in Review Diff Tabpage |
 | --- | --- |
 | `]c` / `[c` | Jump between native diff hunks |
-| `]f` / `[f` | Switch to next / previous changed file in the submission |
-| `]a` / `[a` (`<Tab>` / `<S-Tab>`) | Switch Multi-Run candidates live in place |
+| `<Tab>` / `<S-Tab>` (`]f` / `[f`) | Open the next / previous changed file, in the panel's order |
+| `<leader>e` | Move the cursor to the file panel, showing it when hidden |
+| `<leader>b` | Show or hide the file panel |
+| `]a` / `[a` | Switch Multi-Run candidates live in place |
 | `ga` | Accept current candidate, reload open buffers (`:checktime`) and close the review tabpage |
 | `gr` | Reject and discard current candidate (use `gc` inline comments to request modifications) |
 | `gc` (Normal or Visual) | Open an anchored inline comment float for the cursor line or Visual selection (`current` or `proposed` side). Sends immediately if the candidate is waiting, or queues with a `[Queued]` virtual line extmark while the agent is working and flushes automatically on the next `submit`. Open diff snapshots refresh live when the revised submission arrives. |
 | `gC` | Cancel a queued inline comment on the current line |
 | `q` | Run `diffoff`, clear review extmarks, close the review tabpage and return to your previous tabpage |
+
+| Key | Action in the file panel |
+| --- | --- |
+| `j` / `k` (`<Down>` / `<Up>`) | Move the cursor to the next / previous file entry |
+| `<CR>` / `o` / `l` / double click | Open the diff of the entry under the cursor; the cursor stays in the panel |
+| `i` | Switch between the directory tree and the flat list |
+| `<Tab>` / `<S-Tab>`, `]f` / `[f`, `]a` / `[a`, `<leader>e`, `<leader>b`, `ga`, `gr`, `q` | As in the diff panes |
+
+To review from a shell, start Neovim on the review: `nvim +WardenReview` opens the first waiting
+submission of the checked-out branch, wherever its task was started.
 
 When a saved file on disk changes under the checked-out branch while a submission is waiting for
 review, `warden rpc` re-checks the candidate's edit list automatically: conflicting edits start a

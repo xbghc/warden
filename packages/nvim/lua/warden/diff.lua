@@ -1,8 +1,9 @@
 local config = require("warden.config")
+local panel = require("warden.panel")
 local rpc = require("warden.rpc")
 
 local M = {
-  session = nil, -- { tabpage, origin_tab, task_id, run_id, file_idx, left_win, right_win, left_buf, right_buf, left_is_scratch, sent_comments = {} }
+  session = nil, -- { tabpage, origin_tab, task_id, run_id, file_idx, left_win, right_win, left_buf, right_buf, left_is_scratch, sent_comments = {}, panel = {} }
   input_history = { task = {}, comment = {} },
   ns = vim.api.nvim_create_namespace("warden_review_diff"),
 }
@@ -40,6 +41,15 @@ local function text_to_lines(text)
     normalized = normalized:sub(1, -2)
   end
   return vim.split(normalized, "\n", { plain = true })
+end
+
+local function index_of(list, value)
+  for pos, item in ipairs(list) do
+    if item == value then
+      return pos
+    end
+  end
+  return nil
 end
 
 local function find_task(state, task_id)
@@ -452,7 +462,7 @@ local function render_comment_extmarks()
   end
 end
 
-local function update_winbars(task, cand, file, file_idx, total_files)
+local function update_winbars(task, cand, file, file_pos, total_files)
   local sess = M.session
   if not sess then
     return
@@ -472,13 +482,13 @@ local function update_winbars(task, cand, file, file_idx, total_files)
   local left_bar = string.format(
     " %%#WardenAccent#Warden Review:%%* %s │ File %d/%d: %s (working tree)%s",
     task.title:gsub("%%", "%%%%"),
-    file_idx,
+    file_pos,
     total_files,
     file.path:gsub("%%", "%%%%"),
     file.create and " [new file]" or ""
   )
   local right_bar = string.format(
-    " %%#WardenReady#Proposed (%s)%%*%s │ ]f/[f:File  ]a/[a:Cand  ga:Accept  gr:Reject  gc:Comment  q:Close",
+    " %%#WardenReady#Proposed (%s)%%*%s │ <Tab>:File  ]a/[a:Cand  ga:Accept  gr:Reject  gc:Comment  q:Close",
     cand.label:gsub("%%", "%%%%"),
     cand_str
   )
@@ -490,7 +500,7 @@ local function update_winbars(task, cand, file, file_idx, total_files)
   end
 end
 
-local ReviewKeys = { "ga", "gr", "gc", "gC", "]f", "[f", "]a", "[a", "<Tab>", "<S-Tab>", "q" }
+local ReviewKeys = { "ga", "gr", "gc", "gC", "]f", "[f", "]a", "[a", "<Tab>", "<S-Tab>", "<leader>e", "<leader>b", "q" }
 
 local function clear_real_buffer_Cleanup(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
@@ -527,6 +537,9 @@ function M.close()
   if sess.left_buf and not sess.left_is_scratch then
     clear_real_buffer_Cleanup(sess.left_buf)
   end
+
+  -- Closed here because the review tabpage itself stays when it is the only tabpage left.
+  panel.close(sess.panel)
 
   if vim.api.nvim_tabpage_is_valid(sess.tabpage) and #vim.api.nvim_list_tabpages() > 1 then
     if sess.origin_tab and vim.api.nvim_tabpage_is_valid(sess.origin_tab) and sess.origin_tab ~= sess.tabpage then
@@ -683,7 +696,7 @@ function M.reject_current()
     end
     if next_cand and M.session then
       M.session.run_id = next_cand.runId
-      M.session.file_idx = 1
+      M.session.file_idx = nil
       M.session.file_path = nil
       M.session.last_sig = nil
       M.render_active({ focus = true })
@@ -727,12 +740,20 @@ local function attach_review_keymaps(buf)
   end, "Previous Warden candidate")
 
   map("n", "<Tab>", function()
-    M.step_candidate(1)
-  end, "Next Warden candidate")
+    M.step_file(1)
+  end, "Next Warden changed file")
 
   map("n", "<S-Tab>", function()
-    M.step_candidate(-1)
-  end, "Previous Warden candidate")
+    M.step_file(-1)
+  end, "Previous Warden changed file")
+
+  map("n", "<leader>e", function()
+    M.focus_panel()
+  end, "Focus Warden changed files")
+
+  map("n", "<leader>b", function()
+    M.toggle_panel()
+  end, "Toggle Warden changed files")
 
   map("n", "gc", function()
     local sess = M.session
@@ -901,6 +922,9 @@ local function render_session(opts)
     else
       local empty_sig = session_signature(task, cand, nil)
       sess.last_sig = empty_sig
+      -- The diff panes keep the last submission while this candidate works; the panel must not list
+      -- another candidate's files next to it.
+      panel.render(sess.panel, cached or {}, sess.file_idx)
       -- Candidate is running/revising right now; keep right buffer waiting for next submission without stealing focus.
       if sess.right_win and vim.api.nvim_win_is_valid(sess.right_win) then
         pcall(
@@ -926,19 +950,26 @@ local function render_session(opts)
     sess.sent_comments = kept
   end
 
+  -- No file chosen yet, or a revision dropped the chosen one: start at the panel's first row.
+  local order = panel.order(files)
+  local chosen
   if sess.file_path then
     for idx, f in ipairs(files) do
       if f.path == sess.file_path then
-        sess.file_idx = idx
+        chosen = idx
         break
       end
     end
+  elseif sess.file_idx and files[sess.file_idx] then
+    chosen = sess.file_idx
   end
-  if sess.file_idx < 1 or sess.file_idx > #files then
-    sess.file_idx = 1
-  end
+  sess.file_idx = chosen or order[1] or 1
   local file = files[sess.file_idx]
   sess.file_path = file.path
+  local file_pos = index_of(order, sess.file_idx) or sess.file_idx
+  -- Drawn before the unchanged-signature return below: another file of the submission may have
+  -- changed while the one on screen did not.
+  panel.render(sess.panel, files, sess.file_idx)
 
   local sig = session_signature(task, cand, file)
   if not should_focus and sess.last_sig == sig then
@@ -1045,10 +1076,12 @@ local function render_session(opts)
     vim.cmd("diffupdate")
   end)
 
-  update_winbars(task, cand, file, sess.file_idx, #files)
+  update_winbars(task, cand, file, file_pos, #files)
   render_comment_extmarks()
   if should_focus then
-    vim.api.nvim_set_current_win(sess.right_win)
+    -- Selecting an entry in the panel shows its diff and leaves the cursor in the panel.
+    local stay = opts.stay_in_panel and panel.is_open(sess.panel)
+    vim.api.nvim_set_current_win(stay and sess.panel.win or sess.right_win)
   else
     if saved_left_view and sess.left_win and vim.api.nvim_win_is_valid(sess.left_win) then
       vim.api.nvim_win_call(sess.left_win, function()
@@ -1079,10 +1112,136 @@ function M.step_file(delta)
   if #files <= 1 then
     return
   end
-  sess.file_idx = ((sess.file_idx - 1 + delta) % #files) + 1
+  local order = panel.order(files)
+  local pos = index_of(order, sess.file_idx) or 1
+  sess.file_idx = order[((pos - 1 + delta) % #order) + 1]
   sess.file_path = files[sess.file_idx].path
   sess.last_sig = nil
-  render_session({ focus = true })
+  render_session({ focus = true, stay_in_panel = vim.api.nvim_get_current_win() == sess.panel.win })
+end
+
+local function session_files()
+  local sess = M.session
+  if not sess or not rpc.state then
+    return {}
+  end
+  local task = find_task(rpc.state, sess.task_id)
+  local cand = task and pick_candidate(task, sess.run_id) or nil
+  local files = cand and (cand.files or {}) or {}
+  if #files == 0 and cand and sess.last_files_run_id == cand.runId then
+    files = sess.last_files or {}
+  end
+  return files
+end
+
+--- Show the diff of one changed file, chosen in the file panel.
+function M.select_file(file_idx)
+  local sess = M.session
+  local files = session_files()
+  if not sess or not files[file_idx] then
+    return
+  end
+  sess.file_idx = file_idx
+  sess.file_path = files[file_idx].path
+  sess.last_sig = nil
+  render_session({ focus = true, stay_in_panel = true })
+end
+
+local function open_panel()
+  local sess = M.session
+  panel.open(sess.panel, {
+    hidden = function()
+      -- Deferred: the window also closes when the whole review goes away, which hides nothing.
+      vim.schedule(function()
+        if M.session == sess and M.is_open() and vim.api.nvim_win_is_valid(sess.left_win) and vim.api.nvim_win_is_valid(sess.right_win) then
+          panel.prefs.visible = false
+          sess.panel.forced = false
+        end
+      end)
+    end,
+    select = M.select_file,
+    step_file = M.step_file,
+    step_candidate = M.step_candidate,
+    toggle_listing = M.toggle_listing,
+    focus_panel = M.focus_panel,
+    toggle_panel = M.toggle_panel,
+    accept = M.accept_current,
+    reject = M.reject_current,
+    close = M.close,
+  })
+  panel.render(sess.panel, session_files(), sess.file_idx)
+end
+
+-- Keep the layout usable at the terminal's width. Must run with the review tabpage current.
+-- The panel shows when the user wants it and there is room, or when the user asked for it in a
+-- narrow terminal; either way the two diff panes end up equally wide.
+local function fit_layout()
+  local sess = M.session
+  if not sess or vim.api.nvim_get_current_tabpage() ~= sess.tabpage then
+    return
+  end
+  sess.fit_columns = vim.o.columns
+  local roomy = vim.o.columns >= panel.MIN_COLUMNS
+  if panel.is_open(sess.panel) then
+    if not roomy and not sess.panel.forced then
+      local in_panel = vim.api.nvim_get_current_win() == sess.panel.win
+      panel.close(sess.panel)
+      if in_panel and vim.api.nvim_win_is_valid(sess.right_win) then
+        vim.api.nvim_set_current_win(sess.right_win)
+      end
+    end
+  elseif roomy and panel.prefs.visible then
+    open_panel()
+  end
+  vim.cmd("wincmd =")
+end
+
+--- Show or hide the file panel of the review tabpage.
+function M.toggle_panel()
+  local sess = M.session
+  if not M.is_open() or vim.api.nvim_get_current_tabpage() ~= sess.tabpage then
+    return
+  end
+  if panel.is_open(sess.panel) then
+    local in_panel = vim.api.nvim_get_current_win() == sess.panel.win
+    panel.close(sess.panel)
+    panel.prefs.visible = false
+    sess.panel.forced = false
+    if in_panel and vim.api.nvim_win_is_valid(sess.right_win) then
+      vim.api.nvim_set_current_win(sess.right_win)
+    end
+    vim.cmd("wincmd =")
+  else
+    panel.prefs.visible = true
+    sess.panel.forced = true
+    open_panel()
+  end
+end
+
+--- Move the cursor to the file panel, opening it when hidden.
+function M.focus_panel()
+  local sess = M.session
+  if not M.is_open() or vim.api.nvim_get_current_tabpage() ~= sess.tabpage then
+    return
+  end
+  if not panel.is_open(sess.panel) then
+    panel.prefs.visible = true
+    sess.panel.forced = true
+    open_panel()
+  end
+  vim.api.nvim_set_current_win(sess.panel.win)
+end
+
+--- Switch the file panel between a directory tree and a flat list.
+function M.toggle_listing()
+  local sess = M.session
+  if not M.is_open() then
+    return
+  end
+  panel.prefs.listing = panel.prefs.listing == "tree" and "list" or "tree"
+  -- Redraws the panel, and the winbar whose file position follows the panel's order.
+  sess.last_sig = nil
+  render_session({ focus = false })
 end
 
 function M.step_candidate(delta)
@@ -1097,13 +1256,13 @@ function M.step_candidate(delta)
   local _, idx = pick_candidate(task, sess.run_id)
   local next_idx = ((idx - 1 + delta) % #task.candidates) + 1
   sess.run_id = task.candidates[next_idx].runId
-  sess.file_idx = 1
+  sess.file_idx = nil
   sess.file_path = nil
   sess.last_sig = nil
-  render_session({ focus = true })
+  render_session({ focus = true, stay_in_panel = vim.api.nvim_get_current_win() == sess.panel.win })
 end
 
-function M.open(task_id, run_id, file_idx)
+function M.open(task_id, run_id)
   rpc.ensure_started(function(err)
     if err then
       vim.notify("Warden: " .. err, vim.log.levels.ERROR)
@@ -1127,7 +1286,7 @@ function M.open(task_id, run_id, file_idx)
     if M.is_open() then
       M.session.task_id = task.id
       M.session.run_id = cand.runId
-      M.session.file_idx = file_idx or 1
+      M.session.file_idx = nil
       M.session.file_path = nil
       M.session.last_sig = nil
       render_session({ focus = true })
@@ -1146,21 +1305,45 @@ function M.open(task_id, run_id, file_idx)
       origin_tab = origin_tab,
       task_id = task.id,
       run_id = cand.runId,
-      file_idx = file_idx or 1,
+      file_idx = nil,
       left_win = left_win,
       right_win = right_win,
       sent_comments = {},
       last_sig = nil,
+      panel = {},
     }
+    fit_layout()
     local group = vim.api.nvim_create_augroup("WardenReviewDiff", { clear = true })
     vim.api.nvim_create_autocmd({ "TabClosed", "WinClosed" }, {
       group = group,
       callback = function()
         vim.schedule(function()
-          if M.session and not M.is_open() then
+          local current = M.session
+          if not current then
+            return
+          end
+          -- The review is its two diff panes. Without the second check, the file panel would keep
+          -- the tabpage alive after the user quit a pane, with every key failing on a dead window.
+          if not M.is_open() or not vim.api.nvim_win_is_valid(current.left_win) or not vim.api.nvim_win_is_valid(current.right_win) then
             M.close()
           end
         end)
+      end,
+    })
+    -- A shrinking terminal takes its columns from the rightmost window, and the fixed-width panel
+    -- gives none: without this the proposed pane collapses to a sliver.
+    vim.api.nvim_create_autocmd("VimResized", {
+      group = group,
+      callback = fit_layout,
+    })
+    -- A resize that happened while another tabpage was current is handled on the way back. Coming
+    -- back at the same width changes nothing, so pane widths the user set by hand are kept.
+    vim.api.nvim_create_autocmd("TabEnter", {
+      group = group,
+      callback = function()
+        if M.session and M.session.fit_columns ~= vim.o.columns then
+          fit_layout()
+        end
       end,
     })
     render_session({ focus = true })

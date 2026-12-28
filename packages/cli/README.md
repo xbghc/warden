@@ -88,6 +88,9 @@ warden delete <task-id>
 warden rpc
 ```
 
+For a side-by-side review with a file list, inline comments and accept or reject, open the waiting
+submission in Neovim with [warden.nvim](../nvim/README.md): `nvim +WardenReview`.
+
 Pass `--json` to any command for structured machine-readable output.
 
 ## License

@@ -45,6 +45,7 @@ function M.apply_highlights()
   set("WardenTabIdle", { link = "StatusLineNC" })
   set("WardenCandActive", { link = "Search" })
   set("WardenCandIdle", { link = "Visual" })
+  set("WardenFileSelected", { bold = true })
   set("WardenCommentQueued", { link = "DiagnosticInfo" })
   set("WardenCommentSent", { link = "Comment" })
 end

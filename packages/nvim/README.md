@@ -44,9 +44,10 @@ table.insert(opts.sections.lualine_x, require("warden").lualine_component())
 | `<leader>wT` / `:WardenTodos` | Pick any workspace `TODO` / `FIXME` via `vim.ui.select` (Telescope / fzf-lua / Snacks compatible) |
 | `<leader>ww` / `:Warden` | Toggle the centered dual-pane **Floating Cockpit** (tasks & Multi-Run candidates on the left, live unified diff preview on the right) |
 | `a` / `r` / `<Tab>` (in Cockpit) | Accept selected candidate, reject/discard selected result, or cycle Multi-Run candidate tabs without leaving the float |
-| `<CR>` (in Cockpit) / `:WardenReview` | Open **Fullscreen Native Dual-Pane `:diffthis` Tabpage** (working tree on the left, read-only proposed snapshot with full Treesitter highlighting on the right) |
+| `<CR>` (in Cockpit) / `:WardenReview` | Open **Fullscreen Native Dual-Pane `:diffthis` Tabpage** (changed-files panel, working tree on the left, read-only proposed snapshot with full Treesitter highlighting on the right); from a shell, `nvim +WardenReview` |
 | `gc` / `gC` (in Review Diff) | Leave an inline comment on the cursor line or Visual line range (dispatches immediately, or queues with an extmark badge while the agent is revising); `gC` cancels a queued comment |
-| `]f` `[f` / `]a` `[a` / `ga` / `gr` / `q` | Switch files, switch Multi-Run candidates live, accept, reject, or close the review tabpage |
+| `<Tab>` `<S-Tab>` / `]a` `[a` / `ga` / `gr` / `q` | Switch files, switch Multi-Run candidates live, accept, reject, or close the review tabpage |
+| `<leader>e` / `<leader>b` / `i` (in Review Diff) | Focus the file panel, show or hide it, or switch it between tree and list (`diffview.nvim` keys; no Git repository needed) |
 
 ## License
 

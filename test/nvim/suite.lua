@@ -41,6 +41,10 @@ local function write_file(p, content)
   f:close()
 end
 
+local function press(keys)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), "mx", false)
+end
+
 local ok, err = xpcall(function()
   vim.o.columns = 140
   vim.o.lines = 44
@@ -109,16 +113,107 @@ local ok, err = xpcall(function()
   end, "Review Diff Tabpage to open in a dedicated tabpage")
 
   local sess = warden.diff.session
+  local panel = require("warden.panel")
+  local function panel_lines()
+    return vim.api.nvim_buf_get_lines(warden.diff.session.panel.buf, 0, -1, false)
+  end
+  local function panel_cursor()
+    return vim.api.nvim_win_get_cursor(warden.diff.session.panel.win)[1]
+  end
+  local function right_lines()
+    return vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false)
+  end
   assert_true(vim.wo[sess.left_win].diff == true, "left review pane has native diff enabled")
   assert_true(vim.wo[sess.right_win].diff == true, "right review pane has native diff enabled")
   assert_true(vim.bo[sess.right_buf].modifiable == false, "proposed buffer is read-only")
-  assert_eq(vim.api.nvim_buf_get_lines(sess.right_buf, 0, -1, false), { "Proposed" }, "proposed README content")
 
-  -- Step to second file (notes/new.txt) and back
+  -- The file panel lists the submission as a tree, directories first, and the review starts on its first row.
+  assert_true(panel.is_open(sess.panel), "file panel opens with the review tabpage")
+  assert_eq(vim.api.nvim_tabpage_list_wins(sess.tabpage), { sess.panel.win, sess.left_win, sess.right_win }, "panel is the leftmost window")
+  assert_eq(vim.api.nvim_win_get_width(sess.panel.win), panel.WIDTH, "file panel width")
+  assert_true(
+    math.abs(vim.api.nvim_win_get_width(sess.left_win) - vim.api.nvim_win_get_width(sess.right_win)) <= 1,
+    "diff panes share the remaining width equally"
+  )
+  assert_true(vim.wo[sess.panel.win].diff == false, "file panel takes no part in the diff")
+  assert_true(vim.bo[sess.panel.buf].modifiable == false, "file panel buffer is read-only")
+  assert_eq(panel_lines(), { "Changes (2)", "notes/", "  A new.txt +1", "M README.md +1 -1" }, "file panel tree with line counts")
+  assert_eq(panel_cursor(), 3, "panel cursor on the selected file")
+  assert_eq(vim.api.nvim_get_current_win(), sess.right_win, "opening the review focuses the proposed pane")
+  assert_eq(vim.api.nvim_buf_get_lines(sess.left_buf, 0, -1, false), { "" }, "new file base scratch buffer is empty")
+  assert_eq(right_lines(), { "New" }, "new file proposed content")
+
+  -- A terminal resize keeps the panel at its width and the two diff panes equal.
+  vim.o.columns = 130
+  vim.cmd("doautocmd VimResized")
+  assert_eq(vim.api.nvim_win_get_width(sess.panel.win), panel.WIDTH, "file panel keeps its width after a resize")
+  assert_true(
+    math.abs(vim.api.nvim_win_get_width(sess.left_win) - vim.api.nvim_win_get_width(sess.right_win)) <= 1,
+    "diff panes are equal again after a resize"
+  )
+  vim.o.columns = 140
+  vim.cmd("doautocmd VimResized")
+
+  -- <Tab> / <S-Tab> step through the files in the panel's order and wrap around.
+  press("<Tab>")
+  assert_eq(right_lines(), { "Proposed" }, "<Tab> opens the next file of the panel")
+  assert_eq(panel_cursor(), 4, "panel cursor follows <Tab>")
+  assert_eq(vim.api.nvim_get_current_win(), warden.diff.session.right_win, "<Tab> in a diff pane keeps focus in the diff")
+  press("<Tab>")
+  assert_eq(right_lines(), { "New" }, "<Tab> wraps to the first file")
+  press("<S-Tab>")
+  assert_eq(right_lines(), { "Proposed" }, "<S-Tab> opens the previous file")
+
+  -- <leader>e focuses the panel; k skips the directory row; <CR> shows the entry and stays in the panel.
+  press("<leader>e")
+  assert_eq(vim.api.nvim_get_current_win(), warden.diff.session.panel.win, "<leader>e focuses the file panel")
+  press("k")
+  assert_eq(panel_cursor(), 3, "k moves to the previous file entry")
+  press("k")
+  assert_eq(panel_cursor(), 3, "k stops at the first file entry instead of a directory or the header")
+  assert_eq(right_lines(), { "Proposed" }, "moving the panel cursor selects nothing")
+  press("<CR>")
+  assert_eq(right_lines(), { "New" }, "<CR> opens the diff of the entry under the cursor")
+  assert_eq(vim.api.nvim_get_current_win(), warden.diff.session.panel.win, "<CR> keeps focus in the file panel")
+  assert_true(vim.wo[warden.diff.session.left_win].diff and vim.wo[warden.diff.session.right_win].diff, "diff stays enabled after selecting from the panel")
+
+  -- i switches to a flat list in submission order; the selection is kept and stepping follows the new order.
+  press("i")
+  assert_eq(panel_lines(), { "Changes (2)", "M README.md +1 -1", "A notes/new.txt +1" }, "file panel flat list")
+  assert_eq(panel_cursor(), 3, "selected file keeps the cursor after switching the listing")
+  assert_eq(right_lines(), { "New" }, "switching the listing keeps the selected file")
+  press("<Tab>")
+  assert_eq(right_lines(), { "Proposed" }, "<Tab> wraps in list order")
+  assert_eq(vim.api.nvim_get_current_win(), warden.diff.session.panel.win, "<Tab> in the panel keeps focus in the panel")
+  press("i")
+  assert_eq(panel_lines()[2], "notes/", "i switches back to the tree")
+
+  -- <leader>b hides the panel and returns focus to the diff; the diff panes take the freed width.
+  press("<leader>b")
+  assert_true(not panel.is_open(warden.diff.session.panel), "<leader>b hides the file panel")
+  assert_eq(vim.api.nvim_get_current_win(), warden.diff.session.right_win, "hiding the panel from inside it focuses the proposed pane")
+  assert_eq(#vim.api.nvim_tabpage_list_wins(warden.diff.session.tabpage), 2, "only the two diff panes remain")
+  press("<Tab>")
+  assert_eq(right_lines(), { "New" }, "<Tab> still follows the panel's order while the panel is hidden")
+  press("<S-Tab>")
+  press("<leader>b")
+  assert_true(panel.is_open(warden.diff.session.panel), "<leader>b shows the file panel again")
+  assert_eq(panel_cursor(), 4, "reopened panel marks the selected file")
+  assert_eq(vim.api.nvim_get_current_win(), warden.diff.session.right_win, "showing the panel leaves focus in the diff")
+
+  -- A panel window the user closed by hand is a hidden panel: refreshes skip it and <leader>e brings it back.
+  vim.api.nvim_win_close(warden.diff.session.panel.win, true)
+  eventually(function()
+    return panel.prefs.visible == false
+  end, "closing the panel window to count as hiding the panel")
+  assert_true(warden.diff.is_open(), "closing the panel window leaves the review open")
   warden.diff.step_file(1)
-  assert_eq(vim.api.nvim_buf_get_lines(warden.diff.session.left_buf, 0, -1, false), { "" }, "new file base scratch buffer is empty")
-  assert_eq(vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false), { "New" }, "new file proposed content")
   warden.diff.step_file(-1)
+  assert_eq(right_lines(), { "Proposed" }, "stepping works without the panel window")
+  press("<leader>e")
+  assert_true(panel.is_open(warden.diff.session.panel), "<leader>e reopens a closed file panel")
+  assert_eq(panel.prefs.visible, true, "<leader>e makes the panel visible again")
+  vim.api.nvim_set_current_win(warden.diff.session.right_win)
 
   io.stdout:write("4. Checking inline diff comments, queueing while working, cancellation, and live diff refresh\n")
   warden.diff.submit_comment("WAIT_FOR_GATE: inspect greeting", { start_line = 1, end_line = 1, side = "proposed" })
@@ -151,6 +246,8 @@ local ok, err = xpcall(function()
     local t = warden.rpc.state.tasks[1]
     return t and t.status == "review" and vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false)[1] == "Revised note"
   end, "queued comment to auto-flush and refresh open Neovim diff buffer live")
+  assert_eq(panel_lines(), { "Changes (2)", "notes/", "  A new.txt +1", "M README.md +1 -1" }, "file panel lists the revised submission")
+  assert_eq(panel_cursor(), 3, "panel cursor stays on the file under review after a revision")
 
   io.stdout:write("5. Checking unsaved Neovim buffer guard before Accept, atomic apply, and :checktime reload\n")
   vim.api.nvim_buf_set_lines(main_readme_buf, 0, -1, false, { "Unsaved local edit" })
@@ -223,15 +320,19 @@ local ok, err = xpcall(function()
 
   -- Open Review Diff Tabpage on Candidate #1, verify background task completion never steals window/tab focus,
   -- reject Candidate #2 (discarding only Candidate #2), revise Candidate #1 via inline comment, then accept Candidate #1.
-  warden.review(multi_id, "run-1", 1)
+  warden.review(multi_id, "run-1")
   eventually(function()
     return warden.diff.is_open()
   end, "Multi-Run Review Diff Tabpage open")
   assert_eq(vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false), { "Minimal Greeting" }, "Candidate 1 proposed buffer")
+  assert_eq(panel_lines(), { "Changes (1)", "M README.md +1 -1" }, "file panel lists Candidate 1")
+
+  -- A user browsing the panel keeps their cursor row and window while unrelated state updates arrive.
+  warden.diff.focus_panel()
+  vim.api.nvim_win_set_cursor(warden.diff.session.panel.win, { 1, 0 })
 
   -- Move focus to left window and switch temporarily to origin tabpage while a background task finishes:
   -- background completion must NEVER yank tabpage or window focus!
-  vim.api.nvim_set_current_win(warden.diff.session.left_win)
   local origin_tab = warden.diff.session.origin_tab
   vim.api.nvim_set_current_tabpage(origin_tab)
   warden.toggle_multi(false)
@@ -263,9 +364,22 @@ local ok, err = xpcall(function()
 
   -- Return to Review Diff Tabpage, step to Candidate #2 and reject Candidate #2 -> switches cleanly back to Candidate #1
   vim.api.nvim_set_current_tabpage(warden.diff.session.tabpage)
+  assert_eq(vim.api.nvim_get_current_win(), warden.diff.session.panel.win, "background updates left focus in the file panel")
+  assert_eq(panel_cursor(), 1, "background updates left the panel cursor where the user put it")
   vim.api.nvim_set_current_win(warden.diff.session.right_win)
   warden.diff.step_candidate(1)
+  assert_eq(panel_lines(), { "Changes (2)", "notes/", "  A multi.txt +1", "M README.md +1 -1" }, "file panel lists Candidate 2")
+  assert_eq(panel_cursor(), 3, "switching candidates starts at the panel's first file")
+  assert_eq(vim.api.nvim_buf_get_name(warden.diff.session.right_buf):match("[^/]+$"), "multi.txt", "Candidate 2 opens on its first file in panel order")
+  press("<Tab>")
   assert_eq(vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false), { "Thorough Greeting" }, "Candidate 2 proposed buffer")
+
+  -- Candidate #3 is still running: it has no files, and the panel must not keep showing Candidate #2's.
+  warden.diff.step_candidate(1)
+  assert_eq(warden.diff.session.run_id, "run-3", "stepped to the running candidate")
+  assert_eq(panel_lines(), { "Changes (0)" }, "file panel is empty for a candidate without a submission")
+  warden.diff.step_candidate(-1)
+  assert_eq(panel_lines()[1], "Changes (2)", "stepping back lists Candidate 2 again")
 
   warden.diff.reject_current()
   eventually(function()
@@ -305,10 +419,22 @@ local ok, err = xpcall(function()
     return false
   end, "footer task to reach Ready for Review")
 
-  warden.review(footer_id, "run-1", 1)
+  -- Hiding the panel is a preference for this Neovim session: the next review opens without it.
+  warden.review(footer_id, "run-1")
   eventually(function()
     return warden.diff.is_open()
   end, "footer Review Diff Tabpage open")
+  warden.diff.toggle_panel()
+  warden.diff.close()
+  assert_eq(#vim.api.nvim_list_tabpages(), 1, "closing the review closes its tabpage")
+  warden.review(footer_id, "run-1")
+  eventually(function()
+    return warden.diff.is_open()
+  end, "footer Review Diff Tabpage reopened")
+  assert_true(not panel.is_open(warden.diff.session.panel), "a hidden file panel stays hidden in the next review")
+  assert_eq(#vim.api.nvim_tabpage_list_wins(warden.diff.session.tabpage), 2, "review opens with only the diff panes")
+  warden.diff.toggle_panel()
+  assert_eq(panel_lines(), { "Changes (1)", "M README.md +1 -1" }, "file panel shown on demand")
   assert_eq(vim.api.nvim_buf_get_lines(warden.diff.session.right_buf, 0, -1, false), { "Header: v1", "Body: keep", "Footer: v2" }, "initial footer proposed buffer")
 
   -- Non-conflicting disk write updates both left and right diff buffers live without re-running agent
@@ -318,6 +444,7 @@ local ok, err = xpcall(function()
     local left_lines = vim.api.nvim_buf_get_lines(warden.diff.session.left_buf, 0, -1, false)
     return right_lines[1] == "Header: v2" and right_lines[3] == "Footer: v2" and left_lines[1] == "Header: v2"
   end, "non-conflicting disk save to refresh both Neovim diff panes in place")
+  assert_eq(panel_lines(), { "Changes (1)", "M README.md +1 -1" }, "file panel line counts follow the saved file")
   for _, t in ipairs(warden.rpc.state.tasks) do
     if t.id == footer_id then
       assert_eq(t.summary, "Update footer line", "non-conflicting disk save did not re-run agent")
@@ -337,10 +464,15 @@ local ok, err = xpcall(function()
     return false
   end, "conflicting disk save to automatically re-propose and update Neovim diff buffers")
 
+  -- With the review tabpage as the only tabpage, closing the review cannot close the tabpage; the panel
+  -- window must still go so no dead panel is left beside the user's files.
+  vim.cmd("tabonly")
+  local last_panel_win = warden.diff.session.panel.win
   warden.diff.reject_current()
   eventually(function()
     return not warden.diff.is_open()
   end, "rejecting footer task closes review tabpage")
+  assert_true(not vim.api.nvim_win_is_valid(last_panel_win), "file panel window closes with the review even when the tabpage stays")
 
   io.stdout:write("9. Checking <Up>/<Down> input history switching in mini prompt float\n")
   warden.diff.record_input_history("task", "Multi-line step 1\nMulti-line step 2")
@@ -416,7 +548,7 @@ local ok, err = xpcall(function()
 
   vim.cmd("edit " .. vim.fn.fnameescape(readme_path))
   local cleanup_buf = vim.api.nvim_get_current_buf()
-  warden.review(persist_id, "run-1", 1)
+  warden.review(persist_id, "run-1")
   eventually(function()
     return warden.diff.is_open()
   end, "Review tabpage opened before :tabclose")
@@ -451,6 +583,145 @@ local ok, err = xpcall(function()
     end
     return true
   end, "persisted task rejected after RPC restart")
+
+  io.stdout:write("11. Checking file panel order, winbar position, sibling refresh, dropped file, narrow terminals and closing a diff pane\n")
+  local panel = require("warden.panel")
+  assert_eq(panel.prefs.visible, true, "closing a whole review tabpage did not count as hiding the panel")
+  write_file(fixture.root .. "/zeta.txt", "one\ntwo\nthree\n")
+  vim.cmd("WardenNew Panel order task")
+  local order_id
+  eventually(function()
+    for _, t in ipairs(warden.rpc.state.tasks) do
+      if t.title == "Panel order task" and t.status == "review" then
+        order_id = t.id
+        return true
+      end
+    end
+    return false
+  end, "panel order task to reach Ready for Review")
+  warden.review(order_id, "run-1")
+  eventually(function()
+    return warden.diff.is_open()
+  end, "panel order Review Diff Tabpage open")
+
+  local function order_lines()
+    return vim.api.nvim_buf_get_lines(warden.diff.session.panel.buf, 0, -1, false)
+  end
+  local function shown()
+    return vim.api.nvim_buf_get_name(warden.diff.session.right_buf):match("[^/]+$")
+  end
+  local function position()
+    return vim.wo[warden.diff.session.left_win].winbar:match("File (%d+/%d+): ")
+  end
+  local function panes_equal()
+    local s = warden.diff.session
+    return math.abs(vim.api.nvim_win_get_width(s.left_win) - vim.api.nvim_win_get_width(s.right_win)) <= 1
+  end
+
+  -- The submission lists zeta.txt, src/b.txt, src/a/deep.txt, alpha.txt; the tree puts directories first.
+  assert_eq(
+    order_lines(),
+    { "Changes (4)", "src/", "  a/", "    A deep.txt +1", "  A b.txt +1", "A alpha.txt +1", "M zeta.txt +1 -1" },
+    "file panel tree of a nested submission"
+  )
+  assert_eq({ shown(), position() }, { "deep.txt", "1/4" }, "review opens on the tree's first file, not the submission's")
+  local seen = {}
+  for _ = 1, 4 do
+    press("<Tab>")
+    table.insert(seen, shown() .. " " .. position())
+  end
+  assert_eq(seen, { "b.txt 2/4", "alpha.txt 3/4", "zeta.txt 4/4", "deep.txt 1/4" }, "<Tab> follows the tree's order and the winbar counts in it")
+
+  -- In list order the same file is third, and stepping follows the submission's order.
+  press("<leader>e")
+  press("i")
+  assert_eq(
+    order_lines(),
+    { "Changes (4)", "M zeta.txt +1 -1", "A src/b.txt +1", "A src/a/deep.txt +1", "A alpha.txt +1" },
+    "file panel list of a nested submission"
+  )
+  assert_eq({ shown(), position() }, { "deep.txt", "3/4" }, "switching the listing renumbers the file under review")
+  press("<Tab>")
+  assert_eq({ shown(), position() }, { "alpha.txt", "4/4" }, "<Tab> follows the list's order")
+  press("<S-Tab>")
+  press("i")
+  assert_eq({ shown(), position() }, { "deep.txt", "1/4" }, "back in the tree")
+  vim.api.nvim_set_current_win(warden.diff.session.right_win)
+
+  -- A revision that changes another file redraws the panel although the file under review is unchanged.
+  warden.diff.submit_comment("Grow alpha", { start_line = 1, end_line = 1, side = "proposed" })
+  eventually(function()
+    return warden.diff.is_open() and order_lines()[6] == "A alpha.txt +2"
+  end, "line count of a sibling file to follow the revision")
+  assert_eq(shown(), "deep.txt", "the file under review stays after a sibling changed")
+  assert_eq(vim.api.nvim_win_get_cursor(warden.diff.session.panel.win)[1], 4, "panel cursor stays on the file under review")
+
+  -- A revision that drops the file under review moves the review to the panel's first file.
+  warden.diff.submit_comment("Drop deep", { start_line = 1, end_line = 1, side = "proposed" })
+  eventually(function()
+    return warden.diff.is_open() and order_lines()[1] == "Changes (3)" and shown() == "b.txt"
+  end, "review to move to the panel's first file after its file left the submission")
+  assert_eq(order_lines(), { "Changes (3)", "src/", "  A b.txt +1", "A alpha.txt +2", "M zeta.txt +1 -1" }, "file panel after a file was dropped")
+  assert_eq(position(), "1/3", "winbar position after a file was dropped")
+
+  -- Below MIN_COLUMNS the panel gives its width back to the diff panes, and returns when there is room.
+  vim.o.columns = 100
+  vim.cmd("doautocmd VimResized")
+  assert_true(not panel.is_open(warden.diff.session.panel), "file panel hides in a narrow terminal")
+  assert_true(panes_equal() and vim.api.nvim_win_get_width(warden.diff.session.left_win) >= 49, "diff panes share a narrow terminal")
+  assert_eq(panel.prefs.visible, true, "hiding for lack of room is not the user's preference")
+  vim.o.columns = 140
+  vim.cmd("doautocmd VimResized")
+  assert_true(panel.is_open(warden.diff.session.panel), "file panel returns when the terminal is wide again")
+  assert_eq(order_lines()[1], "Changes (3)", "returned panel is drawn")
+  assert_true(panes_equal(), "diff panes equal beside the returned panel")
+
+  -- Asked for in a narrow terminal, the panel stays through later resizes until the user hides it.
+  vim.o.columns = 100
+  vim.cmd("doautocmd VimResized")
+  press("<leader>b")
+  assert_true(panel.is_open(warden.diff.session.panel), "<leader>b shows the panel in a narrow terminal")
+  vim.o.columns = 96
+  vim.cmd("doautocmd VimResized")
+  assert_true(panel.is_open(warden.diff.session.panel), "a panel the user asked for survives a resize")
+  press("<leader>b")
+  vim.o.columns = 140
+  vim.cmd("doautocmd VimResized")
+  assert_true(not panel.is_open(warden.diff.session.panel), "a panel the user hid stays hidden in a wide terminal")
+  press("<leader>b")
+  assert_true(panel.is_open(warden.diff.session.panel), "panel shown again")
+
+  -- A review opened in a narrow terminal starts without the panel.
+  warden.diff.close()
+  vim.o.columns = 80
+  warden.review(order_id, "run-1")
+  eventually(function()
+    return warden.diff.is_open()
+  end, "review reopened at 80 columns")
+  assert_true(not panel.is_open(warden.diff.session.panel), "review opens without the panel at 80 columns")
+  assert_true(panes_equal() and vim.api.nvim_win_get_width(warden.diff.session.left_win) >= 39, "diff panes are half of an 80 column terminal")
+  vim.o.columns = 140
+  vim.cmd("doautocmd VimResized")
+  assert_true(panel.is_open(warden.diff.session.panel), "panel appears once the terminal is wide enough")
+
+  -- Quitting a diff pane closes the whole review; the panel must not keep a dead review alive.
+  local dead_panel_win = warden.diff.session.panel.win
+  vim.api.nvim_win_close(warden.diff.session.left_win, true)
+  eventually(function()
+    return not warden.diff.is_open() and #vim.api.nvim_list_tabpages() == 1
+  end, "closing a diff pane to close the review tabpage")
+  assert_true(not vim.api.nvim_win_is_valid(dead_panel_win), "file panel closed with the review")
+  assert_eq(warden.diff.session, nil, "no review session is left behind")
+  assert_eq(panel.prefs.visible, true, "closing the review is not hiding the panel")
+  warden.reject(order_id)
+  eventually(function()
+    for _, t in ipairs(warden.rpc.state.tasks or {}) do
+      if t.id == order_id then
+        return false
+      end
+    end
+    return true
+  end, "panel order task rejected")
 
   warden.rpc.stop()
   io.stdout:write("All warden.nvim assertions passed.\n")

@@ -1,5 +1,6 @@
 local config = require("warden.config")
 local diff = require("warden.diff")
+local panel = require("warden.panel")
 local rpc = require("warden.rpc")
 
 local M = {
@@ -89,69 +90,20 @@ local function status_badge(status)
 end
 
 local function build_file_tree_lines(files)
-  local root = { dirs = {}, dir_map = {}, files = {} }
-  for _, f in ipairs(files) do
-    local norm = tostring(f.path or ""):gsub("\\", "/"):gsub("^/+", ""):gsub("/+$", "")
-    if norm ~= "" then
-      local parts = vim.split(norm, "/", { plain = true })
-      local fname = table.remove(parts)
-      local cur = root
-      for _, seg in ipairs(parts) do
-        if seg ~= "" then
-          local child = cur.dir_map[seg]
-          if not child then
-            child = { name = seg, dirs = {}, dir_map = {}, files = {} }
-            cur.dir_map[seg] = child
-            table.insert(cur.dirs, child)
-          end
-          cur = child
-        end
-      end
-      table.insert(cur.files, { name = fname, create = f.create })
-    end
-  end
-
-  local function sort_by_name(list)
-    table.sort(list, function(a, b)
-      local la, lb = a.name:lower(), b.name:lower()
-      if la ~= lb then
-        return la < lb
-      end
-      return a.name < b.name
-    end)
-  end
-
   local out = {}
-  local function emit_dir(node, prefix)
-    sort_by_name(node.dirs)
-    sort_by_name(node.files)
-    local entries = {}
-    for _, d in ipairs(node.dirs) do
-      local cname = d.name
-      local cur = d
-      while #cur.files == 0 and #cur.dirs == 1 do
-        local sub = cur.dirs[1]
-        cname = cname .. "/" .. sub.name
-        cur = sub
-      end
-      table.insert(entries, { kind = "dir", label = cname .. "/", dir = cur })
-    end
-    for _, f in ipairs(node.files) do
-      table.insert(entries, { kind = "file", name = f.name, tag = f.create and "[New]" or "[Mod]" })
-    end
+  local function emit(entries, prefix)
     for idx, entry in ipairs(entries) do
       local is_last = idx == #entries
       local branch = is_last and "└─ " or "├─ "
       if entry.kind == "dir" then
         table.insert(out, prefix .. branch .. entry.label)
-        emit_dir(entry.dir, prefix .. (is_last and "   " or "│  "))
+        emit(entry.entries, prefix .. (is_last and "   " or "│  "))
       else
-        table.insert(out, string.format("%s%s%s %s", prefix, branch, entry.name, entry.tag))
+        table.insert(out, string.format("%s%s%s %s", prefix, branch, entry.name, entry.file.create and "[New]" or "[Mod]"))
       end
     end
   end
-
-  emit_dir(root, "  ")
+  emit(panel.tree(files), "  ")
   return out
 end
 
@@ -592,7 +544,7 @@ function M.open()
       local tid = task.id
       local rid = cand and cand.runId or nil
       M.close()
-      diff.open(tid, rid, 1)
+      diff.open(tid, rid)
     end)
 
     bind("a", function()

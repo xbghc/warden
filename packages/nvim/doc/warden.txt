@@ -76,13 +76,27 @@ Inside the Floating Cockpit:
 
 Inside the Review Diff Tabpage:
   `]c` / `[c`    Jump between native diff hunks
-  `]f` / `[f`    Next / previous changed file
-  `]a` / `[a`    Next / previous Multi-Run candidate (`<Tab>` / `<S-Tab>`)
+  `<Tab>`        Next changed file in the file panel's order (`]f`)
+  `<S-Tab>`      Previous changed file (`[f`)
+  `<leader>e`    Move the cursor to the file panel, showing it when hidden
+  `<leader>b`    Show or hide the file panel
+  `]a` / `[a`    Next / previous Multi-Run candidate
   `ga`           Accept current candidate, reload buffers, and close tabpage
   `gr`           Reject and discard current candidate (use `gc` to request changes)
   `gc`           Add inline diff comment on cursor line or Visual selection
                  (sends immediately if waiting, or queues while agent works)
   `gC`           Cancel queued inline diff comment on current line
   `q`            Close review tabpage and return to editing window
+
+Inside the file panel of the Review Diff Tabpage (`M` modified, `A` new file;
+`+N` / `-N` added and removed lines). Below 115 columns the panel starts
+hidden; `<leader>b` and `<leader>e` show it regardless:
+  `j` / `k`      Move the cursor to the next / previous file entry
+  `<CR>`         Open the diff of the entry under the cursor (`o`, `l`,
+                 double click); the cursor stays in the panel
+  `i`            Switch between the directory tree and the flat list
+  `<Tab>`, `<S-Tab>`, `]f`, `[f`, `]a`, `[a`, `<leader>e`, `<leader>b`, `ga`,
+  `gr` and `q` work as in the diff panes. No key acts on a single file: a
+  decision covers the whole submission.
 
 vim:tw=78:ts=8:ft=help:norl:

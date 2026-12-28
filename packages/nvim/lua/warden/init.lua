@@ -40,8 +40,8 @@ function M.new_task(prompt, opts)
   cockpit.open_new_task_prompt(use_multi)
 end
 
-function M.review(task_id, run_id, file_idx)
-  diff.open(task_id, run_id, file_idx)
+function M.review(task_id, run_id)
+  diff.open(task_id, run_id)
 end
 
 local function resolve_candidate_for_selector(task, selector)
