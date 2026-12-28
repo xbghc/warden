@@ -412,4 +412,96 @@ describe('Warden stdio JSON-RPC server (warden rpc)', () => {
       await rpc2.close();
     }
   });
+
+  it('drains piped JSON-RPC requests before stdin EOF and preserves waiting submissions when unconfigured RPC sees conflicting disk edits', async () => {
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+
+    // Create a Ready for Review submission via CLI first.
+    const cliOut = new PassThrough();
+    const cliErr = new PassThrough();
+    const cliIn = new PassThrough();
+    cliIn.end();
+    let createdOut = '';
+    cliOut.setEncoding('utf8').on('data', (d) => (createdOut += d));
+    const cliCode = await runCli(['run', '--wait', '--json', '--config', configPath, 'Rename the greeting'], {
+      stdin: cliIn,
+      stdout: cliOut,
+      stderr: cliErr,
+      isTTY: false,
+      cwd: projectDir,
+      homeDir,
+      env: { ...process.env, XDG_DATA_HOME: dataDir, NO_COLOR: '1' },
+    });
+    expect(cliCode).toBe(0);
+    const { taskId } = JSON.parse(createdOut) as { taskId: string };
+
+    // 1. Pipe two JSON-RPC requests followed immediately by stdin EOF (`stdin.end()`).
+    const pipedIn = new PassThrough();
+    const pipedOut = new PassThrough();
+    const pipedErr = new PassThrough();
+    let rawLines = '';
+    pipedOut.setEncoding('utf8').on('data', (d) => (rawLines += d));
+    pipedIn.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getState', params: {} })}\n`);
+    pipedIn.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'listTodos', params: {} })}\n`);
+    pipedIn.end();
+
+    const rpcExit = await runCli(['rpc', '--config', configPath], {
+      stdin: pipedIn,
+      stdout: pipedOut,
+      stderr: pipedErr,
+      isTTY: false,
+      cwd: projectDir,
+      homeDir,
+      env: { ...process.env, XDG_DATA_HOME: dataDir, NO_COLOR: '1' },
+    });
+    expect(rpcExit).toBe(0);
+    const responses = rawLines
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { id?: number; result?: unknown });
+    expect(responses.find((r) => r.id === 1)?.result).toBeTruthy();
+    expect(responses.find((r) => r.id === 2)?.result).toEqual({ todos: [] });
+
+    // 2. Start an unconfigured RPC server (`acpAgents: {}`): saving a conflicting README.md must NOT destroy the waiting submission!
+    const emptyConfigPath = path.join(tempRoot, 'empty-config.json');
+    await writeFile(emptyConfigPath, JSON.stringify({ agent: 'acp', acpAgents: {} }));
+    const unconfiguredIn = new PassThrough();
+    const unconfiguredOut = new PassThrough();
+    const unconfiguredErr = new PassThrough();
+    const unconfiguredDone = runCli(['rpc', '--config', emptyConfigPath], {
+      stdin: unconfiguredIn,
+      stdout: unconfiguredOut,
+      stderr: unconfiguredErr,
+      isTTY: false,
+      cwd: projectDir,
+      homeDir,
+      env: { ...process.env, XDG_DATA_HOME: dataDir, NO_COLOR: '1' },
+    });
+    unconfiguredIn.write(`${JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} })}\n`);
+    await new Promise((r) => setTimeout(r, 100));
+    await writeFile(path.join(projectDir, 'README.md'), 'Conflicting disk save\n');
+    await new Promise((r) => setTimeout(r, 200));
+    unconfiguredIn.write(`${JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'shutdown', params: {} })}\n`);
+    unconfiguredIn.end();
+    await unconfiguredDone;
+
+    // Verify submission is STILL in review (not wiped to failed)!
+    const listOut = new PassThrough();
+    const listIn = new PassThrough();
+    listIn.end();
+    let listJson = '';
+    listOut.setEncoding('utf8').on('data', (d) => (listJson += d));
+    await runCli(['list', '--json'], {
+      stdin: listIn,
+      stdout: listOut,
+      stderr: new PassThrough(),
+      isTTY: false,
+      cwd: projectDir,
+      homeDir,
+      env: { ...process.env, XDG_DATA_HOME: dataDir, NO_COLOR: '1' },
+    });
+    const listed = JSON.parse(listJson) as { tasks: Array<{ id: string; phase: string }> };
+    expect(listed.tasks.find((t) => t.id === taskId)?.phase).toBe('review');
+  });
 });

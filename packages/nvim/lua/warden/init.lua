@@ -44,6 +44,45 @@ function M.review(task_id, run_id, file_idx)
   diff.open(task_id, run_id, file_idx)
 end
 
+local function resolve_candidate_for_selector(task, selector)
+  local cands = (task and task.candidates) or {}
+  if not selector or selector == "" then
+    return nil
+  end
+  local clean = vim.trim(tostring(selector))
+  for _, c in ipairs(cands) do
+    if c.runId == clean then
+      return c
+    end
+  end
+  if clean:match("^[1-9]%d*$") then
+    local idx = tonumber(clean)
+    if idx and cands[idx] then
+      return cands[idx]
+    end
+  end
+  local exact = {}
+  for _, c in ipairs(cands) do
+    if c.label == clean then
+      table.insert(exact, c)
+    end
+  end
+  if #exact == 1 then
+    return exact[1]
+  end
+  local lower = clean:lower()
+  local by_label = {}
+  for _, c in ipairs(cands) do
+    if type(c.label) == "string" and c.label:lower() == lower then
+      table.insert(by_label, c)
+    end
+  end
+  if #by_label == 1 then
+    return by_label[1]
+  end
+  return nil
+end
+
 function M.accept(task_id, run_id)
   if diff.is_open() and not task_id then
     diff.accept_current()
@@ -67,11 +106,9 @@ function M.accept(task_id, run_id)
     end
     local files = target_task.files or {}
     if run_id then
-      for _, c in ipairs(target_task.candidates or {}) do
-        if c.runId == run_id then
-          files = c.files or {}
-          break
-        end
+      local matched = resolve_candidate_for_selector(target_task, run_id)
+      if matched then
+        files = matched.files or {}
       end
     end
     local dirty = diff.dirty_target_buffers(rpc.state.cwd, files)
@@ -89,7 +126,7 @@ function M.accept(task_id, run_id)
         if diff.is_open() then
           diff.close()
         end
-        diff.reload_applied_buffers(cwd, res.files)
+        diff.reload_applied_buffers(cwd, res.files, files)
         vim.notify(string.format("Warden: applied (%d file(s) written).", #(res.files or {})), vim.log.levels.INFO)
       elseif res and res.stale then
         vim.notify("Warden: edits no longer matched files on disk; agent was asked to repair.", vim.log.levels.WARN)

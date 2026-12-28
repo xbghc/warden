@@ -1,14 +1,17 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import Anthropic from '@anthropic-ai/sdk';
 import {
   AcpReadinessCheck,
+  DataDirectoryWatcher,
   PlanStore,
   RunStore,
   TaskStore,
+  WardenError,
   acceptPersistedCandidate,
   checkedOut,
   commentOnPersistedCandidate,
@@ -16,11 +19,11 @@ import {
   editsFilePath,
   executeCandidateTurn,
   extractCommentSnippet,
+  flushPersistedQueuedComments,
   previewEdits,
   readEditList,
   readPlanFileContent,
   rejectPersistedCandidate,
-  removeTaskArtifacts,
   resolveCandidateSelector,
   resolveInRoot,
   resolveMultiRunLabels,
@@ -241,6 +244,18 @@ function resolveDefaultTask(
   throw new Error(`Multiple open tasks on the current branch (${onCurrent.map((t) => t.id.slice(0, 8)).join(', ')}). Specify <task-id>.`);
 }
 
+function normalizeEntryArgs(entryArgs: readonly string[], baseCwd: string): { args: string[]; spawnCwd: string } {
+  if (entryArgs.length === 0) return { args: [], spawnCwd: os.homedir() };
+  const resolved = [...entryArgs];
+  const last = resolved[resolved.length - 1]!;
+  if (!last.startsWith('-')) {
+    const absScript = path.isAbsolute(last) ? last : path.resolve(baseCwd, last);
+    resolved[resolved.length - 1] = absScript;
+    return { args: resolved, spawnCwd: path.dirname(absScript) };
+  }
+  return { args: resolved, spawnCwd: os.homedir() };
+}
+
 async function dispatchCandidateWorkers(
   args: ParsedCliArgs,
   config: CliConfig,
@@ -250,12 +265,14 @@ async function dispatchCandidateWorkers(
   slots: ReadonlyArray<{ runId: string; token: string }>,
 ): Promise<Array<Awaited<ReturnType<typeof executeCandidateTurn>>> | 'detached'> {
   if (!args.wait) {
+    const baseCwd = io.cwd ?? process.cwd();
     for (const slot of slots) {
       if (io.entryArgs && !io.client) {
+        const { args: workerEntryArgs, spawnCwd } = normalizeEntryArgs(io.entryArgs, baseCwd);
         const child = spawn(
           process.execPath,
           [
-            ...io.entryArgs,
+            ...workerEntryArgs,
             '__worker',
             '--cwd',
             args.cwd,
@@ -268,13 +285,37 @@ async function dispatchCandidateWorkers(
             slot.token,
           ],
           {
-            cwd: args.cwd,
+            // Never spawn Node in the target project folder (`args.cwd`) so relative/bare loader
+            // hooks cannot resolve modules from an untrusted repository's `node_modules`.
+            cwd: spawnCwd,
             env: io.env ?? process.env,
             detached: true,
             stdio: 'ignore',
             windowsHide: true,
           },
         );
+        try {
+          await new Promise<void>((resolve, reject) => {
+            child.once('spawn', () => resolve());
+            child.once('error', (err) => reject(err));
+          });
+        } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error);
+          await stores.runs
+            .changeIfExists(taskId, (run) => {
+              const cand = run.candidates.find((c) => c.runId === slot.runId);
+              if (!cand || cand.worker?.token !== slot.token) return { save: false, value: false };
+              cand.phase = 'failed';
+              cand.worker = undefined;
+              cand.pendingRevision = undefined;
+              cand.detail = `Failed to spawn background worker: ${errMsg}`;
+              cand.updatedAt = new Date().toISOString();
+              return { save: true, value: true };
+            })
+            .catch(() => undefined);
+          throw error;
+        }
+        child.on('error', () => {});
         child.unref();
         const childPid = child.pid;
         if (typeof childPid === 'number' && childPid > 0) {
@@ -283,7 +324,7 @@ async function dispatchCandidateWorkers(
             if (!cand || cand.worker?.token !== slot.token || !cand.worker.spawning) {
               return { save: false, value: false };
             }
-            cand.worker = { pid: childPid, startedAt: cand.worker.startedAt, token: slot.token };
+            cand.worker = { pid: childPid, startedAt: cand.worker.startedAt, token: slot.token, detached: true };
             cand.updatedAt = new Date().toISOString();
             return { save: true, value: true };
           });
@@ -312,18 +353,20 @@ async function dispatchCandidateWorkers(
     return 'detached';
   }
 
-  const abort = new AbortController();
+  const slotControllers = slots.map(() => new AbortController());
   let interrupted = false;
   const onSignal = () => {
     interrupted = true;
-    abort.abort();
+    for (const ctrl of slotControllers) ctrl.abort('stopped');
   };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
   try {
     const outcomes = await Promise.all(
-      slots.map((slot) =>
-        executeCandidateTurn({
+      slots.map((slot, index) => {
+        const ctrl = slotControllers[index]!;
+        const key = workerKey(stores.dir, taskId, slot.runId, slot.token);
+        const promise = executeCandidateTurn({
           folder: args.cwd,
           taskId,
           runId: slot.runId,
@@ -334,12 +377,16 @@ async function dispatchCandidateWorkers(
           resolveProfile: (profileId) => resolveAcpProfile(config, profileId),
           allowedTools: () => config.allowedTools,
           client: io.client ?? (() => new Anthropic()),
-          signal: abort.signal,
+          signal: ctrl.signal,
           onMcpUnconnected: (_binding, label) => {
             io.stderr.write(`Warning: agent "${label}" has not connected to Warden's MCP edit tools, so it may be unable to propose edits.\n`);
           },
-        }),
-      ),
+        }).finally(() => {
+          inProcessWorkers.delete(key);
+        });
+        inProcessWorkers.set(key, { abort: ctrl, promise });
+        return promise;
+      }),
     );
     if (interrupted) {
       await stopPersistedTask(stores.runs, taskId);
@@ -363,9 +410,9 @@ async function runWorkerCommand(
   const config = await loadCliConfig(configOpts);
   const stores = openStores(args.cwd, io);
   const abort = new AbortController();
-  const onSignal = () => abort.abort();
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  const onSignal = () => abort.abort('stopped');
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
   try {
     const outcome = await executeCandidateTurn({
       folder: args.cwd,
@@ -499,6 +546,37 @@ async function runDiffCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
       return 0;
     }
     const preview = await previewEdits(args.cwd, list, { planFile });
+    if (args.json) {
+      io.stdout.write(
+        `${JSON.stringify(
+          {
+            taskId: task.id,
+            title: task.title,
+            branch: task.branch,
+            multi: false,
+            candidates: [
+              {
+                runId: 'run-1',
+                label: '#1',
+                agentLabel: task.agent.kind === 'anthropic' ? `Anthropic · ${task.agent.model}` : 'ACP',
+                phase: 'idle',
+                queuedComments: 0,
+                failures: preview.failures,
+                files: preview.files.map((f) => ({
+                  path: f.path,
+                  create: f.original === undefined,
+                  original: f.original,
+                  proposed: f.proposed,
+                })),
+              },
+            ],
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return 0;
+    }
     io.stdout.write(`${formatSubmissionReview(preview, { summary: '' }, { color: args.color, branch: task.branch })}\n`);
     return 0;
   }
@@ -563,11 +641,23 @@ async function runAcceptCommand(
   const [{ tasks, runsById }, current] = await Promise.all([loadTasksWithRuns(stores.tasks, stores.runs), checkedOut(args.cwd)]);
   const task = resolveDefaultTask(tasks, runsById, current.branch, taskIdQuery, 'review');
 
+  let cachedConfig: CliConfig | undefined;
+  const ensureConfig = async () => {
+    cachedConfig ??= await loadCliConfig(configOpts);
+    return cachedConfig;
+  };
+
   const outcome = await acceptPersistedCandidate({
     folder: args.cwd,
     taskId: task.id,
     runSelector,
     spawning: !args.wait && Boolean(io.entryArgs && !io.client),
+    validateRevisionTarget: async (cand) => {
+      const cfg = await ensureConfig();
+      if (cand.target.kind === 'acp') {
+        resolveAcpProfile(cfg, cand.target.profileId ?? args.profileId);
+      }
+    },
     tasks: stores.tasks,
     runs: stores.runs,
     plans: stores.plans,
@@ -584,7 +674,7 @@ async function runAcceptCommand(
     return 0;
   }
 
-  const config = await loadCliConfig(configOpts);
+  const config = await ensureConfig();
   const lines = outcome.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`).join('; ');
   const dispatched = await dispatchCandidateWorkers(args, config, io, stores, task.id, [{ runId: outcome.runId, token: outcome.token }]);
 
@@ -643,6 +733,53 @@ async function runRejectCommand(args: ParsedCliArgs, taskIdQuery: string | undef
   return 0;
 }
 
+async function waitForQueuedCommentResolution(
+  stores: ReturnType<typeof openStores>,
+  taskId: string,
+  runId: string,
+  commentId: string,
+): Promise<PersistedCandidateState | undefined> {
+  let interrupted = false;
+  let wake = () => {};
+  const onSignal = () => {
+    interrupted = true;
+    wake();
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  const watcher = new DataDirectoryWatcher(stores.dir, () => wake(), 25);
+  await watcher.start();
+  try {
+    for (;;) {
+      const run = await stores.runs.loadReconciled(taskId, (rid, tok) => isInProcessWorkerActive(stores.dir, taskId, rid, tok));
+      const cand = run?.candidates.find((c) => c.runId === runId);
+      if (!cand) return undefined;
+      const stillQueued = cand.queuedComments.some((item) => item.id === commentId);
+      if (!stillQueued && cand.phase !== 'running') {
+        return cand;
+      }
+      if (interrupted) {
+        await stopPersistedTask(stores.runs, taskId, runId);
+        abortInProcessWorkers(stores.dir, taskId, runId);
+        const afterStop = await stores.runs.load(taskId);
+        return afterStop?.candidates.find((c) => c.runId === runId);
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 100);
+        timer.unref?.();
+        wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+  } finally {
+    watcher.close();
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+  }
+}
+
 async function runCommentCommand(
   args: ParsedCliArgs,
   configOpts: LoadCliConfigOptions,
@@ -659,10 +796,7 @@ async function runCommentCommand(
 
   let commentPayload: ReviewCommentInput | string = cmd.body;
   if (cmd.file) {
-    const targetCand =
-      cmd.runSelector !== undefined
-        ? resolveCandidateSelector(run.candidates, cmd.runSelector, false)
-        : resolveCandidateSelector(run.candidates, undefined, false);
+    const targetCand = resolveCandidateSelector(run.candidates, cmd.runSelector, false);
     const side = cmd.side ?? 'proposed';
     const startLine = cmd.startLine ?? 1;
     const endLine = cmd.endLine ?? startLine;
@@ -706,19 +840,80 @@ async function runCommentCommand(
     runSelector: cmd.runSelector,
     comment: commentPayload,
     spawning: !args.wait && Boolean(io.entryArgs && !io.client),
+    isLocallyActive: (rid, tok) => isInProcessWorkerActive(stores.dir, task.id, rid, tok),
+    validateRevisionTarget: (cand) => {
+      if (cand.target.kind === 'acp') {
+        resolveAcpProfile(config, cand.target.profileId ?? args.profileId);
+      }
+    },
     tasks: stores.tasks,
     runs: stores.runs,
   });
 
   if (outcome.status === 'queued') {
-    if (args.json) {
-      io.stdout.write(
-        `${JSON.stringify({ status: 'queued', taskId: task.id, runId: outcome.runId, commentId: outcome.commentId, queuedCount: outcome.queuedCount }, null, 2)}\n`,
-      );
-    } else {
-      io.stdout.write(`Queued comment on running task ${task.id.slice(0, 8)} (${outcome.label}).\n`);
+    if (!args.wait) {
+      if (args.json) {
+        io.stdout.write(
+          `${JSON.stringify({ status: 'queued', taskId: task.id, runId: outcome.runId, commentId: outcome.commentId, queuedCount: outcome.queuedCount }, null, 2)}\n`,
+        );
+      } else {
+        io.stdout.write(`Queued comment on running task ${task.id.slice(0, 8)} (${outcome.label}).\n`);
+      }
+      return 0;
     }
-    return 0;
+
+    let settled = await waitForQueuedCommentResolution(stores, task.id, outcome.runId, outcome.commentId);
+    // If the prior turn stopped at review without flushing (e.g. off-branch), flush now on-branch.
+    if (settled?.phase === 'review' && settled.queuedComments.length > 0) {
+      const flushed = await flushPersistedQueuedComments({
+        folder: args.cwd,
+        tasks: stores.tasks,
+        runs: stores.runs,
+        taskId: task.id,
+        spawning: false,
+      });
+      const targetFlush = flushed.find((f) => f.runId === outcome.runId);
+      if (targetFlush) {
+        await dispatchCandidateWorkers(args, config, io, stores, task.id, [{ runId: targetFlush.runId, token: targetFlush.token }]);
+        const latestRun = await stores.runs.load(task.id);
+        settled = latestRun?.candidates.find((c) => c.runId === outcome.runId);
+      }
+    }
+    if (settled?.phase === 'review' && settled.submission) {
+      if (args.json) {
+        io.stdout.write(
+          `${JSON.stringify(
+            {
+              status: 'review',
+              taskId: task.id,
+              runId: outcome.runId,
+              label: outcome.label,
+              summary: settled.submission.summary,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        const planFile = stores.plans.filePath(task.branch);
+        const list = await readEditList(editsFilePath(stores.dir, task.id, run.multi, outcome.runId)).catch(() => undefined);
+        const preview = list ? await previewEdits(args.cwd, list, { planFile }) : { files: [], failures: [] };
+        io.stdout.write(
+          `Task ${task.id.slice(0, 8)}: ${(await stores.tasks.task(task.id)).title}\n${formatSubmissionReview(preview, settled.submission, { color: args.color, branch: task.branch })}\n`,
+        );
+      }
+      return 0;
+    }
+    const failPhase = settled?.phase ?? 'failed';
+    const failDetail = settled?.detail ?? 'The revision did not produce a submission.';
+    if (args.json) {
+      io.stdout.write(`${JSON.stringify({ status: failPhase, taskId: task.id, runId: outcome.runId, label: outcome.label, detail: failDetail }, null, 2)}\n`);
+    } else if (failPhase === 'stopped') {
+      io.stderr.write('Stopped. Nothing was written to your files.\n');
+    } else {
+      io.stderr.write(`Revision ${failPhase}: ${failDetail}\n`);
+    }
+    return 1;
   }
 
   const dispatched = await dispatchCandidateWorkers(args, config, io, stores, task.id, [{ runId: outcome.runId, token: outcome.token }]);
@@ -758,6 +953,21 @@ async function runCommentCommand(
     return 0;
   }
 
+  if (args.json) {
+    io.stdout.write(
+      `${JSON.stringify(
+        {
+          status: turnResult.outcome,
+          taskId: task.id,
+          runId: outcome.runId,
+          label: outcome.label,
+          ...(turnResult.outcome === 'failed' ? { error: turnResult.error } : turnResult.outcome === 'no_submission' ? { detail: turnResult.detail } : {}),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  }
   if (turnResult.outcome === 'failed') {
     io.stderr.write(`Revision failed: ${turnResult.error}\n`);
   } else if (turnResult.outcome === 'no_submission') {
@@ -775,7 +985,9 @@ async function runStopCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
   const task = resolveDefaultTask(tasks, runsById, current.branch, taskIdQuery, 'running');
 
   const stopped = await stopPersistedTask(stores.runs, task.id, runSelector);
-  abortInProcessWorkers(stores.dir, task.id, stopped.stoppedRuns.length === 1 ? stopped.stoppedRuns[0] : undefined);
+  for (const stoppedRunId of stopped.stoppedRuns) {
+    abortInProcessWorkers(stores.dir, task.id, stoppedRunId);
+  }
 
   if (args.json) {
     io.stdout.write(`${JSON.stringify({ stopped: true, taskId: task.id, stoppedRuns: stopped.stoppedRuns }, null, 2)}\n`);
@@ -792,19 +1004,76 @@ async function runDeleteCommand(args: ParsedCliArgs, taskIdQuery: string, io: Cl
   const target = resolveTaskByIdOrPrefix(tasks, taskIdQuery);
   await stopPersistedTask(stores.runs, target.id).catch(() => undefined);
   abortInProcessWorkers(stores.dir, target.id);
-  await removeTaskArtifacts(stores.dir, target.id);
-  await stores.tasks.remove(target.id);
-  io.stdout.write(`Deleted task ${target.id.slice(0, 8)} (${target.title}).\n`);
+  await stores.tasks.remove(target.id).catch((error) => {
+    if (error instanceof WardenError && error.code === 'task_not_found') return;
+    throw error;
+  });
+  await stores.runs.remove(target.id);
+  if (args.json) {
+    io.stdout.write(`${JSON.stringify({ deleted: true, taskId: target.id, title: target.title }, null, 2)}\n`);
+  } else {
+    io.stdout.write(`Deleted task ${target.id.slice(0, 8)} (${target.title}).\n`);
+  }
   return 0;
 }
 
-async function runMoveBranchCommand(args: ParsedCliArgs, taskIdQuery: string, io: CliIo): Promise<number> {
+async function runMoveBranchCommand(args: ParsedCliArgs, configOpts: LoadCliConfigOptions, taskIdQuery: string, io: CliIo): Promise<number> {
   await ensureFolder(args.cwd);
   const stores = openStores(args.cwd, io);
   const [{ tasks }, current] = await Promise.all([stores.tasks.load(), checkedOut(args.cwd)]);
   const target = resolveTaskByIdOrPrefix(tasks, taskIdQuery);
   await stores.tasks.setBranch(target.id, current.branch);
-  io.stdout.write(`Moved task ${target.id.slice(0, 8)} (${target.title}) to ${current.branch ? `branch "${current.branch}"` : 'no branch'}.\n`);
+
+  let flushedRuns: string[] = [];
+  const config = await loadCliConfig(configOpts).catch(() => undefined);
+  if (config) {
+    const spawning = !args.wait && Boolean(io.entryArgs && !io.client);
+    const flushed = await flushPersistedQueuedComments({
+      folder: args.cwd,
+      tasks: stores.tasks,
+      runs: stores.runs,
+      taskId: target.id,
+      spawning,
+      canStart: (cand) => {
+        if (cand.target.kind === 'anthropic') return true;
+        try {
+          resolveAcpProfile(config, cand.target.profileId ?? args.profileId);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    });
+    if (flushed.length > 0) {
+      flushedRuns = flushed.map((item) => item.runId);
+      await dispatchCandidateWorkers(
+        args,
+        config,
+        io,
+        stores,
+        target.id,
+        flushed.map((item) => ({ runId: item.runId, token: item.token })),
+      );
+    }
+  }
+
+  if (args.json) {
+    io.stdout.write(
+      `${JSON.stringify(
+        {
+          moved: true,
+          taskId: target.id,
+          title: target.title,
+          branch: current.branch,
+          ...(flushedRuns.length > 0 ? { flushedRuns } : {}),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else {
+    io.stdout.write(`Moved task ${target.id.slice(0, 8)} (${target.title}) to ${current.branch ? `branch "${current.branch}"` : 'no branch'}.\n`);
+  }
   return 0;
 }
 
@@ -842,7 +1111,7 @@ async function startStatelessTask(
   prompt: string,
   explicitTitle: string | undefined,
   io: CliIo,
-  options: { kind?: 'task' | 'plan'; stepKey?: string } = {},
+  options: { kind?: 'task' | 'plan'; stepKey?: string; initialTitle?: string } = {},
 ): Promise<number> {
   await ensureFolder(args.cwd);
   const config = await loadCliConfig(configOpts);
@@ -933,7 +1202,7 @@ async function startStatelessTask(
     }
   }
 
-  const title = deriveTitle(prompt, explicitTitle);
+  const title = deriveTitle(prompt, explicitTitle ?? options.initialTitle);
   const task = await stores.tasks.create({
     title,
     agent: taskAgent,
@@ -978,12 +1247,11 @@ async function startStatelessTask(
 
   const latestTask = (await stores.tasks.task(task.id).catch(() => undefined)) ?? task;
   const planFile = stores.plans.filePath(latestTask.branch);
-  const readyOutcomes = dispatched
-    .map((outcome, index) => ({ outcome, cand: candidates[index]! }))
-    .filter(
-      (entry): entry is { outcome: Extract<(typeof dispatched)[number], { outcome: 'review' }>; cand: PersistedCandidateState } =>
-        entry.outcome.outcome === 'review',
-    );
+  const allOutcomes = dispatched.map((outcome, index) => ({ outcome, cand: candidates[index]! }));
+  const readyOutcomes = allOutcomes.filter(
+    (entry): entry is { outcome: Extract<(typeof dispatched)[number], { outcome: 'review' }>; cand: PersistedCandidateState } =>
+      entry.outcome.outcome === 'review',
+  );
 
   if (readyOutcomes.length > 0) {
     if (args.json) {
@@ -996,11 +1264,20 @@ async function startStatelessTask(
             branch: latestTask.branch,
             phase: 'review',
             multi: args.multi,
-            candidates: readyOutcomes.map((entry) => ({
+            candidates: allOutcomes.map((entry) => ({
               runId: entry.cand.runId,
               label: entry.cand.label,
-              summary: entry.outcome.submission.summary,
-              files: [...new Set(entry.outcome.submission.records.map((r) => r.path))],
+              phase: entry.outcome.outcome,
+              ...(entry.outcome.outcome === 'review'
+                ? {
+                    summary: entry.outcome.submission.summary,
+                    files: [...new Set(entry.outcome.submission.records.map((r) => r.path))],
+                  }
+                : entry.outcome.outcome === 'failed'
+                  ? { error: entry.outcome.error }
+                  : entry.outcome.outcome === 'no_submission'
+                    ? { detail: entry.outcome.detail }
+                    : {}),
             })),
           },
           null,
@@ -1016,6 +1293,15 @@ async function startStatelessTask(
         const list = await readEditList(editsFilePath(stores.dir, latestTask.id, args.multi, entry.cand.runId)).catch(() => undefined);
         const preview = list ? await previewEdits(args.cwd, list, { planFile }) : { files: [], failures: [] };
         io.stdout.write(`${formatSubmissionReview(preview, entry.outcome.submission, { color: args.color, branch: latestTask.branch })}\n`);
+      }
+      if (args.multi) {
+        for (const entry of allOutcomes) {
+          if (entry.outcome.outcome === 'failed') {
+            io.stderr.write(`[${entry.cand.label}] Candidate failed: ${entry.outcome.error}\n`);
+          } else if (entry.outcome.outcome === 'no_submission') {
+            io.stderr.write(`[${entry.cand.label}] No submission: ${entry.outcome.detail}\n`);
+          }
+        }
       }
     }
     return 0;
@@ -1036,6 +1322,37 @@ async function startStatelessTask(
   }
   if (sawStopped) {
     io.stderr.write('Stopped. Nothing was written to your files.\n');
+  }
+  if (args.json) {
+    const overallPhase = dispatched.some((o) => o.outcome === 'failed')
+      ? 'failed'
+      : dispatched.some((o) => o.outcome === 'no_submission')
+        ? 'no_submission'
+        : 'stopped';
+    io.stdout.write(
+      `${JSON.stringify(
+        {
+          taskId: latestTask.id,
+          shortId: latestTask.id.slice(0, 8),
+          title: latestTask.title,
+          branch: latestTask.branch,
+          phase: overallPhase,
+          multi: args.multi,
+          candidates: allOutcomes.map((entry) => ({
+            runId: entry.cand.runId,
+            label: entry.cand.label,
+            phase: entry.outcome.outcome,
+            ...(entry.outcome.outcome === 'failed'
+              ? { error: entry.outcome.error }
+              : entry.outcome.outcome === 'no_submission'
+                ? { detail: entry.outcome.detail }
+                : {}),
+          })),
+        },
+        null,
+        2,
+      )}\n`,
+    );
   }
   return 1;
 }
@@ -1060,10 +1377,10 @@ async function runTodoCommand(
   if (!todo) {
     throw new Error(`No TODO or FIXME comment found at ${resolved.relative}:${lineNumber}.`);
   }
-  const title = explicitTitle ?? (todo.text || `${todo.marker} in ${resolved.relative}`).slice(0, 120);
+  const fallbackTitle = (todo.text || `${todo.marker} in ${resolved.relative}`).slice(0, 120);
   const rawLine = (lines[todo.line] ?? '').trim();
   const prompt = `Propose edits that implement the ${todo.marker} comment at ${resolved.relative}:${todo.line + 1} and remove the comment:\n\n${rawLine}`;
-  return startStatelessTask(args, configOpts, prompt, title, io);
+  return startStatelessTask(args, configOpts, prompt, explicitTitle, io, { initialTitle: fallbackTitle });
 }
 
 async function runPlanCommand(
@@ -1101,10 +1418,11 @@ async function runPlanCommand(
     }
     const chosen = allSteps[cmd.step - 1]!;
     const stepPrompt = formatPlanStepPrompt(chosen.text);
-    const stepTitle = cmd.title ?? deriveTitle(chosen.text);
-    return startStatelessTask(args, configOpts, stepPrompt, stepTitle, io, {
+    const fallbackTitle = deriveTitle(chosen.text);
+    return startStatelessTask(args, configOpts, stepPrompt, cmd.title, io, {
       kind: 'task',
       stepKey: normalizePlanStepKey(chosen.text),
+      initialTitle: fallbackTitle,
     });
   }
 
@@ -1187,7 +1505,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       case 'delete':
         return await runDeleteCommand(parsed, parsed.command.taskId, io);
       case 'move-branch':
-        return await runMoveBranchCommand(parsed, parsed.command.taskId, io);
+        return await runMoveBranchCommand(parsed, configOpts, parsed.command.taskId, io);
       case 'todos':
         return await runTodosCommand(parsed, parsed.command.subpath, io);
       case 'todo':

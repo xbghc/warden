@@ -27,11 +27,12 @@ import {
   readPlanFileContent,
   rejectPersistedCandidate,
   removePersistedQueuedComment,
-  removeTaskArtifacts,
+  resolveCandidateSelector,
   resolveInRoot,
   resolveMultiRunLabels,
   startStaleRevisionIfReview,
   stopPersistedTask,
+  WardenError,
 } from '@warden/engine';
 import type { AcpProfile, AcpSession, ApiSession, PersistedCandidateState, PersistedTaskRun, ReviewCommentInput } from '@warden/engine';
 import { DiagnosticLog, findTodos, formatPlanLabel, formatPlanStepPrompt, isPlanPath, normalizePlanStepKey, parsePlanDocument } from '@warden/shared';
@@ -207,7 +208,29 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     }, 15);
   };
 
+  const reconcileLocalTurnsWithDisk = async () => {
+    if (closed || localTurns.size === 0) return;
+    const byTask = new Map<string, LocalRpcTurn[]>();
+    for (const item of localTurns.values()) {
+      if (item.stopping) continue;
+      const list = byTask.get(item.taskId) ?? [];
+      list.push(item);
+      byTask.set(item.taskId, list);
+    }
+    for (const [taskId, turns] of byTask) {
+      const latest = await runs.load(taskId).catch(() => undefined);
+      for (const turn of turns) {
+        const cand = latest?.candidates.find((c) => c.runId === turn.runId);
+        if (!latest || cand?.phase !== 'running' || (cand.worker && cand.worker.token !== turn.token)) {
+          turn.stopping = true;
+          turn.abort.abort('stopped');
+        }
+      }
+    }
+  };
+
   const dataWatcher = new DataDirectoryWatcher(dir, () => {
+    void reconcileLocalTurnsWithDisk();
     void syncRpcReviewWatcher();
     reviewWatcher.poke();
     scheduleBroadcast();
@@ -258,18 +281,50 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     scheduleBroadcast();
   };
 
-  const abortLocalTurns = async (taskId: string, runId?: string) => {
+  let profileResolutionError: string | undefined;
+
+  const abortLocalTurns = async (taskId: string, runId?: string, reason: 'stopped' | 'shutdown' = 'stopped') => {
     const matching = [...localTurns.values()].filter((item) => item.taskId === taskId && (!runId || item.runId === runId));
     for (const item of matching) {
       item.stopping = true;
-      item.abort.abort();
+      item.abort.abort(reason);
     }
     if (matching.length > 0) scheduleBroadcast();
     await Promise.allSettled(matching.map((item) => item.promise));
   };
 
+  const canRunCandidateTarget = (cand: PersistedCandidateState, passive: boolean): boolean => {
+    if (cand.target.kind === 'anthropic') return true;
+    try {
+      resolveAcpProfile(config, cand.target.profileId ?? args.profileId);
+    } catch {
+      return false;
+    }
+    if (passive && effectiveChannel() === 'acp') {
+      const st = readinessCheck.snapshot().status;
+      if (st === 'error' || st === 'authentication_required' || profileResolutionError !== undefined) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const validateCandidateTarget = (cand: PersistedCandidateState): void => {
+    if (cand.target.kind === 'acp') {
+      resolveAcpProfile(config, cand.target.profileId ?? args.profileId);
+    }
+  };
+
   const flushQueuedForTask = async (taskId: string) => {
-    const flushed = await flushPersistedQueuedComments(runs, taskId, false);
+    if (closed) return;
+    const flushed = await flushPersistedQueuedComments({
+      folder: args.cwd,
+      tasks: store,
+      runs,
+      taskId,
+      spawning: false,
+      canStart: (cand) => !closed && canRunCandidateTarget(cand, true),
+    });
     for (const item of flushed) {
       startLocalTurn(taskId, item.runId, item.token);
     }
@@ -307,7 +362,9 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     try {
       const versionAtStart = stateVersion;
       const snapshot = await buildSnapshot();
-      if (versionAtStart === stateVersion) {
+      if (activeRpcRequests > 0) {
+        deferredBroadcast = true;
+      } else if (versionAtStart === stateVersion) {
         sendJson({ method: 'stateChanged', params: snapshot });
       } else {
         broadcastQueued = true;
@@ -359,16 +416,25 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         }
       }
       await syncRpcReviewWatcher();
-      reviewWatcher.poke();
+      // Branch checkouts refresh previews without firing automatic conflict re-proposals.
+      scheduleBroadcast();
     }
   };
 
   const startReadinessCheck = () => {
-    if (effectiveChannel() !== 'acp') return;
+    if (effectiveChannel() !== 'acp') {
+      profileResolutionError = undefined;
+      void readinessCheck.reset().catch(() => undefined);
+      return;
+    }
     let profile: AcpProfile;
     try {
       profile = resolveAcpProfile(config, args.profileId);
-    } catch {
+      profileResolutionError = undefined;
+    } catch (error) {
+      profileResolutionError = error instanceof Error ? error.message : String(error);
+      void readinessCheck.reset().catch(() => undefined);
+      scheduleBroadcast();
       return;
     }
     void readinessCheck.check(profile, args.cwd).catch(() => undefined);
@@ -443,6 +509,8 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       readiness = { status: 'ready' };
     } else if (config.profiles.length === 0) {
       readiness = { status: 'error', message: `No ACP agent profile configured in ${config.source}.` };
+    } else if (profileResolutionError) {
+      readiness = { status: 'error', message: profileResolutionError };
     } else {
       const snap = readinessCheck.snapshot();
       readiness = {
@@ -690,13 +758,19 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           }
 
           if (preview.failures.length > 0) {
+            if (!canRunCandidateTarget(cand, true)) {
+              continue;
+            }
             rpcPreviewSignatures.delete(subId);
             const started = await startStaleRevisionIfReview({
+              folder: args.cwd,
+              tasks: store,
               runs,
               taskId: task.id,
               runId: cand.runId,
               expectedSubmissionId: subId,
               failures: preview.failures,
+              canStart: (c) => !closed && canRunCandidateTarget(c, true),
             });
             if (started.started) {
               log.write('info', 'rpc.review.auto_repropose.conflict', {
@@ -741,11 +815,17 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     headWatcher = undefined;
     await readinessCheck.close().catch(() => undefined);
     const active = [...localTurns.values()];
-    for (const item of active) item.abort.abort();
+    for (const item of active) {
+      item.stopping = true;
+      item.abort.abort('shutdown');
+    }
     await Promise.allSettled(active.map((item) => item.promise));
   };
 
   const handleMethod = async (method: string, rawParams: unknown): Promise<unknown> => {
+    if (closed && method !== 'shutdown') {
+      throw new Error('RPC server is shutting down.');
+    }
     const params = (rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams) ? rawParams : {}) as Record<string, unknown>;
     const str = (key: string, max = 500): string => {
       const v = params[key];
@@ -795,6 +875,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       case 'createTask': {
         const prompt = str('prompt', 100_000);
         const explicitTitle = optStr('title', 200);
+        const initialTitle = optStr('initialTitle', 200);
         const useMulti = typeof params.multi === 'boolean' ? params.multi : multiRunPreference && config.multiRunAgents.length > 0;
         if (useMulti && config.multiRunAgents.length === 0) {
           throw new Error(`No Multi-Run agents are configured in ${config.source}.`);
@@ -876,7 +957,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         const current = await checkedOut(args.cwd);
         branch = current.branch;
         const task = await store.create({
-          title: deriveTitle(prompt, explicitTitle),
+          title: deriveTitle(prompt, explicitTitle ?? initialTitle),
           agent: taskAgent,
           branch: current.branch,
         });
@@ -923,7 +1004,8 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         const prompt = formatPlanStepPrompt(stepText);
         return handleMethod('createTask', {
           prompt,
-          title: deriveTitle(stepText),
+          initialTitle: deriveTitle(stepText),
+          ...(typeof params.title === 'string' ? { title: params.title } : {}),
           stepKey: normalizePlanStepKey(stepText),
           ...(typeof params.multi === 'boolean' ? { multi: params.multi } : {}),
         });
@@ -941,12 +1023,13 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         if (!todo) {
           throw new Error(`No TODO or FIXME comment found at ${resolved.relative}:${line}.`);
         }
-        const title = (todo.text || `${todo.marker} in ${resolved.relative}`).slice(0, 120);
+        const fallbackTitle = (todo.text || `${todo.marker} in ${resolved.relative}`).slice(0, 120);
         const rawLine = (lines[todo.line] ?? '').trim();
         const prompt = `Propose edits that implement the ${todo.marker} comment at ${resolved.relative}:${todo.line + 1} and remove the comment:\n\n${rawLine}`;
         return handleMethod('createTask', {
           prompt,
-          title,
+          initialTitle: fallbackTitle,
+          ...(typeof params.title === 'string' ? { title: params.title } : {}),
           ...(typeof params.multi === 'boolean' ? { multi: params.multi } : {}),
         });
       }
@@ -970,6 +1053,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           folder: args.cwd,
           taskId,
           runSelector: runId,
+          validateRevisionTarget: validateCandidateTarget,
           tasks: store,
           runs,
           plans,
@@ -1004,8 +1088,8 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       }
       case 'submitComment': {
         const taskId = str('taskId');
-        const runId = optStr('runId', 100) ?? 'run-1';
-        const filePath = str('path', 4_000);
+        const runSelector = optStr('runId', 100);
+        const rawFilePath = str('path', 4_000);
         const body = str('body', 20_000);
         const side = params.side === 'current' ? 'current' : 'proposed';
         const startLine = typeof params.startLine === 'number' && Number.isInteger(params.startLine) && params.startLine >= 1 ? params.startLine : 1;
@@ -1017,23 +1101,35 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         if (blocked) throw new Error(blocked);
         const run = await runs.loadReconciled(taskId, isLocallyActive(taskId));
         if (!run) throw new Error('This candidate session is no longer active.');
+        const targetCand = resolveCandidateSelector(run.candidates, runSelector, false);
 
+        let normalizedPath: string;
         let sourceText = '';
         const planFile = plans.filePath(task.branch);
-        const editsFile = editsFilePath(dir, taskId, run.multi, runId);
-        if (side === 'proposed') {
-          const list = await readEditList(editsFile).catch(() => undefined);
-          const preview = list ? await previewEdits(args.cwd, list, { planFile }).catch(() => undefined) : undefined;
-          sourceText = preview?.files.find((f) => f.path === filePath)?.proposed ?? '';
-        } else if (isPlanPath(filePath)) {
-          sourceText = (await readPlanFileContent(planFile).catch(() => undefined)) ?? '';
+        const editsFile = editsFilePath(dir, taskId, run.multi, targetCand.runId);
+        if (isPlanPath(rawFilePath)) {
+          normalizedPath = 'warden:plan.md';
+          if (side === 'proposed') {
+            const list = await readEditList(editsFile).catch(() => undefined);
+            const preview = list ? await previewEdits(args.cwd, list, { planFile }).catch(() => undefined) : undefined;
+            sourceText = preview?.files.find((f) => isPlanPath(f.path))?.proposed ?? '';
+          } else {
+            sourceText = (await readPlanFileContent(planFile).catch(() => undefined)) ?? '';
+          }
         } else {
-          const resolved = await resolveInRoot(args.cwd, filePath);
-          sourceText = await readFile(resolved.absolute, 'utf8').catch(() => '');
+          const resolved = await resolveInRoot(args.cwd, rawFilePath);
+          normalizedPath = resolved.relative;
+          if (side === 'proposed') {
+            const list = await readEditList(editsFile).catch(() => undefined);
+            const preview = list ? await previewEdits(args.cwd, list, { planFile }).catch(() => undefined) : undefined;
+            sourceText = preview?.files.find((f) => f.path === normalizedPath)?.proposed ?? '';
+          } else {
+            sourceText = await readFile(resolved.absolute, 'utf8').catch(() => '');
+          }
         }
         const comment: ReviewCommentInput = {
           id: randomUUID(),
-          path: filePath,
+          path: normalizedPath,
           startLine,
           endLine,
           side,
@@ -1044,8 +1140,10 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         const outcome = await commentOnPersistedCandidate({
           folder: args.cwd,
           taskId,
-          runSelector: runId,
+          runSelector: targetCand.runId,
           comment,
+          isLocallyActive: isLocallyActive(taskId),
+          validateRevisionTarget: validateCandidateTarget,
           tasks: store,
           runs,
         });
@@ -1058,17 +1156,30 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       }
       case 'deleteQueuedComment': {
         const taskId = str('taskId');
-        const runId = optStr('runId', 100) ?? 'run-1';
+        const runSelector = optStr('runId', 100);
         const commentId = str('commentId');
-        const removed = await removePersistedQueuedComment(runs, taskId, commentId, runId);
+        let removed = false;
+        if (runSelector) {
+          removed = await removePersistedQueuedComment(runs, taskId, commentId, runSelector);
+        } else {
+          const run = await runs.load(taskId);
+          for (const cand of run?.candidates ?? []) {
+            if (await removePersistedQueuedComment(runs, taskId, commentId, cand.runId)) {
+              removed = true;
+              break;
+            }
+          }
+        }
         if (removed) scheduleBroadcast();
         return { removed };
       }
       case 'stopTask': {
         const taskId = str('taskId');
         const runId = optStr('runId', 100);
-        await stopPersistedTask(runs, taskId, runId);
-        await abortLocalTurns(taskId, runId);
+        const stopped = await stopPersistedTask(runs, taskId, runId);
+        for (const stoppedRunId of stopped.stoppedRuns) {
+          await abortLocalTurns(taskId, stoppedRunId);
+        }
         scheduleBroadcast();
         return { ok: true };
       }
@@ -1076,8 +1187,11 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         const taskId = str('taskId');
         await stopPersistedTask(runs, taskId).catch(() => undefined);
         await abortLocalTurns(taskId);
-        await removeTaskArtifacts(dir, taskId);
-        await store.remove(taskId);
+        await store.remove(taskId).catch((error) => {
+          if (error instanceof WardenError && error.code === 'task_not_found') return;
+          throw error;
+        });
+        await runs.remove(taskId);
         void syncRpcReviewWatcher();
         scheduleBroadcast();
         return { ok: true };
@@ -1138,19 +1252,39 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     const rl = readline.createInterface({ input: io.stdin, terminal: false });
     const inFlight = new Set<Promise<void>>();
     let finished = false;
+    let stdinClosed = false;
 
-    const finish = async () => {
+    const cleanupSignals = () => {
+      process.off('SIGINT', onTerminateSignal);
+      process.off('SIGTERM', onTerminateSignal);
+    };
+
+    const finish = async (immediateShutdown: boolean) => {
       if (finished) return;
       finished = true;
+      cleanupSignals();
       rl.close();
-      await Promise.allSettled([...inFlight]);
-      await shutdownAll();
+      if (immediateShutdown) {
+        await shutdownAll();
+        await Promise.allSettled([...inFlight]);
+      } else {
+        await requestChain;
+        await Promise.allSettled([...inFlight]);
+        await shutdownAll();
+      }
       resolve(0);
     };
+
+    const onTerminateSignal = () => {
+      void finish(true);
+    };
+    process.on('SIGINT', onTerminateSignal);
+    process.on('SIGTERM', onTerminateSignal);
 
     let requestChain: Promise<void> = Promise.resolve();
 
     rl.on('line', (line) => {
+      if (stdinClosed || finished || closed) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       let msg: JsonRpcRequest;
@@ -1167,7 +1301,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       const method = msg.method;
       const reqId = msg.id;
       const job = requestChain.then(async () => {
-        if (finished) return;
+        if (closed) return;
         activeRpcRequests++;
         if (broadcastTimer) {
           clearTimeout(broadcastTimer);
@@ -1187,7 +1321,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           }
         } finally {
           activeRpcRequests--;
-          if (activeRpcRequests === 0 && deferredBroadcast && !finished && !closed) {
+          if (activeRpcRequests === 0 && deferredBroadcast && !closed) {
             deferredBroadcast = false;
             scheduleBroadcast(false);
           }
@@ -1197,12 +1331,13 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
       inFlight.add(job);
       void job.finally(() => {
         inFlight.delete(job);
-        if (method === 'shutdown') void finish();
+        if (method === 'shutdown') void finish(true);
       });
     });
 
     rl.once('close', () => {
-      void finish();
+      stdinClosed = true;
+      void finish(false);
     });
   });
 }

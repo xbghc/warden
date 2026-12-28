@@ -1,14 +1,38 @@
 import type { RequestPermissionRequest, ToolCallUpdate } from '@agentclientprotocol/sdk';
 
 const mutating = new Set(['edit', 'delete', 'move', 'execute']);
+const nonMutatingKinds = new Set(['read', 'search', 'think', 'fetch', 'switch_mode', 'other']);
 const ownToolName = /^(?:(?:mcp__)?warden(?:__|\/|:|\.))?(?:add_edit|add_file|remove_edit|submit|set_title|read_plan)$/;
-const ownToolTitle = /(?:^|[^a-zA-Z0-9_])(?:add_edit|add_file|remove_edit|submit|set_title|read_plan)(?:$|[^a-zA-Z0-9_])/;
+const ownToolTitle = /^(?:mcp__)?warden(?:\s*[:/.]\s*|__)(?:add_edit|add_file|remove_edit|submit|set_title|read_plan)$/;
 
 export type PermissionOutcome = { outcome: 'cancelled' } | { outcome: 'selected'; optionId: string };
 export type PermissionDecision = {
   decision: 'own_tool' | 'allowed' | 'declined_mutation' | 'declined';
   outcome: PermissionOutcome;
 };
+
+/**
+ * Merges an earlier `tool_call` / `tool_call_update` record with a `ToolCallUpdate` permission
+ * delta so omitted fields (`kind`, `name`, `title`, or prior `diff`/`terminal` content) cannot
+ * hide a mutating or command request during `session/request_permission`.
+ */
+export function mergeToolCallUpdate(prior: ToolCallUpdate | undefined, delta: ToolCallUpdate): ToolCallUpdate {
+  if (!prior) return { ...delta };
+  const mergedContent = prior.content && delta.content ? [...prior.content, ...delta.content] : (delta.content ?? prior.content);
+  return {
+    ...prior,
+    ...delta,
+    ...(delta.kind !== undefined && delta.kind !== null ? { kind: delta.kind } : prior.kind !== undefined ? { kind: prior.kind } : {}),
+    ...(delta.name !== undefined && delta.name !== null ? { name: delta.name } : prior.name !== undefined ? { name: prior.name } : {}),
+    ...(delta.title !== undefined && delta.title !== null ? { title: delta.title } : prior.title !== undefined ? { title: prior.title } : {}),
+    ...(delta.locations !== undefined && delta.locations !== null
+      ? { locations: delta.locations }
+      : prior.locations !== undefined
+        ? { locations: prior.locations }
+        : {}),
+    ...(mergedContent !== undefined ? { content: mergedContent } : {}),
+  };
+}
 
 function declineChoice(request: RequestPermissionRequest): PermissionOutcome {
   const reject = request.options.find((option) => option.kind === 'reject_once' && !!option.optionId);
@@ -28,9 +52,10 @@ function hasMutationContent(tool: ToolCallUpdate): boolean {
 }
 
 function isWardenEditTool(tool: ToolCallUpdate): boolean {
-  if (hasMutationContent(tool) || tool.kind === 'execute') return false;
+  if (hasMutationContent(tool) || tool.kind === 'execute' || tool.kind === 'delete' || tool.kind === 'move') return false;
   if (typeof tool.name === 'string' && tool.name.length > 0) return ownToolName.test(tool.name);
-  return typeof tool.title === 'string' && ownToolTitle.test(tool.title);
+  if (Array.isArray(tool.locations) && tool.locations.length > 0) return false;
+  return typeof tool.title === 'string' && ownToolTitle.test(tool.title.trim());
 }
 
 /**
@@ -52,7 +77,9 @@ function matchesPattern(pattern: string, candidate: string): boolean {
 }
 
 export function toolMatchesAllowlist(tool: ToolCallUpdate, allowedTools: readonly string[]): boolean {
+  if (hasMutationContent(tool) || !tool.kind || !nonMutatingKinds.has(tool.kind)) return false;
   const candidates = [tool.name, tool.kind].filter((value): value is string => typeof value === 'string' && value.length > 0);
+  if (candidates.length === 0) return false;
   for (const raw of allowedTools) {
     const pattern = raw.trim();
     if (!pattern) continue;
@@ -64,9 +91,9 @@ export function toolMatchesAllowlist(tool: ToolCallUpdate, allowedTools: readonl
 
 /**
  * Answers every ACP permission request without interactive UI:
- * 1. Warden's own four MCP edit tools are approved once.
+ * 1. Warden's own six MCP tools are approved once.
  * 2. Mutating and command operations (`edit`, `delete`, `move`, `execute`, diff/terminal) are declined.
- * 3. Other tools are approved once when matched by `allowedTools` (default `["*"]`), and declined otherwise.
+ * 3. Other non-mutating tools are approved once when matched by `allowedTools` (default `["*"]`), and declined otherwise.
  */
 export function decidePermission(request: RequestPermissionRequest, allowedTools: readonly string[]): PermissionDecision {
   const tool = request.toolCall;

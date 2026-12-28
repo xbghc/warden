@@ -71,7 +71,8 @@ the checks run and any remaining gaps alongside the normal flow. Use real ACP su
 packaged extension host when the behavior crosses those boundaries.
 
 `scripts/edit-agent.ts` runs the Messages API agent from a terminal, without VS Code. It reads the
-given folder, prints each submission and asks for `y` or feedback:
+given folder, prints each submission and asks for `y` to accept, `r` to reject, or feedback to
+revise:
 
 ```sh
 node --import tsx scripts/edit-agent.ts <folder> [model]
@@ -189,42 +190,47 @@ checks:
 - a connection that fails is announced once by a notification offering **Connect ACP**;
 - the ACP connection after a profile is saved;
 - immediate execution from the inline composer card (and **New Task**): trimmed title, `session/new`
-  in the user's folder with the MCP edit tools, and two running processes in the agent menu;
+  in the user's folder with the MCP edit tools, stateless `submit` closing the task's agent process
+  immediately (leaving only the single workbench connection in the agent menu), and reaching a
+  **Ready for Review** card;
 - review card: **Ready for Review** pill, submission summary, changed-file list (`Edited` / `New`),
   view badge, native diff against a read-only snapshot, and unchanged files until acceptance;
-- rejection and inline diff comments: commenting on either side of a review diff immediately sends
-  file, line range and quoted code to the waiting agent, comments added while the agent is working
-  queue on the running card (with cancellation before dispatch) and flush automatically on the next
-  `submit` while open diff snapshots refresh live, dismissing the Command Palette comment box
-  decides nothing, and inline card rejection also returns feedback to the running agent;
+- rejection and inline diff comments: commenting on either side of a review diff starts a stateless
+  revision turn carrying file, line range, quoted code and the pre-loaded edit list, comments added
+  while the agent is working queue on the running card (with cancellation before dispatch) and flush
+  automatically on the next `submit` while open diff snapshots refresh live, and **Reject** discards
+  a candidate's result directly with zero model calls;
 - automatic conflict re-proposal and live diff refresh when a saved target file changes on disk:
   non-conflicting disk saves refresh open review diff snapshots in place without re-running the
-  agent, while conflicting disk saves automatically send `Edit #1 cannot be applied` back to the
-  waiting agent so it repairs and resubmits without modifying user files;
+  agent, while conflicting disk saves automatically start a stateless revision turn with
+  `Edit #1 cannot be applied` so the agent repairs and resubmits without modifying user files;
 - an unsaved editor on a target file blocks acceptance, shows a notice on the review card, and
   leaves the submission waiting;
-- acceptance writes every file, moves the task to the **Applied** tab and closes the task's agent
-  process;
+- acceptance writes every file directly from disk with zero model calls and moves the task to the
+  **Applied** tab;
 - **Stop** during startup and during a running turn ends the task's process and renders a
   **Stopped** card;
 - a turn that finishes without calling `submit` closes its process and renders a **No Submission**
   card displaying the agent's reply;
 - ordering (`move-task` / **Alt+Up**), and deletion with a declined and a confirmed prompt, stopping
   a running agent and leaving the user's files unchanged;
-- **Implement with Warden** on a `TODO` comment immediately runs and submits edits, while an
-  identifier named `TODO` gets no lens and a stale lens creates nothing;
+- **Implement with Warden** on a `TODO` comment pre-fills the sidebar composer without starting
+  immediately, while an identifier named `TODO` gets no lens and a stale lens creates nothing;
 - branch isolation: tasks record the checked-out branch, checkouts are noticed automatically,
   other-branch tasks move into the **Branches** tab without offering review decisions, and
   **Move here** (`move-task-to-branch`) moves a task to the checked-out branch;
 - Multi-Run candidate slots: toggling Multi-Run on in the composer launches parallel candidate
-  subprocesses inside one task card, isolates each candidate's diff snapshot, rejection feedback and
-  individual **Stop**, and automatically terminates all sibling candidate subprocesses when any
+  subprocesses inside one task card, isolates each candidate's diff snapshot, targeted **Reject**
+  and individual **Stop**, and automatically terminates all sibling candidate subprocesses when any
   candidate is accepted;
 - Two-Sided Workbench & Plan view: user-controlled flipping (**Switch to Plan View** / **Switch to
   Tasks View**) with zero automatic view jumps, drafting and revising `warden:plan.md` via native
   `.md` diff and inline diff comments, dispatching planned checklist steps (`Start` → `running` →
   `review` → `done` with atomic code + plan updates), live editor sync via **Open Plan in Editor**,
-  branch plan isolation, and **Clear Plan…**.
+  branch plan isolation, and **Clear Plan…**;
+- stateless CLI → VS Code live interop and window-reload persistence: detached CLI tasks appear
+  live in the VS Code sidebar and apply from VS Code, persisted **Ready for Review** submissions
+  survive reload, and interrupted turns reconcile as **Failed**.
 
 ## Release
 

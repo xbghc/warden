@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
-import { decidePermission, declineMutation, toolMatchesAllowlist } from '@warden/engine';
+import { decidePermission, declineMutation, mergeToolCallUpdate, toolMatchesAllowlist } from '@warden/engine';
 
 const defaultOptions: RequestPermissionRequest['options'] = [
   { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
@@ -118,5 +118,37 @@ describe('ACP deterministic tool permissions', () => {
       decision: 'declined',
       outcome: { outcome: 'selected', optionId: 'reject' },
     });
+  });
+
+  it('merges ToolCallUpdate permission deltas, fails closed when kind is omitted, and rejects unanchored tool words in titles', () => {
+    const prior = {
+      toolCallId: 'call-1',
+      kind: 'execute' as const,
+      name: 'bash',
+      content: [{ type: 'terminal' as const, terminalId: 'term-1' }],
+    };
+    const merged = mergeToolCallUpdate(prior, { toolCallId: 'call-1', title: 'Run command' });
+    expect(decidePermission(request(merged), ['*'])).toEqual({
+      decision: 'declined_mutation',
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
+
+    // Missing kind fails closed even under ['*'] allowlist.
+    expect(decidePermission(request({ name: 'unknown_tool' }), ['*'])).toEqual({
+      decision: 'declined',
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
+
+    // Native mutating calls whose titles or filenames merely contain a Warden tool word are never treated as own_tool.
+    for (const spoof of [
+      { kind: 'delete' as const, title: 'Delete src/submit.ts' },
+      { kind: 'move' as const, title: 'Move read_plan.md to docs/' },
+      { kind: 'edit' as const, title: 'Edit packages/add_edit.ts' },
+    ]) {
+      expect(decidePermission(request(spoof), ['*'])).toEqual({
+        decision: 'declined_mutation',
+        outcome: { outcome: 'selected', optionId: 'reject' },
+      });
+    }
   });
 });

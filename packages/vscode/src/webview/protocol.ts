@@ -801,7 +801,7 @@ export function buildWorkbenchViewModel(
     tasks: state.tasks
       .filter((task) => task.branch === branch)
       .map((task) => {
-        const canStop = state.running.includes(task.id);
+        const canStop = state.running.includes(task.id) || Boolean(state.candidates?.[task.id]?.some((cand) => cand.canStop));
         const statusLabel =
           task.status === 'applied'
             ? 'Applied'

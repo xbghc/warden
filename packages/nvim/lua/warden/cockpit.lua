@@ -616,7 +616,7 @@ function M.open()
           return
         end
         if res and res.applied then
-          diff.reload_applied_buffers(rpc.state.cwd, res.files)
+          diff.reload_applied_buffers(rpc.state.cwd, res.files, target.files)
           vim.notify(string.format("Warden: applied %s (%d file(s) written).", (cand and cand.label) or task.title, #(res.files or {})), vim.log.levels.INFO)
         elseif res and res.stale then
           vim.notify("Warden: edits no longer matched files on disk; agent was asked to repair.", vim.log.levels.WARN)
@@ -656,8 +656,19 @@ function M.open()
       if not task then
         return
       end
-      local run_id = (task.multi and cand and cand.canStop) and cand.runId or nil
-      rpc.request("stopTask", { taskId = task.id, runId = run_id })
+      if task.multi then
+        if not cand or not cand.canStop then
+          vim.notify("Warden: selected candidate is not running.", vim.log.levels.INFO)
+          return
+        end
+        rpc.request("stopTask", { taskId = task.id, runId = cand.runId })
+        return
+      end
+      if not task.canStop then
+        vim.notify("Warden: selected task is not running.", vim.log.levels.INFO)
+        return
+      end
+      rpc.request("stopTask", { taskId = task.id })
     end)
 
     bind("X", function()

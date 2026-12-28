@@ -154,6 +154,13 @@ async function handleWorkbenchPrompt(id, text) {
     answer(id, 'Please clarify which file to change.');
     return;
   }
+  if (text === 'Submit then crash') {
+    const mcp = await openMcp();
+    await mcp.call('add_file', { path: 'notes/crashed-after-submit.txt', content: 'Survived\n' });
+    await mcp.call('submit', { summary: 'Submitted before agent crash' });
+    mcp.close();
+    process.exit(19);
+  }
   const mcp = await openMcp();
   try {
     if (text.startsWith('[Warden Revision Turn]')) {
@@ -526,9 +533,12 @@ async function handle(message) {
   }
   if (text.startsWith('ask ')) {
     const input = JSON.parse(text.slice('ask '.length));
+    if (input.announceToolCall) {
+      notify({ sessionUpdate: 'tool_call', toolCallId: 'operation', title: 'Operation', ...input.announceToolCall });
+    }
     const permission = await request('session/request_permission', {
       sessionId: input.foreign ? `${sessionId}-foreign` : sessionId,
-      toolCall: { toolCallId: 'operation', title: 'Operation', ...input.toolCall },
+      toolCall: { toolCallId: 'operation', ...(input.omitDefaultTitle ? {} : { title: 'Operation' }), ...input.toolCall },
       options: input.options ?? [
         { optionId: 'always', name: 'Always', kind: 'allow_always' },
         { optionId: 'allow', name: 'Allow', kind: 'allow_once' },

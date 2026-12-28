@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { replaceFile } from './atomic.js';
+import { processExited } from './liveness.js';
 import { withFileLock } from './lock.js';
 import { TaskStore, dataDirectory } from './tasks.js';
 
@@ -157,6 +158,17 @@ describe('withFileLock', () => {
     await writeFile(path.join(lock, 'owner'), String(process.pid));
     await expect(withFileLock(lock, async () => 'taken')).rejects.toMatchObject({ code: 'operation_locked' });
   }, 10_000);
+
+  it('reclaims a pre-boot stale lock even when a live process reuses its owner PID, and rejects negative PIDs safely', async () => {
+    const lock = path.join(directory, 'preboot.lock');
+    await mkdir(lock);
+    await writeFile(path.join(lock, 'owner'), String(process.pid));
+    const preBoot = new Date(Date.now() - os.uptime() * 1000 - 120_000);
+    await utimes(lock, preBoot, preBoot);
+    expect(await withFileLock(lock, async () => 'reclaimed-after-reboot')).toBe('reclaimed-after-reboot');
+    expect(processExited(-1)).toBe(false);
+    expect(processExited(0)).toBe(false);
+  });
 });
 
 describe('replaceFile', () => {

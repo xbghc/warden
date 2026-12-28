@@ -226,6 +226,8 @@ describe('CLI argument parser', () => {
     expect(() => parseCliArgs(['plan', '--step', '0'], cwd, false)).toThrow(/positive 1-based step number/);
     expect(() => parseCliArgs(['--unknown'], cwd, false)).toThrow(/Unknown option/);
     expect(() => parseCliArgs(['--channel', 'invalid', 'task'], cwd, false)).toThrow(/Invalid --channel/);
+    expect(() => parseCliArgs(['   '], cwd, false)).toThrow(/non-empty task description/);
+    expect(() => parseCliArgs(['--title', 'Named', ''], cwd, false)).toThrow(/non-empty task description/);
   });
 });
 

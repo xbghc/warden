@@ -142,7 +142,8 @@ again. A checkout is noticed without any command.
 
 **Move here** on a task of another branch (or **Warden: Move Task to Current Branch** in the
 Command Palette) continues it where the user is. Use it after a branch was renamed, merged or
-deleted. Its edit list is kept as written; accepting matches every edit again in the current files.
+deleted. Matching edits stay as written against the current branch's files; if an edit no longer
+matches on the newly adopted branch, Warden starts a stateless revision turn to repair it.
 
 Warden reads the branch from the repository's `HEAD` file and runs no Git command.
 

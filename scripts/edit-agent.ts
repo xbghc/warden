@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import Anthropic from '@anthropic-ai/sdk';
-import { EditAgent, EditSession, applyEditList, buildRevisionPrompt, fileEditStore } from '@warden/engine';
+import { EditAgent, EditSession, PlanStore, applyEditList, buildRevisionPrompt, checkedOut, fileEditStore } from '@warden/engine';
 import type { EditSubmission } from '@warden/engine';
 
 const [folder, model = 'claude-haiku-5-5'] = process.argv.slice(2);
@@ -16,7 +16,10 @@ if (!folder) {
   process.exit(2);
 }
 const root = path.resolve(folder);
-const editsFile = path.join(os.homedir(), '.cache', 'warden', 'edits', `${createHash('sha256').update(root).digest('hex').slice(0, 16)}.json`);
+const cacheBase = path.join(os.homedir(), '.cache', 'warden');
+const folderKey = createHash('sha256').update(root).digest('hex').slice(0, 16);
+const editsFile = path.join(cacheBase, 'edits', `${folderKey}.json`);
+const plans = new PlanStore(root, path.join(cacheBase, 'data', folderKey));
 const terminal = createInterface({ input: process.stdin, output: process.stdout });
 const indent = (text: string, mark: string) =>
   text
@@ -24,7 +27,7 @@ const indent = (text: string, mark: string) =>
     .map((line) => `${mark} ${line}`)
     .join('\n');
 
-const initialPrompt = (await terminal.question('\nTask> ')).trim();
+const initialPrompt = (await terminal.question('\nTask> ').catch(() => '')).trim();
 if (!initialPrompt) {
   terminal.close();
   process.exit(0);
@@ -35,9 +38,12 @@ let nextPrompt = initialPrompt;
 let previousSummary: string | undefined;
 
 for (;;) {
+  const { branch } = await checkedOut(root);
+  const planFile = plans.filePath(branch);
   let latestSubmission: EditSubmission | undefined;
   const session = new EditSession({
     root,
+    planFile,
     store: fileEditStore(editsFile),
     submitted(submission) {
       latestSubmission = submission;
@@ -68,7 +74,18 @@ for (;;) {
     console.log(indent(row.kind === 'edit' ? row.newText : row.content, '+'));
   }
 
-  const answer = (await terminal.question('\nType y to accept, r to reject, or feedback to revise: ')).trim();
+  let answer = '';
+  let eof = false;
+  while (!answer) {
+    const raw = await terminal.question('\nType y to accept, r to reject, or feedback to revise: ').catch(() => undefined);
+    if (raw === undefined) {
+      eof = true;
+      break;
+    }
+    answer = raw.trim();
+  }
+  if (eof) break;
+
   if (answer.toLowerCase() === 'r') {
     await rm(editsFile, { force: true }).catch(() => undefined);
     console.log('\nRejected.');
@@ -76,7 +93,7 @@ for (;;) {
   }
   if (answer.toLowerCase() === 'y') {
     const list = session.snapshot().list;
-    const outcome = await applyEditList(root, list);
+    const outcome = await applyEditList(root, list, { planFile });
     if (outcome.ok) {
       await rm(editsFile, { force: true }).catch(() => undefined);
       console.log(`\nApplied (${outcome.written.length} file(s) written).`);

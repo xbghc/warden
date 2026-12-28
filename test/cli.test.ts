@@ -478,4 +478,72 @@ describe('Warden stateless non-interactive CLI integration', () => {
     expect(cleared.stdout).toContain('Cleared Plan (main).');
     expect((JSON.parse((await invokeCli(['plan', '--json'])).stdout) as { exists: boolean }).exists).toBe(false);
   });
+
+  it('queues detached CLI comments with --wait draining, preserves waiting submissions on invalid stale-accept config, and supports --json on delete/move-branch', async () => {
+    await mkdir(path.join(projectDir, '.git'), { recursive: true });
+    await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+
+    const detachedEntry = ['--import', tsxImportUrl, cliEntryTs];
+    const started = await invokeCli(['run', '--json', '--config', configPath, 'Rename the greeting'], { entryArgs: detachedEntry });
+    expect(started.code).toBe(0);
+    const { taskId } = JSON.parse(started.stdout) as { taskId: string };
+
+    await vi.waitFor(
+      async () => {
+        const listed = JSON.parse((await invokeCli(['list', '--json'])).stdout) as { tasks: Array<{ id: string; phase: string }> };
+        expect(listed.tasks.find((t) => t.id === taskId)?.phase).toBe('review');
+      },
+      { timeout: 10_000 },
+    );
+
+    // Start a gated background revision via detached worker, then run `warden comment --wait` while it is running.
+    const gatedStart = await invokeCli(['comment', '--json', '--config', configPath, taskId.slice(0, 8), 'WAIT_FOR_GATE: inspect greeting'], {
+      entryArgs: detachedEntry,
+    });
+    expect(gatedStart.code).toBe(0);
+    expect(JSON.parse(gatedStart.stdout)).toMatchObject({ status: 'running', taskId });
+
+    await vi.waitFor(
+      async () => {
+        await readFile(`${journalPath}.working`, 'utf8');
+      },
+      { timeout: 10_000 },
+    );
+
+    // Release the gate shortly after `warden comment --wait` queues its comment on the running detached worker.
+    setTimeout(() => {
+      void writeFile(`${journalPath}.release`, 'go');
+    }, 150);
+
+    const waitedComment = await invokeCli(
+      ['comment', '--wait', '--json', '--config', configPath, '--file', 'notes/new.txt', '--line', '1', taskId.slice(0, 8), 'Revise note'],
+      { entryArgs: detachedEntry },
+    );
+    expect(waitedComment.code).toBe(0);
+    expect(JSON.parse(waitedComment.stdout)).toMatchObject({
+      status: 'review',
+      taskId,
+      summary: 'Revised note from queued comment',
+    });
+
+    // Make README.md stale on disk and call `warden accept` with a broken --config: the Ready for Review submission must remain intact!
+    await writeFile(path.join(projectDir, 'README.md'), 'Changed on disk\n');
+    const badConfigAccept = await invokeCli(['accept', '--config', path.join(tempRoot, 'missing-config.json'), taskId.slice(0, 8)], {
+      entryArgs: detachedEntry,
+    });
+    expect(badConfigAccept.code).toBe(1);
+    const stillReview = JSON.parse((await invokeCli(['list', '--json'])).stdout) as { tasks: Array<{ id: string; phase: string }> };
+    expect(stillReview.tasks.find((t) => t.id === taskId)?.phase).toBe('review');
+
+    // Structured --json output on move-branch and delete.
+    await writeFile(path.join(projectDir, '.git', 'HEAD'), 'ref: refs/heads/feat-json\n');
+    const movedJson = await invokeCli(['move-branch', '--json', '--config', configPath, taskId.slice(0, 8)]);
+    expect(movedJson.code).toBe(0);
+    expect(JSON.parse(movedJson.stdout)).toMatchObject({ moved: true, taskId, branch: 'feat-json' });
+
+    const deletedJson = await invokeCli(['delete', '--json', taskId.slice(0, 8)]);
+    expect(deletedJson.code).toBe(0);
+    expect(JSON.parse(deletedJson.stdout)).toMatchObject({ deleted: true, taskId });
+  });
 });

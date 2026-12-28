@@ -753,4 +753,31 @@ exports.run = async () => {
   await eventually(() => workbench.tasks.find((row) => row.id === cliOut.taskId)?.status === 'applied', 'VS Code to apply the CLI-created submission');
   assert.equal(await read(readme), 'Proposed\n');
   assert.equal(await read(added), 'New\n');
+
+  console.log('Checking cross-frontend stop safety: stopping a VS Code running task from the CLI stops only that task without killing the Extension Host');
+  await sendViewAction({ type: 'create-task', requestId: 'req-hold-cross-stop', prompt: 'Hold task' });
+  let vsHoldId;
+  await eventually(() => {
+    const held = workbench.tasks.find((row) => row.title === 'Hold task' && row.status === 'open');
+    if (held && workbench.state().running.includes(held.id)) {
+      vsHoldId = held.id;
+      return true;
+    }
+    return false;
+  }, 'Hold task to start running in VS Code');
+  await new Promise((resolveStop, rejectStop) => {
+    const child = spawn(fixture.node, [...fixture.cliArgs, 'stop', '--json', vsHoldId], {
+      cwd: fixture.root,
+      env: { ...process.env, NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let err = '';
+    child.stderr.setEncoding('utf8').on('data', (d) => (err += d));
+    child.once('error', rejectStop);
+    child.once('close', (code) => (code === 0 ? resolveStop() : rejectStop(new Error(`CLI stop exited ${code}: ${err}`))));
+  });
+  await eventually(
+    async () => !workbench.state().running.includes(vsHoldId) && (await model()).cards.some((c) => c.id === vsHoldId && c.status === 'stopped'),
+    'CLI stop to cooperatively transition the VS Code task to Stopped without terminating the VS Code Extension Host',
+  );
 };

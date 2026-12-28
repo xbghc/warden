@@ -236,19 +236,25 @@ export class AcpReadinessCheck {
               clearTimeout(timer!);
             }
           };
-          if (!runtime.exited) {
-            runtime.log.write('debug', 'acp.process.signal', { pid: runtime.child.pid, signal: 'SIGTERM' });
-            runtime.child.kill('SIGTERM');
-            await wait(1000);
-          }
-          if (!runtime.exited) {
-            runtime.log.write('warn', 'acp.process.signal', { pid: runtime.child.pid, signal: 'SIGKILL' });
-            runtime.child.kill('SIGKILL');
-            await wait(1000);
-          }
-          if (!runtime.exited) {
-            this.unstopped.add(runtime);
-            throw new Error('The ACP process could not be stopped.');
+          try {
+            if (!runtime.exited) {
+              runtime.log.write('debug', 'acp.process.signal', { pid: runtime.child.pid, signal: 'SIGTERM' });
+              runtime.child.kill('SIGTERM');
+              await wait(1000);
+            }
+            if (!runtime.exited) {
+              runtime.log.write('warn', 'acp.process.signal', { pid: runtime.child.pid, signal: 'SIGKILL' });
+              runtime.child.kill('SIGKILL');
+              await wait(1000);
+            }
+            if (!runtime.exited) {
+              this.unstopped.add(runtime);
+              throw new Error('The ACP process could not be stopped.');
+            }
+          } finally {
+            runtime.child.stdin.destroy();
+            runtime.child.stdout.destroy();
+            runtime.child.stderr.destroy();
           }
         }),
       );

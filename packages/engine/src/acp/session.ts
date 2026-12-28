@@ -12,6 +12,7 @@ import {
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionNotification,
+  type ToolCallUpdate,
 } from '@agentclientprotocol/sdk';
 // System prompts are an opt-in draft capability; keep the rest of the client on stable types.
 import type { SessionCapabilities as DraftSessionCapabilities, SystemPrompt } from '@agentclientprotocol/sdk/unstable';
@@ -30,7 +31,7 @@ import {
   type SessionControlState,
 } from './session-controls.js';
 import { AcpStderr, acpDiagnosticSecrets, acpErrorMessage, acpFailureLog } from './diagnostics.js';
-import { decidePermission } from './read-permissions.js';
+import { decidePermission, mergeToolCallUpdate } from './read-permissions.js';
 
 declare const __WARDEN_VERSION__: string;
 const CLIENT_VERSION = typeof __WARDEN_VERSION__ === 'undefined' ? 'development' : __WARDEN_VERSION__;
@@ -74,6 +75,7 @@ type Turn = {
   ended?: boolean;
   sent: boolean;
   input: string;
+  toolCalls: Map<string, ToolCallUpdate>;
 };
 
 /** A task-bound one-run ACP client. Warden supervises nothing the agent does with its own tools. */
@@ -402,7 +404,16 @@ export class AcpSession {
     if (!runtime || !this.current(runtime) || !runtime.sessionId || this.status !== 'connected')
       return Promise.reject(new Error('Connect to an agent session first.'));
     if (this.turn || this.connecting) return Promise.reject(new Error('A request is already running in this session.'));
-    const turn: Turn = { id: randomUUID(), updates: 0, runtime, promise: Promise.resolve(), cancelling: false, sent: false, input: value };
+    const turn: Turn = {
+      id: randomUUID(),
+      updates: 0,
+      runtime,
+      promise: Promise.resolve(),
+      cancelling: false,
+      sent: false,
+      input: value,
+      toolCalls: new Map(),
+    };
     this.turn = turn;
     turn.promise = this.runPrompt(turn, value);
     return turn.promise;
@@ -511,6 +522,13 @@ export class AcpSession {
     if (turn && ++turn.updates === 1) runtime.log.write('debug', 'acp.turn.first_update', { turn: turn.id, type: update.sessionUpdate });
     runtime.log.write('trace', 'acp.update', { turn: turn?.id, type: update.sessionUpdate });
     if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+      if (turn && typeof update.toolCallId === 'string' && update.toolCallId) {
+        if (!turn.toolCalls.has(update.toolCallId) && turn.toolCalls.size >= 1_000) {
+          const oldest = turn.toolCalls.keys().next().value;
+          if (oldest !== undefined) turn.toolCalls.delete(oldest);
+        }
+        turn.toolCalls.set(update.toolCallId, mergeToolCallUpdate(turn.toolCalls.get(update.toolCallId), update));
+      }
       runtime.log.write('debug', 'acp.tool', { turn: turn?.id, type: update.sessionUpdate, status: update.status, kind: update.kind });
       if (this.options.fileActivity && Array.isArray(update.locations)) {
         for (const loc of update.locations) {
@@ -561,11 +579,19 @@ export class AcpSession {
       runtime.log.write('debug', 'acp.permission.cancelled', { reason: 'inactive' });
       return { outcome: { outcome: 'cancelled' } };
     }
-    const initial = decidePermission(request, this.allowedToolsFor(runtime.profile));
+    const resolveEffectiveRequest = (): RequestPermissionRequest => {
+      const id = request.toolCall?.toolCallId;
+      if (!turn || typeof id !== 'string' || !id) return request;
+      const merged = mergeToolCallUpdate(turn.toolCalls.get(id), request.toolCall);
+      turn.toolCalls.set(id, merged);
+      return { ...request, toolCall: merged };
+    };
+    const initialRequest = resolveEffectiveRequest();
+    const initial = decidePermission(initialRequest, this.allowedToolsFor(runtime.profile));
     if (initial.decision === 'declined_mutation') {
       runtime.log.write('info', 'acp.permission.declined_mutation', {
         turn: turn!.id,
-        kind: request.toolCall.kind,
+        kind: initialRequest.toolCall.kind,
         offeredReject: initial.outcome.outcome === 'selected',
       });
       return { outcome: initial.outcome };
@@ -573,7 +599,7 @@ export class AcpSession {
     if (initial.decision === 'declined') {
       runtime.log.write('info', 'acp.permission.declined', {
         turn: turn!.id,
-        kind: request.toolCall.kind,
+        kind: initialRequest.toolCall.kind,
         offeredReject: initial.outcome.outcome === 'selected',
       });
       return { outcome: initial.outcome };
@@ -584,14 +610,15 @@ export class AcpSession {
       return { outcome: { outcome: 'cancelled' } };
     }
     if (!active()) return { outcome: { outcome: 'cancelled' } };
-    const verified = decidePermission(request, this.allowedToolsFor(runtime.profile));
+    const verifiedRequest = resolveEffectiveRequest();
+    const verified = decidePermission(verifiedRequest, this.allowedToolsFor(runtime.profile));
     if (verified.decision === 'own_tool' || verified.decision === 'allowed') {
-      runtime.log.write('debug', 'acp.permission.allowed', { turn: turn!.id, decision: verified.decision, kind: request.toolCall.kind });
+      runtime.log.write('debug', 'acp.permission.allowed', { turn: turn!.id, decision: verified.decision, kind: verifiedRequest.toolCall.kind });
       return { outcome: verified.outcome };
     }
     runtime.log.write('info', 'acp.permission.declined', {
       turn: turn!.id,
-      kind: request.toolCall.kind,
+      kind: verifiedRequest.toolCall.kind,
       offeredReject: verified.outcome.outcome === 'selected',
     });
     return { outcome: verified.outcome };
@@ -623,8 +650,6 @@ export class AcpSession {
           await this.timeout(runtime.exit, 'Unable to confirm agent process exit. Inspect the process before disconnecting again.', grace);
         }
       }
-      runtime.child.stdout.destroy();
-      runtime.child.stderr.destroy();
       const turn = this.turn?.runtime === runtime ? this.turn : undefined;
       if (turn) await turn.promise.catch(() => undefined);
       if (this.runtime === runtime) this.runtime = undefined;
@@ -632,6 +657,10 @@ export class AcpSession {
     } catch (error) {
       span.end(diagnosticOutcome(error), diagnosticError(error));
       throw error;
+    } finally {
+      runtime.child.stdin.destroy();
+      runtime.child.stdout.destroy();
+      runtime.child.stderr.destroy();
     }
   }
 

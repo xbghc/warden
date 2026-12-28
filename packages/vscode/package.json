@@ -177,8 +177,7 @@
       {
         "command": "warden.toggleMultiRun",
         "title": "Toggle Multi-Run",
-        "category": "Warden",
-        "enablement": "warden.agentReady"
+        "category": "Warden"
       },
       {
         "command": "warden.togglePlanView",
@@ -327,7 +326,7 @@
             "*"
           ],
           "scope": "machine",
-          "markdownDescription": "ACP tool names or kinds (`read`, `search`, `think`, `fetch`, `switch_mode`, `other`, or `*` wildcards) that Warden approves automatically. Warden's four edit tools are always approved, and mutating or command operations (`edit`, `delete`, `move`, `execute`, diffs and terminals) are always declined. There are no interactive permission prompts. Configure only in User or Remote User settings."
+          "markdownDescription": "ACP tool names or kinds (`read`, `search`, `think`, `fetch`, `switch_mode`, `other`, or `*` wildcards) that Warden approves automatically. Warden's six MCP tools are always approved, and mutating or command operations (`edit`, `delete`, `move`, `execute`, diffs and terminals) are always declined. There are no interactive permission prompts. Configure only in User or Remote User settings."
         },
         "warden.multiRunAgents": {
           "type": "array",

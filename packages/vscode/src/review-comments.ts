@@ -166,10 +166,29 @@ export class ReviewComments implements vscode.CommentingRangeProvider, vscode.Di
   async deleteQueued(target: vscode.CommentThread | vscode.Comment | string | undefined): Promise<boolean> {
     const tracked = [...this.threads.values()].find((item) => item.id === target || item.thread === target || item.comment === target);
     if (tracked?.status !== 'queued') return false;
-    await this.cancelQueuedComment(tracked.folder, tracked.taskId, tracked.id, tracked.runId);
+    const removed = await this.cancelQueuedComment(tracked.folder, tracked.taskId, tracked.id, tracked.runId);
+    if (!removed) {
+      tracked.status = 'sent';
+      this.applyThreadPresentation(tracked);
+      return false;
+    }
     this.threads.delete(tracked.id);
     tracked.thread.dispose();
     return true;
+  }
+
+  /**
+   * Transitions any tracked `'queued'` thread no longer present in `activeQueuedIds` to `'sent'`,
+   * covering comments flushed by a foreign CLI or `warden rpc` worker process.
+   */
+  syncQueued(folder: string, taskId: string, runId: string, activeQueuedIds: ReadonlySet<string>) {
+    for (const tracked of this.threads.values()) {
+      if (tracked.folder !== folder || tracked.taskId !== taskId || tracked.runId !== runId || tracked.status !== 'queued') continue;
+      if (!activeQueuedIds.has(tracked.id)) {
+        tracked.status = 'sent';
+        this.applyThreadPresentation(tracked);
+      }
+    }
   }
 
   markSent(folder: string, taskId: string, commentIds: readonly string[], runId?: string) {

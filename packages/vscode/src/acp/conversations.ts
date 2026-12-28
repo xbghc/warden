@@ -12,7 +12,6 @@ import {
   flushPersistedQueuedComments,
   rejectPersistedCandidate,
   removePersistedQueuedComment,
-  removeTaskArtifacts,
   resolveAcpBinding,
   startStaleRevisionIfReview,
   stopPersistedTask,
@@ -204,6 +203,16 @@ export class AcpConversations {
     this.cachedTasks.set(folder, new Map(tasks.map((task) => [task.id, task])));
     this.cachedRuns.set(folder, new Map(runs));
     this.cachedDiskProgress.set(folder, new Map(diskProgress));
+
+    for (const local of this.localTurns.values()) {
+      if (local.folder !== folder || local.stopping) continue;
+      const run = runs.get(local.taskId);
+      const cand = run?.candidates.find((c) => c.runId === local.runId);
+      if (!run || cand?.phase !== 'running' || (cand.worker && cand.worker.token !== local.token)) {
+        local.stopping = true;
+        local.abort.abort('stopped');
+      }
+    }
   }
 
   isLocalTurnActive(folder: string, taskId: string, runId: string, token?: string): boolean {
@@ -610,9 +619,10 @@ export class AcpConversations {
       const siblings = [...this.localTurns.values()].filter((item) => item.folder === folder && item.taskId === taskId);
       for (const sib of siblings) {
         sib.stopping = true;
-        sib.abort.abort();
+        sib.abort.abort('stopped');
       }
       await Promise.allSettled(siblings.map((sib) => sib.promise));
+      await stores.runs.remove(taskId).catch(() => undefined);
       this.lifecycle.editsApplied?.(folder, taskId, outcome.files, outcome.runId);
       this.lifecycle.candidateEnded?.(folder, taskId);
       return outcome;
@@ -656,6 +666,7 @@ export class AcpConversations {
       taskId,
       runSelector: runId,
       comment,
+      isLocallyActive: (rid, tok) => this.isLocalTurnActive(folder, taskId, rid, tok),
       tasks: stores.tasks,
       runs: stores.runs,
     });
@@ -683,8 +694,16 @@ export class AcpConversations {
   }
 
   async flushQueuedComments(folder: string, taskId: string): Promise<boolean> {
+    if (this.closed || !vscode.workspace.isTrusted) return false;
     const stores = this.folderStores(folder);
-    const flushed = await flushPersistedQueuedComments(stores.runs, taskId, false);
+    const flushed = await flushPersistedQueuedComments({
+      folder,
+      tasks: stores.tasks,
+      runs: stores.runs,
+      taskId,
+      spawning: false,
+      canStart: () => !this.closed && vscode.workspace.isTrusted,
+    });
     if (flushed.length === 0) return false;
     const run = await stores.runs.load(taskId);
     const binding = await resolveAcpBinding(stores.tasks, taskId).catch(() => undefined);
@@ -699,13 +718,17 @@ export class AcpConversations {
   }
 
   async startStaleRevision(folder: string, taskId: string, runId: string, expectedSubmissionId: string, failures: EditFailure[]): Promise<boolean> {
+    if (this.closed || !vscode.workspace.isTrusted) return false;
     const stores = this.folderStores(folder);
     const outcome = await startStaleRevisionIfReview({
+      folder,
+      tasks: stores.tasks,
       runs: stores.runs,
       taskId,
       runId,
       expectedSubmissionId,
       failures,
+      canStart: () => !this.closed && vscode.workspace.isTrusted,
     });
     if (!outcome.started) return false;
     if (outcome.flushedCommentIds.length > 0) {
@@ -760,7 +783,7 @@ export class AcpConversations {
   async forgetTask(folder: string, taskId: string) {
     const stores = this.folderStores(folder);
     this.lifecycle.candidateEnded?.(folder, taskId);
-    await removeTaskArtifacts(stores.tasks.directory, taskId);
+    await stores.runs.remove(taskId);
     this.cachedRuns.get(folder)?.delete(taskId);
     this.changed();
   }
@@ -771,7 +794,7 @@ export class AcpConversations {
     const active = [...this.localTurns.values()];
     for (const item of active) {
       item.stopping = true;
-      item.abort.abort();
+      item.abort.abort('shutdown');
     }
     await Promise.allSettled(active.map((item) => item.promise));
     for (const subscription of this.subscriptions) subscription.dispose();

@@ -1,9 +1,9 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import { DiagnosticLog, diagnosticError, EditError } from '@warden/shared';
 import { EDIT_INSTRUCTIONS } from './instructions.js';
-import { EDIT_TOOL_SPECS, resolveInRoot, type EditSession, type EditToolResult } from './session.js';
+import { EDIT_TOOL_SPECS, isGitMetadataSegment, resolveInRoot, type EditSession, type EditToolResult } from './session.js';
 
 const MAX_READ = 400_000;
 const MAX_ENTRIES = 500;
@@ -20,7 +20,7 @@ const tool = (name: string, description: string, properties: Record<string, obje
   input_schema: { type: 'object', properties, required },
 });
 
-/** The complete tool surface: three ways to read the user's files and four to propose edits. No commands. */
+/** The complete tool surface: three ways to read the user's files and six task/edit tools. No commands. */
 export const AGENT_TOOLS: Anthropic.Tool[] = [
   tool('read_file', 'Read a text file. Always returns the file as the user has it, without your edits.', { path: string }, ['path']),
   tool('list_files', 'List the entries of a directory. Use "." for the project folder.', { path: string }, ['path']),
@@ -65,7 +65,7 @@ export class EditAgent {
     this.log = (options.log ?? new DiagnosticLog()).child({ component: 'edits.agent' });
   }
 
-  /** Runs until the model stops calling tools, or the user accepts a submission. */
+  /** Runs until the model stops calling tools or submits a proposal. */
   async send(text: string, signal: AbortSignal): Promise<EditAgentOutcome> {
     const { session, client } = this.options;
     if (this.running) throw new Error('A request is already running in this task.');
@@ -155,7 +155,7 @@ export class EditAgent {
 
   private async read(input: unknown) {
     const { absolute, relative } = await resolveInRoot(this.options.root, input);
-    const info = await stat(absolute);
+    const info = await lstat(absolute);
     if (!info.isFile()) throw new EditError('invalid_input', `${relative} is not a file. Use list_files for directories.`);
     // Returning part of a file would invite edits against text the model never saw.
     if (info.size > MAX_READ) throw new EditError('invalid_input', `${relative} is too large to read (${info.size} bytes).`);
@@ -164,7 +164,9 @@ export class EditAgent {
 
   private async list(input: unknown) {
     const { absolute } = await resolveInRoot(this.options.root, input, true);
-    const entries = (await readdir(absolute, { withFileTypes: true })).filter((entry) => entry.name !== '.git').sort((a, b) => a.name.localeCompare(b.name));
+    const entries = (await readdir(absolute, { withFileTypes: true }))
+      .filter((entry) => !isGitMetadataSegment(entry.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
     const lines = entries.slice(0, MAX_ENTRIES).map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name));
     if (entries.length > MAX_ENTRIES) lines.push(`(${entries.length - MAX_ENTRIES} more entries not shown)`);
     return lines.join('\n') || '(empty directory)';
@@ -181,7 +183,7 @@ export class EditAgent {
         const file = path.join(directory, entry.name);
         // Symlinks are not followed: a link must not lead the search out of the folder.
         if (entry.isDirectory()) {
-          if (!SKIPPED.has(entry.name)) pending.push(file);
+          if (!SKIPPED.has(entry.name) && !isGitMetadataSegment(entry.name)) pending.push(file);
         } else if (entry.isFile() && (await stat(file)).size <= MAX_SEARCH_FILE) {
           const content = await readFile(file, 'utf8');
           if (!content.includes(query) || content.includes('\0')) continue;

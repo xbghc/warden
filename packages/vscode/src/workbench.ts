@@ -111,6 +111,7 @@ export class Workbench {
   private head?: { directory: string; watcher: FSWatcher };
   private readonly reviewWatcher = new ReviewFileWatcher(() => void this.reconcileReviewsWithDisk());
   private readonly reviewPreviewSignatures = new Map<string, string>();
+  private readonly endedCandidateKeys = new Set<string>();
   private reconcilingDisk = false;
   private reconcileDiskQueued = false;
   private loading = true;
@@ -520,18 +521,33 @@ export class Workbench {
               }
             }
 
+            let sawNewReviewSubmission = false;
             for (const [taskId, run] of nextRuns) {
               for (const cand of run.candidates) {
                 const subKey = `${taskId}:${cand.runId}`;
+                this.reviewComments.syncQueued(folder, taskId, cand.runId, new Set(cand.queuedComments.map((item) => item.id)));
                 if (cand.phase === 'review' && cand.submission) {
+                  this.endedCandidateKeys.delete(subKey);
                   const prevSubId = this.observedSubmissions.get(subKey);
                   if (prevSubId !== cand.submission.id) {
                     this.observedSubmissions.set(subKey, cand.submission.id);
                     this.reviewComments.clearSent(folder, taskId, cand.runId);
                     void this.refreshOpenDiffs(folder, taskId, cand.runId);
+                    sawNewReviewSubmission = true;
                   }
+                } else if (cand.phase === 'running') {
+                  this.endedCandidateKeys.delete(subKey);
+                } else if (run.multi && !this.endedCandidateKeys.has(subKey)) {
+                  this.endedCandidateKeys.add(subKey);
+                  void this.closeReviewDiffTabs(folder, taskId, cand.runId);
+                  this.reviewComments.clearTask(folder, taskId, cand.runId);
+                  this.documents.releaseTask(folder, taskId, cand.runId);
                 }
               }
+            }
+            if (sawNewReviewSubmission && !this.loading) {
+              void this.syncReviewWatcher();
+              this.reviewWatcher.poke();
             }
 
             if (this.ready) {
@@ -569,7 +585,7 @@ export class Workbench {
     const branchChanged = branch !== this.branch;
     if (branchChanged) this.log.write('info', 'branch.changed', { from: this.branch, to: branch });
     this.branch = branch;
-    if (branchChanged && !this.loading) this.reviewWatcher.poke();
+    if (branchChanged && !this.loading) void this.syncReviewWatcher();
     if (this.head?.directory === gitDirectory) return;
     this.head?.watcher.close();
     this.head = undefined;
@@ -1001,7 +1017,7 @@ export class Workbench {
       this.tasks.filter((row) => !onBranch(row, branch)),
     );
     if (!task || onBranch(task, branch)) return;
-    // The edit list was written against the other branch's files; accepting matches it again here.
+    // Re-check the moved edit list against the current branch's files and repair any stale anchors.
     await store.setBranch(task.id, branch);
     this.log.write('info', 'task.branch.moved', { task: task.id, from: task.branch, to: branch });
     this.reviewWatcher.poke();

@@ -45,10 +45,15 @@ export class EditToolServer {
     const directory = process.platform === 'win32' ? undefined : await mkdtemp(path.join(os.tmpdir(), 'warden-edits-'));
     const address = directory ? path.join(directory, 'tools.sock') : `\\\\.\\pipe\\warden-edits-${randomBytes(16).toString('hex')}`;
     const server = net.createServer();
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(address, resolve);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(address, resolve);
+      });
+    } catch (error) {
+      if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
     const child = log.child({ component: 'edits.mcp' });
     child.write('debug', 'edits.mcp.listening', {});
     return new EditToolServer(session, server, address, directory, child);
@@ -67,6 +72,7 @@ export class EditToolServer {
   async close() {
     for (const socket of this.sockets) socket.destroy();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    await this.session.drain();
     if (this.directory) await rm(this.directory, { recursive: true, force: true });
   }
 

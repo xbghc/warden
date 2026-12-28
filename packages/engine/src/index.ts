@@ -49,7 +49,7 @@ export type { ApiSessionOptions } from './edits/api-session.js';
 export { MAX_ACP_MESSAGE_BYTES } from './acp/contracts.js';
 export type { AcpProfile, AcpSessionOptions, AgentProcessInfo, MultiRunSlot } from './acp/contracts.js';
 export { MAX_MULTI_RUN_AGENTS, composeSlotPrompt, parseAcpProfiles, parseAllowedTools, parseMultiRunAgents, resolveMultiRunLabels } from './acp/profiles.js';
-export { decidePermission, declineMutation, toolMatchesAllowlist } from './acp/read-permissions.js';
+export { decidePermission, declineMutation, mergeToolCallUpdate, toolMatchesAllowlist } from './acp/read-permissions.js';
 export type { PermissionDecision, PermissionOutcome } from './acp/read-permissions.js';
 export {
   applyProfileSessionConfig,

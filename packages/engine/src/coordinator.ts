@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { watch, type FSWatcher } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import path from 'node:path';
 import type Anthropic from '@anthropic-ai/sdk';
 import { DiagnosticLog, diagnosticError, emptyEditList } from '@warden/shared';
 import type { AcpBinding, EditFailure, Task } from '@warden/shared';
@@ -15,21 +17,36 @@ import { EditToolServer } from './edits/mcp.js';
 import { readEditList } from './edits/preview.js';
 import { formatReviewComments, type ReviewCommentInput } from './edits/review-comments-format.js';
 import { EditSession, applyEditList, fileEditStore, type EditSubmission } from './edits/session.js';
+import { WardenError } from './errors.js';
 import { processExited } from './liveness.js';
+import { withFileLock } from './lock.js';
 import type { PlanStore } from './plan-store.js';
 import {
   editsFilePath,
   registerActiveWorkerToken,
-  removeTaskArtifacts,
   unregisterActiveWorkerToken,
   type PersistedCandidateState,
+  type PersistedPendingRevision,
+  type PersistedSubmissionMeta,
   type PersistedWorkerOwner,
   type RunStore,
 } from './runs.js';
 import type { TaskStore } from './tasks.js';
 
+const POST_SUBMIT_SETTLE_MS = 250;
+const EXTERNAL_STOP_POLL_MS = 200;
+
+/**
+ * Signals a dedicated detached POSIX `warden __worker` process. Shared host processes (VS Code
+ * Extension Host, `warden rpc`, `warden --multi --wait`) and Windows workers are never sent OS
+ * `SIGTERM` (`TerminateProcess` on Win32); instead, their in-flight `executeCandidateTurn` observes
+ * the `RunStore` transition and aborts its local `AbortController` so spawned ACP subprocesses close
+ * cleanly without terminating the host.
+ */
 export function signalForeignWorker(worker: PersistedWorkerOwner | undefined): void {
-  if (!worker || worker.pid === process.pid || worker.pid <= 0) return;
+  if (!worker?.detached || process.platform === 'win32' || worker.pid === process.pid || worker.pid <= 0) {
+    return;
+  }
   if (processExited(worker.pid, worker.startedAt)) return;
   try {
     process.kill(worker.pid, 'SIGTERM');
@@ -41,6 +58,10 @@ export function signalForeignWorker(worker: PersistedWorkerOwner | undefined): v
 export function branchMismatchMessage(task: Task, currentBranch: string | null): string | undefined {
   if (task.branch === null || task.branch === currentBranch) return undefined;
   return `Check out ${task.branch} to continue this task, or move the task to the current branch.`;
+}
+
+function isTaskNotFound(error: unknown): boolean {
+  return error instanceof WardenError && error.code === 'task_not_found';
 }
 
 export interface ExecuteCandidateTurnOptions {
@@ -81,155 +102,306 @@ export async function executeCandidateTurn(options: ExecuteCandidateTurnOptions)
   const { folder, taskId, runId, token, tasks, runs, plans, signal } = options;
   const log = options.log ?? new DiagnosticLog();
   registerActiveWorkerToken(token);
+
+  const turnAbort = new AbortController();
+  const forwardCallerAbort = () => {
+    if (!turnAbort.signal.aborted) {
+      turnAbort.abort(signal?.reason ?? 'stopped');
+    }
+  };
+  if (signal?.aborted) {
+    forwardCallerAbort();
+  } else {
+    signal?.addEventListener('abort', forwardCallerAbort, { once: true });
+  }
+
+  let checkingExternal = false;
+  const checkExternalCancellation = () => {
+    if (checkingExternal || turnAbort.signal.aborted) return;
+    checkingExternal = true;
+    void runs
+      .load(taskId)
+      .then((latest) => {
+        if (turnAbort.signal.aborted) return;
+        const cand = latest?.candidates.find((row) => row.runId === runId);
+        if (!latest || cand?.phase !== 'running' || (cand.worker && cand.worker.token !== token)) {
+          turnAbort.abort('external_stop');
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        checkingExternal = false;
+      });
+  };
+
+  let runFileWatcher: FSWatcher | undefined;
+  const expectedRunFilename = `${taskId}.json`;
   try {
-    return await runCandidateTurnLoop({ ...options, folder, taskId, runId, token, tasks, runs, plans, signal, log });
+    runFileWatcher = watch(runs.runsDirectory, (_event, filename) => {
+      if (!filename || filename === expectedRunFilename) {
+        checkExternalCancellation();
+      }
+    });
+    runFileWatcher.on('error', () => {
+      runFileWatcher?.close();
+      runFileWatcher = undefined;
+    });
+  } catch {
+    // Polling timer below still detects external cancellation if directory watch is unavailable.
+  }
+  const pollTimer = setInterval(checkExternalCancellation, EXTERNAL_STOP_POLL_MS);
+  pollTimer.unref?.();
+
+  try {
+    return await runCandidateTurnLoop({
+      ...options,
+      folder,
+      taskId,
+      runId,
+      token,
+      tasks,
+      runs,
+      plans,
+      callerSignal: signal,
+      signal: turnAbort.signal,
+      log,
+    });
   } finally {
+    clearInterval(pollTimer);
+    runFileWatcher?.close();
+    signal?.removeEventListener('abort', forwardCallerAbort);
     unregisterActiveWorkerToken(token);
   }
 }
 
-async function runCandidateTurnLoop(options: ExecuteCandidateTurnOptions & { log: DiagnosticLog }): Promise<CandidateTurnOutcome> {
-  const { folder, taskId, runId, token, tasks, runs, plans, signal, log } = options;
+async function finalizeAbortedCandidate(
+  runs: RunStore,
+  taskId: string,
+  runId: string,
+  token: string,
+  callerSignal: AbortSignal | undefined,
+): Promise<CandidateTurnOutcome> {
+  if (callerSignal?.aborted && callerSignal.reason === 'shutdown') {
+    const message = 'The agent turn was interrupted before submitting edits.';
+    const recorded = await markCandidateFailedIfOwned(runs, taskId, runId, token, message);
+    return recorded ? { outcome: 'failed', error: message } : { outcome: 'stopped' };
+  }
+  await markCandidateStoppedIfOwned(runs, taskId, runId, token);
+  return { outcome: 'stopped' };
+}
+
+async function runCandidateTurnLoop(
+  options: ExecuteCandidateTurnOptions & { log: DiagnosticLog; callerSignal: AbortSignal | undefined; signal: AbortSignal },
+): Promise<CandidateTurnOutcome> {
+  const { folder, taskId, runId, token, tasks, runs, plans, callerSignal, signal, log } = options;
 
   for (;;) {
-    if (signal?.aborted) {
-      await markCandidateStoppedIfOwned(runs, taskId, runId, token);
+    if (signal.aborted) {
+      const out = await finalizeAbortedCandidate(runs, taskId, runId, token, callerSignal);
       options.onChanged?.();
-      return { outcome: 'stopped' };
+      return out;
     }
 
-    const claimed = await runs.changeIfExists(taskId, (run) => {
-      const cand = run.candidates.find((row) => row.runId === runId);
-      if (cand?.phase !== 'running' || (cand.worker && cand.worker.token !== token)) {
-        return { save: false, value: undefined };
-      }
-      const nowIso = new Date().toISOString();
-      cand.worker = {
-        pid: process.pid,
-        startedAt: cand.worker?.startedAt ?? nowIso,
-        token,
-      };
-      cand.updatedAt = nowIso;
-      const pendingRevision = cand.pendingRevision;
-      cand.pendingRevision = undefined;
-      return {
-        save: true,
-        value: {
-          prompt: run.prompt,
-          kind: run.kind,
-          multi: run.multi,
-          cand: { ...cand },
-          pendingRevision,
-        },
-      };
-    });
+    type ClaimedTurn = {
+      prompt: string;
+      kind: 'task' | 'plan';
+      multi: boolean;
+      cand: PersistedCandidateState;
+      pendingRevision?: PersistedPendingRevision;
+    };
+
+    let claimed: ClaimedTurn | undefined;
+    try {
+      claimed = await runs.changeIfExists<ClaimedTurn | undefined>(taskId, (run) => {
+        const cand = run.candidates.find((row) => row.runId === runId);
+        if (cand?.phase !== 'running' || (cand.worker && cand.worker.token !== token)) {
+          return { save: false, value: undefined };
+        }
+        const nowIso = new Date().toISOString();
+        cand.worker = {
+          pid: process.pid,
+          startedAt: cand.worker?.startedAt ?? nowIso,
+          token,
+          ...(cand.worker?.detached ? { detached: true } : {}),
+        };
+        cand.updatedAt = nowIso;
+        const pendingRevision = cand.pendingRevision;
+        cand.pendingRevision = undefined;
+        return {
+          save: true,
+          value: {
+            prompt: run.prompt,
+            kind: run.kind,
+            multi: run.multi,
+            cand: { ...cand },
+            pendingRevision,
+          },
+        };
+      });
+    } catch (error) {
+      const errMsg = acpErrorMessage(error);
+      log.write('error', 'task.turn.claim_failed', { task: taskId, run: runId, ...diagnosticError(error) });
+      return { outcome: 'failed', error: errMsg };
+    }
 
     if (!claimed) return { outcome: 'stopped' };
-
-    let task: Task;
-    try {
-      task = await tasks.task(taskId);
-    } catch {
-      return { outcome: 'stopped' };
-    }
-    if (task.status === 'applied') return { outcome: 'stopped' };
-
-    const headNow = await checkedOut(folder);
-    const blocked = branchMismatchMessage(task, headNow.branch);
-    if (blocked) {
-      await markCandidateFailedIfOwned(runs, taskId, runId, token, blocked);
-      options.onChanged?.();
-      return { outcome: 'failed', error: blocked };
-    }
-
-    const binding = await resolveAcpBinding(tasks, taskId);
-    const planFile = plans.filePath(task.branch);
-    const editsFile = editsFilePath(tasks.directory, taskId, claimed.multi, runId);
-    const instructions = claimed.kind === 'plan' ? PLAN_INSTRUCTIONS : EDIT_INSTRUCTIONS;
-    const basePrompt = composeSlotPrompt(claimed.prompt, claimed.cand.promptNote);
-    const existingList = (await readEditList(editsFile).catch(() => undefined)) ?? emptyEditList();
-    let editCount = existingList.records.length;
-
-    const turnPrompt = claimed.pendingRevision
-      ? buildRevisionPrompt({
-          originalPrompt: basePrompt,
-          previousSummary: claimed.cand.previousSummary,
-          currentList: existingList,
-          comment: claimed.pendingRevision.comment,
-          failures: claimed.pendingRevision.failures,
-        })
-      : basePrompt;
 
     let session: AcpSession | ApiSession | undefined;
     let tools: EditToolServer | undefined;
     let capturedSubmission: EditSubmission | undefined;
+    let postSubmitTimer: ReturnType<typeof setTimeout> | undefined;
     let titleQueue: Promise<void> = Promise.resolve();
-
-    const applyAgentTitle = (newTitle: string, fromSessionInfo = false) => {
-      titleQueue = titleQueue
-        .then(async () => {
-          if (signal?.aborted) return;
-          const allowed = await runs.changeIfExists(taskId, (run) => {
-            if (run.userRenamed) return { save: false, value: false };
-            if (fromSessionInfo && run.named) return { save: false, value: false };
-            if (run.namedByRunId && run.namedByRunId !== runId) return { save: false, value: false };
-            run.named = true;
-            run.namedByRunId = runId;
-            return { save: true, value: true };
-          });
-          if (!allowed) return;
-          const renamed = await tasks.rename(taskId, newTitle);
-          binding.title = renamed.title;
-          session?.retitle(renamed.title);
-          options.onChanged?.();
-        })
-        .catch(() => undefined);
-      return titleQueue;
-    };
-
-    const edits = new EditSession({
-      root: folder,
-      planFile,
-      store: fileEditStore(editsFile),
-      log,
-      titled: (newTitle) => applyAgentTitle(newTitle, false),
-      editActivity: (event) => {
-        editCount = event.count;
-        if (event.action === 'editing') {
-          options.onFileActivity?.({ action: 'editing', path: event.path, editCount });
-        } else {
-          options.onFileActivity?.({ action: 'removed', editCount });
-        }
-        options.onChanged?.();
-      },
-      submitted: (submission) => {
-        capturedSubmission = submission;
-      },
-    });
-
-    const validate = async () => {
-      if (signal?.aborted) throw new Error('Stopped.');
-      const head = await checkedOut(folder);
-      const mismatch = branchMismatchMessage(task, head.branch);
-      if (mismatch) throw new Error(mismatch);
-      await validateAcpBinding(tasks, binding);
-      const latestRun = await runs.load(taskId);
-      const latestCand = latestRun?.candidates.find((row) => row.runId === runId);
-      if (latestCand?.phase !== 'running' || (latestCand.worker && latestCand.worker.token !== token)) {
-        throw new Error('Stopped.');
-      }
-    };
+    let turnError: string | undefined;
+    let lastReply = '';
 
     const onAbort = () => {
       void session?.disconnect().catch(() => undefined);
     };
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    let turnError: string | undefined;
-    let lastReply = '';
+    signal.addEventListener('abort', onAbort, { once: true });
 
     try {
-      if (signal?.aborted) throw new Error('Stopped.');
+      if (signal.aborted) throw new Error('Stopped.');
+
+      let task: Task;
+      try {
+        task = await tasks.task(taskId);
+      } catch (error) {
+        if (isTaskNotFound(error)) {
+          await markCandidateStoppedIfOwned(runs, taskId, runId, token);
+          await runs.remove(taskId).catch(() => undefined);
+          options.onChanged?.();
+          return { outcome: 'stopped' };
+        }
+        throw error;
+      }
+
+      if (task.status === 'applied') {
+        await markCandidateStoppedIfOwned(runs, taskId, runId, token);
+        await runs.remove(taskId).catch(() => undefined);
+        options.onChanged?.();
+        return { outcome: 'stopped' };
+      }
+
+      const headNow = await checkedOut(folder);
+      const blocked = branchMismatchMessage(task, headNow.branch);
+      if (blocked) {
+        // If a revision was scheduled just before a branch checkout, restore the prior submission
+        // rather than destroying a waiting review across a branch switch.
+        const restored = claimed.pendingRevision?.previousSubmission
+          ? await restorePreviousSubmissionIfOwned(runs, taskId, runId, token, claimed.pendingRevision.previousSubmission)
+          : false;
+        if (restored) {
+          options.onChanged?.();
+          return { outcome: 'review', submission: { ...claimed.pendingRevision!.previousSubmission!, records: [] } };
+        }
+        await markCandidateFailedIfOwned(runs, taskId, runId, token, blocked);
+        options.onChanged?.();
+        return { outcome: 'failed', error: blocked };
+      }
+
+      const binding = await resolveAcpBinding(tasks, taskId);
+      const planFile = plans.filePath(task.branch);
+      const editsFile = editsFilePath(tasks.directory, taskId, claimed.multi, runId);
+      const instructions = claimed.kind === 'plan' ? PLAN_INSTRUCTIONS : EDIT_INSTRUCTIONS;
+      const basePrompt = composeSlotPrompt(claimed.prompt, claimed.cand.promptNote);
+      const existingList = (await readEditList(editsFile).catch(() => undefined)) ?? emptyEditList();
+      let editCount = existingList.records.length;
+
+      const turnPrompt = claimed.pendingRevision
+        ? buildRevisionPrompt({
+            originalPrompt: basePrompt,
+            previousSummary: claimed.cand.previousSummary,
+            currentList: existingList,
+            comment: claimed.pendingRevision.comment,
+            failures: claimed.pendingRevision.failures,
+          })
+        : basePrompt;
+
+      const applyAgentTitle = (newTitle: string, fromSessionInfo = false) => {
+        titleQueue = titleQueue
+          .then(async () => {
+            if (signal.aborted) return;
+            const allowed = await runs.changeIfExists(taskId, (run) => {
+              if (run.userRenamed) return { save: false, value: false };
+              if (fromSessionInfo && run.named) return { save: false, value: false };
+              if (run.namedByRunId && run.namedByRunId !== runId) return { save: false, value: false };
+              run.named = true;
+              run.namedByRunId = runId;
+              return { save: true, value: true };
+            });
+            if (!allowed) return;
+            const renamed = await tasks.rename(taskId, newTitle);
+            binding.title = renamed.title;
+            session?.retitle(renamed.title);
+            options.onChanged?.();
+          })
+          .catch(() => undefined);
+        return titleQueue;
+      };
+
+      const edits = new EditSession({
+        root: folder,
+        planFile,
+        store: fileEditStore(editsFile),
+        signal,
+        log,
+        titled: (newTitle) => applyAgentTitle(newTitle, false),
+        editActivity: (event) => {
+          editCount = event.count;
+          if (event.action === 'editing') {
+            options.onFileActivity?.({ action: 'editing', path: event.path, editCount });
+          } else {
+            options.onFileActivity?.({ action: 'removed', editCount });
+          }
+          options.onChanged?.();
+        },
+        submitted: async (submission) => {
+          if (signal.aborted) return;
+          capturedSubmission = submission;
+          // Persist submission metadata immediately so an abrupt host crash during process teardown
+          // can promote the saved proposal to review via RunStore.loadReconciled instead of losing it.
+          await runs
+            .changeIfExists(taskId, (run) => {
+              const cand = run.candidates.find((row) => row.runId === runId);
+              if (cand?.phase !== 'running' || (cand.worker && cand.worker.token !== token) || signal.aborted) {
+                return { save: false, value: false };
+              }
+              cand.submission = {
+                id: submission.id,
+                summary: submission.summary,
+                submittedAt: submission.submittedAt,
+              };
+              cand.previousSummary = submission.summary;
+              cand.updatedAt = new Date().toISOString();
+              return { save: true, value: true };
+            })
+            .catch(() => undefined);
+
+          // If an ACP agent fails to finish its session/prompt turn promptly after submit returns,
+          // disconnect it automatically so the turn completes statelessly without hanging.
+          if (session instanceof AcpSession && !postSubmitTimer) {
+            postSubmitTimer = setTimeout(() => {
+              postSubmitTimer = undefined;
+              void session?.disconnect().catch(() => undefined);
+            }, POST_SUBMIT_SETTLE_MS);
+            postSubmitTimer.unref?.();
+          }
+        },
+      });
+
+      const validate = async () => {
+        if (signal.aborted) throw new Error('Stopped.');
+        const head = await checkedOut(folder);
+        const mismatch = branchMismatchMessage(task, head.branch);
+        if (mismatch) throw new Error(mismatch);
+        await validateAcpBinding(tasks, binding);
+        const latestRun = await runs.load(taskId);
+        const latestCand = latestRun?.candidates.find((row) => row.runId === runId);
+        if (latestCand?.phase !== 'running' || (latestCand.worker && latestCand.worker.token !== token)) {
+          throw new Error('Stopped.');
+        }
+      };
+
       if (claimed.cand.target.kind === 'anthropic') {
         const apiSession = new ApiSession({
           binding,
@@ -246,8 +418,8 @@ async function runCandidateTurnLoop(options: ExecuteCandidateTurnOptions & { log
         });
         session = apiSession;
         options.onSessionChange?.(apiSession);
-        if (!signal?.aborted) await apiSession.connect();
-        if (!signal?.aborted) await apiSession.send(turnPrompt);
+        if (!signal.aborted) await apiSession.connect();
+        if (!signal.aborted) await apiSession.send(turnPrompt);
         lastReply = apiSession.lastReply().trim();
       } else {
         const profile = options.resolveProfile(claimed.cand.target.profileId);
@@ -275,7 +447,7 @@ async function runCandidateTurnLoop(options: ExecuteCandidateTurnOptions & { log
             options.onFileActivity?.({ action: 'inspecting', path: relativePath, editCount });
           },
           connectionFailed: (failedProfile, message) => {
-            if (signal?.aborted || message === 'Stopped.') return;
+            if (signal.aborted || capturedSubmission || message === 'Stopped.') return;
             options.onConnectionFailed?.(failedProfile, message);
           },
           log,
@@ -283,47 +455,86 @@ async function runCandidateTurnLoop(options: ExecuteCandidateTurnOptions & { log
         });
         session = acpSession;
         options.onSessionChange?.(acpSession);
-        if (!signal?.aborted) await acpSession.connect(profile);
-        if (!signal?.aborted) await acpSession.send(turnPrompt);
+        if (!signal.aborted) await acpSession.connect(profile);
+        if (!signal.aborted && !capturedSubmission) await acpSession.send(turnPrompt);
         lastReply = acpSession.lastReply().trim();
       }
       await titleQueue;
     } catch (error) {
-      if (!signal?.aborted) {
+      if (!signal.aborted && !capturedSubmission) {
         turnError = session?.lastError() ?? acpErrorMessage(error);
         log.write('error', 'task.turn.failed', { task: taskId, run: runId, ...diagnosticError(error) });
       }
     } finally {
-      signal?.removeEventListener('abort', onAbort);
+      if (postSubmitTimer) {
+        clearTimeout(postSubmitTimer);
+        postSubmitTimer = undefined;
+      }
+      signal.removeEventListener('abort', onAbort);
       options.onSessionChange?.(undefined);
       await session?.close().catch(() => undefined);
       await tools?.close().catch(() => undefined);
     }
 
-    if (signal?.aborted) {
-      await markCandidateStoppedIfOwned(runs, taskId, runId, token);
-      options.onChanged?.();
-      return { outcome: 'stopped' };
+    if (signal.aborted) {
+      // If the host shut down AFTER the agent had already saved a valid submission, preserve the
+      // submission in Ready for Review rather than discarding it; only user/external stops withdraw.
+      const preserveOnShutdown = Boolean(capturedSubmission && callerSignal?.aborted && callerSignal.reason === 'shutdown');
+      if (!preserveOnShutdown) {
+        const out = await finalizeAbortedCandidate(runs, taskId, runId, token, callerSignal);
+        const latestTask = await tasks.task(taskId).catch(() => undefined);
+        if (!latestTask || latestTask.status === 'applied') {
+          await runs.remove(taskId).catch(() => undefined);
+        }
+        options.onChanged?.();
+        return out;
+      }
     }
 
-    if (capturedSubmission && !turnError) {
+    if (capturedSubmission) {
       const submission = capturedSubmission;
       const currentHead = await checkedOut(folder);
-      const latestTask = await tasks.task(taskId).catch(() => undefined);
-      if (!latestTask || latestTask.status === 'applied') return { outcome: 'stopped' };
-      const onTaskBranch = latestTask.branch === null || latestTask.branch === currentHead.branch;
+      let latestTask: Task | undefined;
+      try {
+        latestTask = await tasks.task(taskId);
+      } catch (error) {
+        if (isTaskNotFound(error)) {
+          await runs.remove(taskId).catch(() => undefined);
+          return { outcome: 'stopped' };
+        }
+        // Transient lock contention on tasks.json must not discard an already-produced submission.
+        latestTask = undefined;
+      }
+      if (latestTask?.status === 'applied') {
+        await runs.remove(taskId).catch(() => undefined);
+        return { outcome: 'stopped' };
+      }
+      const onTaskBranch = !latestTask || latestTask.branch === null || latestTask.branch === currentHead.branch;
+      const shuttingDown = Boolean(callerSignal?.aborted && callerSignal.reason === 'shutdown');
 
       type PostSubmitStep = { kind: 'aborted' } | { kind: 'continue'; flushedIds: string[] } | { kind: 'review' };
       const nextStep = await runs.changeIfExists<PostSubmitStep>(taskId, (run) => {
+        if (signal.aborted && !shuttingDown) {
+          return { save: false, value: { kind: 'aborted' as const } };
+        }
         const cand = run.candidates.find((row) => row.runId === runId);
         if (cand?.phase !== 'running' || (cand.worker && cand.worker.token !== token)) {
           return { save: false, value: { kind: 'aborted' as const } };
         }
         const nowIso = new Date().toISOString();
-        if (onTaskBranch && cand.queuedComments.length > 0) {
+        const submissionMeta: PersistedSubmissionMeta = {
+          id: submission.id,
+          summary: submission.summary,
+          submittedAt: submission.submittedAt,
+        };
+        if (!shuttingDown && onTaskBranch && cand.queuedComments.length > 0) {
           const batch = cand.queuedComments.splice(0);
+          cand.submission = undefined;
           cand.previousSummary = submission.summary;
-          cand.pendingRevision = { comment: formatReviewComments(batch) };
+          cand.pendingRevision = {
+            comment: formatReviewComments(batch),
+            previousSubmission: submissionMeta,
+          };
           cand.updatedAt = nowIso;
           return {
             save: true,
@@ -332,11 +543,7 @@ async function runCandidateTurnLoop(options: ExecuteCandidateTurnOptions & { log
         }
         cand.phase = 'review';
         cand.worker = undefined;
-        cand.submission = {
-          id: submission.id,
-          summary: submission.summary,
-          submittedAt: submission.submittedAt,
-        };
+        cand.submission = submissionMeta;
         cand.previousSummary = submission.summary;
         cand.pendingRevision = undefined;
         cand.detail = undefined;
@@ -345,6 +552,9 @@ async function runCandidateTurnLoop(options: ExecuteCandidateTurnOptions & { log
       });
 
       if (!nextStep || nextStep.kind === 'aborted') {
+        if (signal.aborted && !shuttingDown) {
+          await markCandidateStoppedIfOwned(runs, taskId, runId, token);
+        }
         options.onChanged?.();
         return { outcome: 'stopped' };
       }
@@ -368,21 +578,52 @@ async function runCandidateTurnLoop(options: ExecuteCandidateTurnOptions & { log
     const noSubDetail = lastReply ? `The agent finished without submitting edits: ${lastReply.slice(0, 600)}` : 'The agent finished without submitting edits.';
     log.write('warn', 'task.turn.no_submission', { task: taskId, run: runId, replied: Boolean(lastReply) });
     const recorded = await runs.changeIfExists(taskId, (run) => {
+      if (signal.aborted) return { save: false, value: false };
       const cand = run.candidates.find((row) => row.runId === runId);
       if (cand?.phase !== 'running' || (cand.worker && cand.worker.token !== token)) {
         return { save: false, value: false };
       }
       cand.phase = 'no_submission';
       cand.worker = undefined;
+      cand.submission = undefined;
       cand.pendingRevision = undefined;
       cand.detail = noSubDetail;
       cand.queuedComments = [];
       cand.updatedAt = new Date().toISOString();
       return { save: true, value: true };
     });
+    if (!recorded && signal.aborted) {
+      const out = await finalizeAbortedCandidate(runs, taskId, runId, token, callerSignal);
+      options.onChanged?.();
+      return out;
+    }
     options.onChanged?.();
     return recorded ? { outcome: 'no_submission', detail: noSubDetail } : { outcome: 'stopped' };
   }
+}
+
+async function restorePreviousSubmissionIfOwned(
+  runs: RunStore,
+  taskId: string,
+  runId: string,
+  token: string,
+  previous: PersistedSubmissionMeta,
+): Promise<boolean> {
+  const updated = await runs.changeIfExists(taskId, (run) => {
+    const cand = run.candidates.find((row) => row.runId === runId);
+    if (cand?.phase !== 'running' || (cand.worker && cand.worker.token !== token)) {
+      return { save: false, value: false };
+    }
+    cand.phase = 'review';
+    cand.worker = undefined;
+    cand.submission = previous;
+    cand.previousSummary = previous.summary;
+    cand.pendingRevision = undefined;
+    cand.detail = undefined;
+    cand.updatedAt = new Date().toISOString();
+    return { save: true, value: true };
+  });
+  return Boolean(updated);
 }
 
 async function markCandidateStoppedIfOwned(runs: RunStore, taskId: string, runId: string, token: string): Promise<boolean> {
@@ -393,6 +634,7 @@ async function markCandidateStoppedIfOwned(runs: RunStore, taskId: string, runId
     }
     cand.phase = 'stopped';
     cand.worker = undefined;
+    cand.submission = undefined;
     cand.pendingRevision = undefined;
     cand.detail = undefined;
     cand.queuedComments = [];
@@ -410,6 +652,7 @@ async function markCandidateFailedIfOwned(runs: RunStore, taskId: string, runId:
     }
     cand.phase = 'failed';
     cand.worker = undefined;
+    cand.submission = undefined;
     cand.pendingRevision = undefined;
     cand.detail = error;
     cand.queuedComments = [];
@@ -436,6 +679,16 @@ export function resolveCandidateSelector(candidates: readonly PersistedCandidate
         return byIndex;
       }
     }
+    const exactCase = candidates.filter((cand) => cand.label === clean);
+    if (exactCase.length === 1) {
+      if (requireReview && exactCase[0]!.phase !== 'review') {
+        throw new Error(`Candidate "${exactCase[0]!.label}" (${exactCase[0]!.runId}) has no submission waiting for review.`);
+      }
+      return exactCase[0]!;
+    }
+    if (exactCase.length > 1) {
+      throw new Error(`Candidate label "${clean}" is ambiguous (${exactCase.map((c) => `${c.runId} "${c.label}"`).join(', ')}). Specify --run <run-id>.`);
+    }
     const lower = clean.toLowerCase();
     const byLabel = candidates.filter((cand) => cand.label.toLowerCase() === lower);
     if (byLabel.length === 1) {
@@ -443,6 +696,9 @@ export function resolveCandidateSelector(candidates: readonly PersistedCandidate
         throw new Error(`Candidate "${byLabel[0]!.label}" (${byLabel[0]!.runId}) has no submission waiting for review.`);
       }
       return byLabel[0]!;
+    }
+    if (byLabel.length > 1) {
+      throw new Error(`Candidate label "${clean}" is ambiguous (${byLabel.map((c) => `${c.runId} "${c.label}"`).join(', ')}). Specify --run <run-id>.`);
     }
     throw new Error(`Candidate "${clean}" was not found. Available candidates: ${candidates.map((c) => `${c.runId} (${c.label})`).join(', ')}.`);
   }
@@ -457,6 +713,11 @@ export function resolveCandidateSelector(candidates: readonly PersistedCandidate
   }
 
   if (candidates.length === 1) return candidates[0]!;
+  const commentable = candidates.filter((cand) => cand.phase === 'review' || cand.phase === 'running');
+  if (commentable.length === 1) return commentable[0]!;
+  if (commentable.length > 1) {
+    throw new Error(`Multiple candidates are active (${commentable.map((c) => `${c.runId} "${c.label}"`).join(', ')}). Specify --run <run-id>.`);
+  }
   const ready = candidates.filter((cand) => cand.phase === 'review');
   if (ready.length === 1) return ready[0]!;
   throw new Error(`Specify --run <run-id> (${candidates.map((c) => `${c.runId} "${c.label}"`).join(', ')}).`);
@@ -467,97 +728,108 @@ export type AcceptCandidateResult =
   | { applied: false; runId: string; label: string; failures: EditFailure[]; token: string; flushedCommentIds: string[] };
 
 /**
- * Statelessly accepts a waiting candidate submission. If all edits match current files on disk,
- * writes them atomically with zero model calls, marks the task `applied`, stops sibling workers
- * and cleans up run/edit files. If any edit no longer matches, writes nothing and transitions the
- * candidate to a revision turn (`phase: 'running'`) with a fresh worker token.
+ * Statelessly accepts a waiting candidate submission under a folder-level `apply.lock`.
+ * Lock hierarchy: `apply.lock` -> `runs/<taskId>.json.lock` -> `${planFile}.lock` -> `tasks.json.lock`.
  */
 export async function acceptPersistedCandidate(options: {
   folder: string;
   taskId: string;
   runSelector?: string;
   spawning?: boolean;
+  validateRevisionTarget?(cand: PersistedCandidateState): void | Promise<void>;
   tasks: TaskStore;
   runs: RunStore;
   plans: PlanStore;
   log?: DiagnosticLog;
 }): Promise<AcceptCandidateResult> {
   const { folder, taskId, runSelector, tasks, runs, plans, log } = options;
-  const task = await tasks.task(taskId);
-  if (task.status === 'applied') throw new Error('This task is already applied.');
-  const head = await checkedOut(folder);
-  const blocked = branchMismatchMessage(task, head.branch);
-  if (blocked) throw new Error(blocked);
-  const planFile = plans.filePath(task.branch);
+  const applyLockPath = path.join(tasks.directory, 'apply.lock');
 
-  const outcome = await runs.change(taskId, async (run) => {
-    const cand = resolveCandidateSelector(run.candidates, runSelector, true);
-    const editsFile = editsFilePath(tasks.directory, taskId, run.multi, cand.runId);
-    const list = await readEditList(editsFile);
-    if (!list || list.records.length === 0) {
-      throw new Error('No submitted edits are waiting for a decision.');
-    }
+  const outcome = await withFileLock(applyLockPath, async () => {
+    const inner = await runs.change(taskId, async (run) => {
+      const task = await tasks.task(taskId);
+      if (task.status === 'applied') throw new Error('This task is already applied.');
+      const head = await checkedOut(folder);
+      const blocked = branchMismatchMessage(task, head.branch);
+      if (blocked) throw new Error(blocked);
+      const planFile = plans.filePath(task.branch);
 
-    const applied = await applyEditList(folder, list, { planFile, log });
-    if (!applied.ok) {
+      const cand = resolveCandidateSelector(run.candidates, runSelector, true);
+      if (cand.queuedComments.length > 0) {
+        throw new Error('Queued review comments are waiting on this submission; wait for the revision turn before accepting.');
+      }
+      const editsFile = editsFilePath(tasks.directory, taskId, run.multi, cand.runId);
+      const list = await readEditList(editsFile);
+      if (!list || list.records.length === 0) {
+        throw new Error('No submitted edits are waiting for a decision.');
+      }
+
+      const applied = await applyEditList(folder, list, { planFile, log });
+      if (!applied.ok) {
+        await options.validateRevisionTarget?.(cand);
+        const nowIso = new Date().toISOString();
+        const token = randomUUID();
+        const flushed = cand.queuedComments.splice(0);
+        const comment = flushed.length > 0 ? formatReviewComments(flushed) : undefined;
+        const previousSubmission = cand.submission;
+        cand.previousSummary = cand.submission?.summary ?? cand.previousSummary;
+        cand.submission = undefined;
+        cand.phase = 'running';
+        cand.pendingRevision = {
+          failures: applied.failures,
+          ...(comment ? { comment } : {}),
+          ...(previousSubmission ? { previousSubmission } : {}),
+        };
+        cand.worker = {
+          pid: process.pid,
+          startedAt: nowIso,
+          token,
+          ...(options.spawning ? { spawning: true } : {}),
+        };
+        cand.detail = undefined;
+        cand.updatedAt = nowIso;
+        return {
+          applied: false as const,
+          runId: cand.runId,
+          label: cand.label,
+          failures: applied.failures,
+          token,
+          flushedCommentIds: flushed.map((item) => item.id),
+        };
+      }
+
+      const siblingWorkers: PersistedWorkerOwner[] = [];
       const nowIso = new Date().toISOString();
-      const token = randomUUID();
-      const flushed = cand.queuedComments.splice(0);
-      const comment = flushed.length > 0 ? formatReviewComments(flushed) : undefined;
-      cand.previousSummary = cand.submission?.summary ?? cand.previousSummary;
-      cand.submission = undefined;
-      cand.phase = 'running';
-      cand.pendingRevision = {
-        failures: applied.failures,
-        ...(comment ? { comment } : {}),
-      };
-      cand.worker = {
-        pid: process.pid,
-        startedAt: nowIso,
-        token,
-        ...(options.spawning ? { spawning: true } : {}),
-      };
-      cand.detail = undefined;
-      cand.updatedAt = nowIso;
+      const summary = cand.submission?.summary ?? '';
+      for (const slot of run.candidates) {
+        if (slot.runId !== cand.runId && slot.worker) {
+          siblingWorkers.push(slot.worker);
+        }
+        slot.phase = 'stopped';
+        slot.worker = undefined;
+        slot.submission = undefined;
+        slot.pendingRevision = undefined;
+        slot.queuedComments = [];
+        slot.updatedAt = nowIso;
+      }
+      await tasks.markApplied(taskId);
       return {
-        applied: false as const,
+        applied: true as const,
         runId: cand.runId,
         label: cand.label,
-        failures: applied.failures,
-        token,
-        flushedCommentIds: flushed.map((item) => item.id),
+        files: applied.written,
+        summary,
+        siblingWorkers,
       };
-    }
+    });
 
-    const siblingWorkers: PersistedWorkerOwner[] = [];
-    const nowIso = new Date().toISOString();
-    for (const other of run.candidates) {
-      if (other.runId === cand.runId) continue;
-      if (other.worker) siblingWorkers.push(other.worker);
-      if (other.phase === 'running') {
-        other.phase = 'stopped';
-        other.worker = undefined;
-        other.pendingRevision = undefined;
-        other.queuedComments = [];
-        other.updatedAt = nowIso;
-      }
+    if (inner.applied) {
+      for (const worker of inner.siblingWorkers) signalForeignWorker(worker);
+      await runs.remove(taskId);
     }
-    const summary = cand.submission?.summary ?? '';
-    return {
-      applied: true as const,
-      runId: cand.runId,
-      label: cand.label,
-      files: applied.written,
-      summary,
-      siblingWorkers,
-    };
+    return inner;
   });
 
-  if (outcome.applied) {
-    for (const worker of outcome.siblingWorkers) signalForeignWorker(worker);
-    await tasks.markApplied(taskId);
-    await removeTaskArtifacts(tasks.directory, taskId);
-  }
   return outcome;
 }
 
@@ -576,6 +848,12 @@ export async function rejectPersistedCandidate(options: {
   if (blocked) throw new Error(blocked);
 
   const result = await runs.change(taskId, async (run) => {
+    const freshTask = await tasks.task(taskId);
+    if (freshTask.status === 'applied') throw new Error('This task is already applied.');
+    const freshHead = await checkedOut(folder);
+    const freshBlocked = branchMismatchMessage(freshTask, freshHead.branch);
+    if (freshBlocked) throw new Error(freshBlocked);
+
     const cand = resolveCandidateSelector(run.candidates, runSelector, true);
     const worker = cand.worker;
     const editsFile = editsFilePath(tasks.directory, taskId, run.multi, cand.runId);
@@ -589,18 +867,24 @@ export async function rejectPersistedCandidate(options: {
     await rm(editsFile, { force: true }).catch(() => undefined);
 
     const hasRemaining = run.candidates.some((other) => other.runId !== cand.runId && (other.phase === 'running' || other.phase === 'review'));
+    const deleteTask = !hasRemaining;
+    if (deleteTask) {
+      await tasks.remove(taskId).catch((error) => {
+        if (isTaskNotFound(error)) return;
+        throw error;
+      });
+    }
     return {
       rejectedRunId: cand.runId,
       label: cand.label,
-      deleteTask: !hasRemaining,
+      deleteTask,
       worker,
     };
   });
 
   signalForeignWorker(result.worker);
   if (result.deleteTask) {
-    await tasks.remove(taskId).catch(() => undefined);
-    await removeTaskArtifacts(tasks.directory, taskId);
+    await runs.remove(taskId);
   }
   return result;
 }
@@ -615,6 +899,8 @@ export async function commentOnPersistedCandidate(options: {
   runSelector?: string;
   comment: ReviewCommentInput | string;
   spawning?: boolean;
+  isLocallyActive?(runId: string, token?: string): boolean;
+  validateRevisionTarget?(cand: PersistedCandidateState): void | Promise<void>;
   tasks: TaskStore;
   runs: RunStore;
 }): Promise<CommentCandidateResult> {
@@ -628,15 +914,20 @@ export async function commentOnPersistedCandidate(options: {
   const rawText = typeof options.comment === 'string' ? options.comment.trim() : options.comment.body.trim();
   if (!rawText) throw new Error('Enter a review comment first.');
 
-  return runs.change(taskId, (run) => {
-    const cand =
-      runSelector !== undefined
-        ? resolveCandidateSelector(run.candidates, runSelector, false)
-        : run.candidates.length === 1
-          ? run.candidates[0]!
-          : resolveCandidateSelector(run.candidates, undefined, false);
+  // Reconcile any dead background worker first so comments are never queued onto a crashed PID.
+  await runs.loadReconciled(taskId, options.isLocallyActive);
+
+  return runs.change(taskId, async (run) => {
+    const freshTask = await tasks.task(taskId);
+    if (freshTask.status === 'applied') throw new Error('This task is already applied.');
+    const freshHead = await checkedOut(folder);
+    const freshBlocked = branchMismatchMessage(freshTask, freshHead.branch);
+    if (freshBlocked) throw new Error(freshBlocked);
+
+    const cand = resolveCandidateSelector(run.candidates, runSelector, false);
 
     if (cand.phase === 'review') {
+      await options.validateRevisionTarget?.(cand);
       const nowIso = new Date().toISOString();
       const token = randomUUID();
       const prior = cand.queuedComments.splice(0);
@@ -649,10 +940,14 @@ export async function commentOnPersistedCandidate(options: {
         commentIds.push(options.comment.id);
         formatted = formatReviewComments([...prior, options.comment]);
       }
+      const previousSubmission = cand.submission;
       cand.previousSummary = cand.submission?.summary ?? cand.previousSummary;
       cand.submission = undefined;
       cand.phase = 'running';
-      cand.pendingRevision = { comment: formatted };
+      cand.pendingRevision = {
+        comment: formatted,
+        ...(previousSubmission ? { previousSubmission } : {}),
+      };
       cand.worker = {
         pid: process.pid,
         startedAt: nowIso,
@@ -697,10 +992,16 @@ export async function commentOnPersistedCandidate(options: {
   });
 }
 
-export async function removePersistedQueuedComment(runs: RunStore, taskId: string, commentId: string, runId = 'run-1'): Promise<boolean> {
+export async function removePersistedQueuedComment(runs: RunStore, taskId: string, commentId: string, runSelector = 'run-1'): Promise<boolean> {
   const removed = await runs.changeIfExists(taskId, (run) => {
-    const cand = run.candidates.find((row) => row.runId === runId);
-    if (!cand) return { save: false, value: false };
+    let cand = run.candidates.find((row) => row.runId === runSelector);
+    if (!cand) {
+      try {
+        cand = resolveCandidateSelector(run.candidates, runSelector, false);
+      } catch {
+        return { save: false, value: false };
+      }
+    }
     const idx = cand.queuedComments.findIndex((item) => item.id === commentId);
     if (idx < 0) return { save: false, value: false };
     cand.queuedComments.splice(idx, 1);
@@ -710,22 +1011,39 @@ export async function removePersistedQueuedComment(runs: RunStore, taskId: strin
   return Boolean(removed);
 }
 
-export async function flushPersistedQueuedComments(
-  runs: RunStore,
-  taskId: string,
-  spawning = false,
-): Promise<Array<{ runId: string; token: string; commentIds: string[] }>> {
-  const started = await runs.changeIfExists(taskId, (run) => {
+export async function flushPersistedQueuedComments(options: {
+  folder: string;
+  tasks: TaskStore;
+  runs: RunStore;
+  taskId: string;
+  spawning?: boolean;
+  canStart?(cand: PersistedCandidateState): boolean | Promise<boolean>;
+}): Promise<Array<{ runId: string; token: string; commentIds: string[] }>> {
+  const { folder, tasks, runs, taskId, spawning = false, canStart } = options;
+  const started = await runs.changeIfExists(taskId, async (run) => {
+    const task = await tasks.task(taskId).catch((error) => {
+      if (isTaskNotFound(error)) return undefined;
+      throw error;
+    });
+    if (task?.status !== 'open') return { save: false, value: [] };
+    const head = await checkedOut(folder);
+    if (branchMismatchMessage(task, head.branch)) return { save: false, value: [] };
+
     const flushed: Array<{ runId: string; token: string; commentIds: string[] }> = [];
     const nowIso = new Date().toISOString();
     for (const cand of run.candidates) {
       if (cand.phase !== 'review' || cand.queuedComments.length === 0) continue;
+      if (canStart && !(await canStart(cand))) continue;
       const batch = cand.queuedComments.splice(0);
       const token = randomUUID();
+      const previousSubmission = cand.submission;
       cand.previousSummary = cand.submission?.summary ?? cand.previousSummary;
       cand.submission = undefined;
       cand.phase = 'running';
-      cand.pendingRevision = { comment: formatReviewComments(batch) };
+      cand.pendingRevision = {
+        comment: formatReviewComments(batch),
+        ...(previousSubmission ? { previousSubmission } : {}),
+      };
       cand.worker = {
         pid: process.pid,
         startedAt: nowIso,
@@ -742,31 +1060,47 @@ export async function flushPersistedQueuedComments(
 }
 
 export async function startStaleRevisionIfReview(options: {
+  folder: string;
+  tasks: TaskStore;
   runs: RunStore;
   taskId: string;
   runId: string;
   expectedSubmissionId?: string;
   failures: EditFailure[];
   spawning?: boolean;
+  canStart?(cand: PersistedCandidateState): boolean | Promise<boolean>;
 }): Promise<{ started: true; token: string; flushedCommentIds: string[] } | { started: false }> {
-  const { runs, taskId, runId, expectedSubmissionId, failures, spawning } = options;
+  const { folder, tasks, runs, taskId, runId, expectedSubmissionId, failures, spawning, canStart } = options;
   type StaleStartResult = { started: true; token: string; flushedCommentIds: string[] } | { started: false };
-  const result = await runs.changeIfExists<StaleStartResult>(taskId, (run) => {
+  const result = await runs.changeIfExists<StaleStartResult>(taskId, async (run) => {
+    const task = await tasks.task(taskId).catch((error) => {
+      if (isTaskNotFound(error)) return undefined;
+      throw error;
+    });
+    if (task?.status !== 'open') return { save: false, value: { started: false as const } };
+    const head = await checkedOut(folder);
+    if (branchMismatchMessage(task, head.branch)) return { save: false, value: { started: false as const } };
+
     const cand = run.candidates.find((row) => row.runId === runId);
     if (cand?.phase !== 'review') return { save: false, value: { started: false as const } };
     if (expectedSubmissionId && cand.submission?.id !== expectedSubmissionId) {
+      return { save: false, value: { started: false as const } };
+    }
+    if (canStart && !(await canStart(cand))) {
       return { save: false, value: { started: false as const } };
     }
     const nowIso = new Date().toISOString();
     const token = randomUUID();
     const batch = cand.queuedComments.splice(0);
     const comment = batch.length > 0 ? formatReviewComments(batch) : undefined;
+    const previousSubmission = cand.submission;
     cand.previousSummary = cand.submission?.summary ?? cand.previousSummary;
     cand.submission = undefined;
     cand.phase = 'running';
     cand.pendingRevision = {
       failures,
       ...(comment ? { comment } : {}),
+      ...(previousSubmission ? { previousSubmission } : {}),
     };
     cand.worker = {
       pid: process.pid,
@@ -796,12 +1130,13 @@ export async function stopPersistedTask(
   const result = await runs.changeIfExists(taskId, (run) => {
     const targets = runSelector ? [resolveCandidateSelector(run.candidates, runSelector, false)] : run.candidates;
     const stoppedRuns: string[] = [];
-    const workers: PersistedWorkerOwner[] = [];
+    const candidateWorkers: PersistedWorkerOwner[] = [];
     const nowIso = new Date().toISOString();
     for (const cand of targets) {
       if (cand.phase !== 'running') continue;
-      if (cand.worker) workers.push(cand.worker);
+      if (cand.worker) candidateWorkers.push(cand.worker);
       cand.phase = 'stopped';
+      cand.submission = undefined;
       cand.worker = undefined;
       cand.pendingRevision = undefined;
       cand.detail = undefined;
@@ -809,6 +1144,9 @@ export async function stopPersistedTask(
       cand.updatedAt = nowIso;
       stoppedRuns.push(cand.runId);
     }
+    // Only send a POSIX OS signal to a detached worker PID if no remaining running candidate shares it.
+    const stillRunningPids = new Set(run.candidates.filter((c) => c.phase === 'running' && c.worker).map((c) => c.worker!.pid));
+    const workers = candidateWorkers.filter((w) => !stillRunningPids.has(w.pid));
     return {
       save: stoppedRuns.length > 0,
       value: { stoppedRuns, workers },

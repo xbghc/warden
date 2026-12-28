@@ -400,6 +400,58 @@ local ok, err = xpcall(function()
   assert_eq(submitted_from_history, "Latest prompt", "<CR> submits recalled history entry")
   assert_eq(warden.diff.input_history.comment, {}, "comment history bucket remains separate from task history")
 
+  io.stdout:write("10. Checking :tabclose keymap cleanup and RPC restart persistence\n")
+  write_file(readme_path, "Baseline\n")
+  vim.cmd("WardenNew Rename the greeting")
+  local persist_id
+  eventually(function()
+    for _, t in ipairs(warden.rpc.state.tasks) do
+      if t.status == "review" and t.title == "Rename the greeting" then
+        persist_id = t.id
+        return true
+      end
+    end
+    return false
+  end, "persist task to reach Ready for Review")
+
+  vim.cmd("edit " .. vim.fn.fnameescape(readme_path))
+  local cleanup_buf = vim.api.nvim_get_current_buf()
+  warden.review(persist_id, "run-1", 1)
+  eventually(function()
+    return warden.diff.is_open()
+  end, "Review tabpage opened before :tabclose")
+
+  -- Closing via native :tabclose must trigger autocmd cleanup and strip buffer-local review keymaps from real buffer!
+  vim.cmd("tabclose")
+  eventually(function()
+    return warden.diff.session == nil
+  end, ":tabclose autocmd to clear warden.diff.session")
+  local leftover_ga = vim.api.nvim_buf_call(cleanup_buf, function()
+    return vim.fn.maparg("ga", "n", false, true)
+  end)
+  assert_true(not (leftover_ga and leftover_ga.buffer == 1), ":tabclose removed buffer-local ga keymap from real buffer")
+
+  -- Restart warden.rpc: persisted Ready for Review submission survives and applies cleanly!
+  warden.rpc.stop()
+  local restart_err, restarted_snap = warden.rpc.request_sync("getState", {})
+  assert_eq(restart_err, nil, "RPC restart getState error")
+  local found_persisted = false
+  for _, t in ipairs(restarted_snap.tasks or {}) do
+    if t.id == persist_id and t.status == "review" then
+      found_persisted = true
+    end
+  end
+  assert_true(found_persisted, "persisted Ready for Review submission survives Neovim RPC restart")
+  warden.reject(persist_id)
+  eventually(function()
+    for _, t in ipairs(warden.rpc.state.tasks or {}) do
+      if t.id == persist_id then
+        return false
+      end
+    end
+    return true
+  end, "persisted task rejected after RPC restart")
+
   warden.rpc.stop()
   io.stdout:write("All warden.nvim assertions passed.\n")
 end, debug.traceback)

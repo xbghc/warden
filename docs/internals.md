@@ -29,9 +29,12 @@ Both replacements retry briefly when Windows refuses the rename because a reader
 (`replaceFile` in `packages/engine/src/atomic.ts`).
 
 `withFileLock` (`packages/engine/src/lock.ts`) is a directory created with `mkdir`, holding its
-owner's process id. A waiter reclaims a lock whose owner has exited, or one that never recorded an
+owner's process id. A waiter reclaims a lock whose owner has exited (comparing the lock's
+modification time against host boot and OS process start time), or one that never recorded a valid
 owner within two seconds, by renaming it away first, so two waiters cannot both reclaim it. A lock
-held by a live process is reported as `operation_locked` after five seconds.
+held by a live process is reported as `operation_locked` after five seconds. Accepting a submission
+serializes per folder under `apply.lock`, then `runs/<taskId>.json.lock`, `${planFile}.lock` (when
+`warden:plan.md` is updated) and `tasks.json.lock`.
 
 Review snapshots, the selected Workbench face (`warden.viewFace`) and composer input histories
 (`warden.inputHistory`, `warden.planInputHistory`) live in VS Code's own workspace storage.
@@ -43,9 +46,10 @@ window reloads and process exits, and are shared live across the CLI, VS Code an
 process closes immediately. If an active `running` worker process crashes or exits when a window
 closes before calling `submit`, `RunStore.loadReconciled` checks the recorded worker PID and start
 time (`processExited` in `packages/engine/src/liveness.ts`) and marks the interrupted candidate
-`failed`; reopening Warden resumes no interrupted agent turn. Stopping a task from any front end
-updates `runs/<taskId>.json` under lock and signals `SIGTERM` to a live worker process started by
-another front end on the same host.
+`failed`; reopening Warden resumes no interrupted agent turn. Stopping a task from any front end updates `runs/<taskId>.json` under lock; in-process shared hosts
+(VS Code, `warden rpc`, `warden --wait`) and Windows workers observe the disk transition and abort
+only that candidate's `AcpSession` / `ApiSession`, while dedicated detached POSIX `warden __worker`
+processes also receive `SIGTERM`.
 
 ## Security model
 
@@ -61,8 +65,10 @@ the files already written; there is no rollback.
 **Paths.** Tool paths are relative to the user's folder (`resolveInRoot`), with the single exception
 of the exact virtual identifier `warden:plan.md`, which resolves only to the `planFile` configured
 for that task's branch by `PlanStore`. Any other path is refused when it leaves the folder, when an
-existing parent resolves outside it through a symlink, or when it names `.git`. The read tools of
-the `anthropic` channel use `resolveInRoot`, while `read_plan` reads only the branch `planFile`.
+existing parent resolves outside it through a symlink, or when any lexical or post-`realpath`
+segment names `.git` (case-insensitively, including Windows trailing-dot and `git~*` aliases). The
+read tools of the `anthropic` channel use `resolveInRoot` and `lstat` (never following symlinks),
+while `read_plan` reads only the branch `planFile`.
 
 **What the agent can do.** On the `anthropic` channel the model has nine tools and nothing else:
 read a file, list files, search files, `read_plan`, `set_title` and the four edit tools. On the

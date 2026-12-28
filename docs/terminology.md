@@ -31,4 +31,4 @@ does. Commit keeps its Git meaning and is the user's action.
 
 Error codes are lower_snake_case and pass through the host unchanged: task store codes such as
 `task_not_found`, `invalid_title`, `state_invalid`, `operation_locked`, and edit codes such as
-`no_match`, `ambiguous_match`, `overlap`, `file_exists`, `retry_limit`, `pending_review`.
+`no_match`, `ambiguous_match`, `overlap`, `file_exists`, `retry_limit`, `nothing_to_submit`, `task_finished`.

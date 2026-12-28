@@ -122,10 +122,24 @@ function M.dirty_target_buffers(cwd, files)
   return dirty
 end
 
-function M.reload_applied_buffers(cwd, written_files)
+function M.reload_applied_buffers(cwd, written_files, preview_files)
+  local abs_by_path = {}
+  for _, f in ipairs(preview_files or {}) do
+    if f.path and f.absolute then
+      abs_by_path[f.path] = f.absolute
+    end
+  end
+  if M.session and M.session.last_files then
+    for _, f in ipairs(M.session.last_files) do
+      if f.path and f.absolute and not abs_by_path[f.path] then
+        abs_by_path[f.path] = f.absolute
+      end
+    end
+  end
   local targets = {}
   for _, rel in ipairs(written_files or {}) do
-    targets[norm_path(cwd .. "/" .. rel)] = true
+    local abs = abs_by_path[rel] or (cwd .. "/" .. rel)
+    targets[norm_path(abs)] = true
   end
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" and not vim.bo[buf].modified then
@@ -492,6 +506,7 @@ end
 function M.close()
   local sess = M.session
   M.session = nil
+  pcall(vim.api.nvim_create_augroup, "WardenReviewDiff", { clear = true })
   if not sess then
     return
   end
@@ -614,8 +629,9 @@ function M.accept_current()
     end
     if res and res.applied then
       local cwd = rpc.state.cwd
+      local known_files = cand.files or (sess and sess.last_files) or {}
       M.close()
-      M.reload_applied_buffers(cwd, res.files)
+      M.reload_applied_buffers(cwd, res.files, known_files)
       vim.notify(string.format("Warden: applied %s (%d file(s) written).", cand.label, #(res.files or {})), vim.log.levels.INFO)
     elseif res and res.stale then
       local reasons = {}
@@ -787,16 +803,14 @@ local function attach_review_keymaps(buf)
     if not cand or not active_path then
       return
     end
+    local side = vim.api.nvim_get_current_win() == sess.left_win and "current" or "proposed"
     local line = vim.api.nvim_win_get_cursor(0)[1]
     local target_id
     for _, item in ipairs(cand.queuedCommentItems or {}) do
-      if item.path == active_path and line >= item.startLine and line <= item.endLine then
+      if item.path == active_path and item.side == side and line >= item.startLine and line <= item.endLine then
         target_id = item.id
         break
       end
-    end
-    if not target_id and #(cand.queuedCommentItems or {}) > 0 then
-      target_id = cand.queuedCommentItems[#cand.queuedCommentItems].id
     end
     if not target_id then
       vim.notify("Warden: no queued inline comment on this line.", vim.log.levels.INFO)
@@ -853,8 +867,9 @@ local function render_session(opts)
   end
   if not task or task.status == "applied" then
     local applied_paths = {}
+    local preview_files = sess.last_files or {}
     if task and task.status == "applied" then
-      for _, f in ipairs(sess.last_files or {}) do
+      for _, f in ipairs(preview_files) do
         if f.path then
           table.insert(applied_paths, f.path)
         end
@@ -863,7 +878,7 @@ local function render_session(opts)
     local cwd = rpc.state and rpc.state.cwd or nil
     M.close()
     if cwd and #applied_paths > 0 then
-      M.reload_applied_buffers(cwd, applied_paths)
+      M.reload_applied_buffers(cwd, applied_paths, preview_files)
     end
     return
   end
@@ -1105,6 +1120,10 @@ function M.open(task_id, run_id, file_idx)
       return
     end
 
+    if not M.is_open() and M.session ~= nil then
+      M.close()
+    end
+
     if M.is_open() then
       M.session.task_id = task.id
       M.session.run_id = cand.runId
@@ -1133,6 +1152,17 @@ function M.open(task_id, run_id, file_idx)
       sent_comments = {},
       last_sig = nil,
     }
+    local group = vim.api.nvim_create_augroup("WardenReviewDiff", { clear = true })
+    vim.api.nvim_create_autocmd({ "TabClosed", "WinClosed" }, {
+      group = group,
+      callback = function()
+        vim.schedule(function()
+          if M.session and not M.is_open() then
+            M.close()
+          end
+        end)
+      end,
+    })
     render_session({ focus = true })
   end)
 end

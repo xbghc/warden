@@ -24,8 +24,10 @@ export async function withFileLock<T>(lock: string, action: () => Promise<T>): P
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
     const owner = Number(await readFile(path.join(lock, 'owner'), 'utf8').catch(() => ''));
-    const age = Date.now() - ((await stat(lock).catch(() => undefined))?.mtimeMs ?? Date.now());
-    if ((owner ? processExited(owner) : age > SETTLE_MS) && age > 0) {
+    const info = await stat(lock).catch(() => undefined);
+    const age = Date.now() - (info?.mtimeMs ?? Date.now());
+    const validOwner = Number.isSafeInteger(owner) && owner > 0;
+    if ((validOwner ? processExited(owner, info?.mtimeMs) : age > SETTLE_MS) && age > 0) {
       const stale = `${lock}.stale-${randomUUID()}`;
       // Only one contender wins the rename; the others see ENOENT and try to create again.
       if (

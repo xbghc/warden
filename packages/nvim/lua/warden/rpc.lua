@@ -2,6 +2,7 @@ local config = require("warden.config")
 
 local M = {
   proc = nil,
+  proc_gen = 0,
   starting = false,
   ready = false,
   next_id = 0,
@@ -165,6 +166,8 @@ function M.ensure_started(cb)
     return
   end
 
+  M.proc_gen = M.proc_gen + 1
+  local my_gen = M.proc_gen
   M.starting = true
   local stdout_buf = ""
 
@@ -184,6 +187,9 @@ function M.ensure_started(cb)
         local line = stdout_buf:sub(1, nl - 1):gsub("\r$", "")
         stdout_buf = stdout_buf:sub(nl + 1)
         vim.schedule(function()
+          if M.proc_gen ~= my_gen then
+            return
+          end
           handle_line(line)
         end)
       end
@@ -191,6 +197,9 @@ function M.ensure_started(cb)
     stderr = function(_err, _data) end,
   }, function(_exit)
     vim.schedule(function()
+      if M.proc_gen ~= my_gen then
+        return
+      end
       M.proc = nil
       M.ready = false
       M.starting = false
@@ -280,21 +289,34 @@ function M.request_sync(method, params, timeout_ms)
 end
 
 function M.stop()
-  if not M.proc then
+  if not M.proc and not M.starting then
     return
   end
+  M.proc_gen = M.proc_gen + 1
   local p = M.proc
   M.proc = nil
   M.ready = false
   M.starting = false
-  pcall(function()
-    p:write(vim.json.encode({ jsonrpc = "2.0", id = 999999, method = "shutdown", params = vim.empty_dict() }) .. "\n")
-  end)
-  vim.defer_fn(function()
+  local pending = M.pending
+  M.pending = {}
+  for _, pending_cb in pairs(pending) do
+    pcall(pending_cb, "Warden RPC stopped.", nil)
+  end
+  local waiters = M.queue_before_start
+  M.queue_before_start = {}
+  for _, waiter in ipairs(waiters) do
+    pcall(waiter, "Warden RPC stopped.", nil)
+  end
+  if p then
     pcall(function()
-      p:kill(15)
+      p:write(vim.json.encode({ jsonrpc = "2.0", id = 999999, method = "shutdown", params = vim.empty_dict() }) .. "\n")
     end)
-  end, 300)
+    vim.defer_fn(function()
+      pcall(function()
+        p:kill(15)
+      end)
+    end, 300)
+  end
 end
 
 return M

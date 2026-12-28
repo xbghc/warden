@@ -55,16 +55,34 @@ export class Documents implements vscode.TextDocumentContentProvider, vscode.Dis
   async snapshot(uri: vscode.Uri): Promise<Snapshot> {
     const key = this.key(uri);
     const cached = this.contents.get(key);
-    if (cached) return cached;
+    if (cached) {
+      this.registerRestoredSlot(key, uri, cached);
+      return cached;
+    }
     try {
       const data = JSON.parse(
         Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.joinPath(this.directory(), `${key}.json`))).toString('utf8'),
       ) as Snapshot;
       if (typeof data.content !== 'string' || typeof data.path !== 'string') throw new Error('invalid snapshot');
       this.contents.set(key, data);
+      this.registerRestoredSlot(key, uri, data);
       return data;
     } catch {
       throw new Error('This review snapshot is no longer available. Reopen the diff from the task.');
+    }
+  }
+
+  private registerRestoredSlot(key: string, uri: vscode.Uri, data: Snapshot) {
+    if (!data.folder || !data.taskId || !data.side) return;
+    const meta: SnapshotMeta = {
+      folder: data.folder,
+      taskId: data.taskId,
+      runId: data.runId ?? 'run-1',
+      side: data.side,
+    };
+    const sKey = this.slotKey(meta, data.path);
+    if (!this.slots.has(sKey)) {
+      this.slots.set(sKey, { key, uri, meta, path: data.path });
     }
   }
 
@@ -115,17 +133,36 @@ export class Documents implements vscode.TextDocumentContentProvider, vscode.Dis
   }
 
   /**
-   * Snapshots persist only so restored editors keep their exact review content. At startup, files
-   * that no open tab references are removed, so copies of the user's files do not accumulate.
+   * Snapshots persist only so restored editors keep their exact review content. At startup, open
+   * `warden-review` tabs are re-hydrated into `contents` and `slots` so live diff refresh and tab
+   * auto-close keep working across window reloads, and files that no open tab references are removed.
    */
   async prune() {
     const live = new Set(this.contents.keys());
+    const tabUris = new Map<string, vscode.Uri>();
     for (const group of vscode.window.tabGroups.all)
       for (const tab of group.tabs) {
         const input = tab.input;
         const uris = input instanceof vscode.TabInputTextDiff ? [input.original, input.modified] : input instanceof vscode.TabInputText ? [input.uri] : [];
-        for (const uri of uris) if (uri.scheme === 'warden-review') live.add(uri.path.split('/')[1] ?? '');
+        for (const uri of uris) {
+          if (uri.scheme === 'warden-review') {
+            const k = uri.path.split('/')[1] ?? '';
+            if (k) {
+              live.add(k);
+              if (!tabUris.has(k)) tabUris.set(k, uri);
+            }
+          }
+        }
       }
+    await Promise.all(
+      [...tabUris.entries()].map(async ([k, uri]) => {
+        if (!this.contents.has(k)) {
+          await this.snapshot(uri).catch(() => undefined);
+        } else {
+          this.registerRestoredSlot(k, uri, this.contents.get(k)!);
+        }
+      }),
+    );
     let entries: [string, vscode.FileType][];
     try {
       entries = await vscode.workspace.fs.readDirectory(this.directory());

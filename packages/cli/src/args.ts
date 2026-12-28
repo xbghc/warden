@@ -412,6 +412,7 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
     }
     default: {
       const prompt = positional.join(' ').trim();
+      if (!prompt) throw new Error('Enter a non-empty task description.');
       return { ...base, command: { kind: 'run', prompt, ...(title ? { title } : {}) } };
     }
   }

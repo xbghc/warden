@@ -19,6 +19,8 @@ export interface PersistedWorkerOwner {
   startedAt: string;
   token: string;
   spawning?: boolean;
+  /** True only when `pid` is a dedicated single-candidate background `warden __worker` OS process. */
+  detached?: boolean;
 }
 
 export interface PersistedSubmissionMeta {
@@ -30,6 +32,8 @@ export interface PersistedSubmissionMeta {
 export interface PersistedPendingRevision {
   comment?: string;
   failures?: EditFailure[];
+  /** Preserves the prior submission so an aborted/off-branch revision before turn start never loses it. */
+  previousSubmission?: PersistedSubmissionMeta;
 }
 
 export interface PersistedCandidateState {
@@ -117,7 +121,9 @@ function parseCandidate(raw: unknown): PersistedCandidateState {
       typeof cand.worker === 'object' &&
       Number.isSafeInteger(cand.worker.pid) &&
       typeof cand.worker.startedAt === 'string' &&
-      typeof cand.worker.token === 'string');
+      typeof cand.worker.token === 'string' &&
+      (cand.worker.spawning === undefined || typeof cand.worker.spawning === 'boolean') &&
+      (cand.worker.detached === undefined || typeof cand.worker.detached === 'boolean'));
   const validComments =
     Array.isArray(cand.queuedComments) &&
     cand.queuedComments.every(
@@ -245,12 +251,20 @@ export class RunStore {
       const nowIso = new Date(checkMs).toISOString();
       for (const cand of fresh.candidates) {
         if (isDeadRunningCandidate(cand, checkMs, isLocallyActive)) {
-          cand.phase = 'failed';
-          cand.detail = 'The agent worker process exited unexpectedly before submitting edits.';
-          cand.worker = undefined;
-          cand.pendingRevision = undefined;
-          cand.queuedComments = [];
-          cand.updatedAt = nowIso;
+          if (cand.submission) {
+            cand.phase = 'review';
+            cand.worker = undefined;
+            cand.pendingRevision = undefined;
+            cand.detail = undefined;
+            cand.updatedAt = nowIso;
+          } else {
+            cand.phase = 'failed';
+            cand.detail = 'The agent worker process exited unexpectedly before submitting edits.';
+            cand.worker = undefined;
+            cand.pendingRevision = undefined;
+            cand.queuedComments = [];
+            cand.updatedAt = nowIso;
+          }
           changed = true;
         }
       }

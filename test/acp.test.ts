@@ -216,6 +216,16 @@ describe('ACP one-turn task sessions', () => {
     await f.session.send(`ask ${JSON.stringify({ toolCall: { kind: 'execute', name: 'bash' }, writeIfAllowed: true })}`);
     expect(f.session.lastReply()).toContain('"optionId":"reject"');
 
+    // Delta permission request omitting kind after an execute tool_call announcement is merged and declined.
+    await f.session.send(
+      `ask ${JSON.stringify({
+        announceToolCall: { kind: 'execute', name: 'bash' },
+        toolCall: { title: 'Run shell' },
+        writeIfAllowed: true,
+      })}`,
+    );
+    expect(f.session.lastReply()).toContain('"optionId":"reject"');
+
     // Foreign-session permission requests are cancelled immediately.
     await f.session.send(`ask ${JSON.stringify({ foreign: true, toolCall: { kind: 'read' } })}`);
     expect(f.session.lastReply()).toContain('"outcome":"cancelled"');

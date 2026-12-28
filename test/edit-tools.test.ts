@@ -20,6 +20,7 @@ import {
   fileEditStore,
   previewEdits,
   previewEditsSettled,
+  resolveInRoot,
 } from '@warden/engine';
 import type { AcpProfile, EditSubmission } from '@warden/engine';
 import type { AcpBinding } from '@warden/shared';
@@ -621,5 +622,46 @@ describe('edit session and stateless applyEditList', () => {
       failures: [{ id: 1, reason: 'its original text is no longer in warden:plan.md' }],
     });
     expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
+  });
+
+  it('blocks case-variant, Windows-alias and intra-workspace symlink .git access and handles ENOTDIR/directory collisions cleanly', async () => {
+    await mkdir(path.join(primary, '.git'), { recursive: true });
+    await writeFile(path.join(primary, '.git', 'config'), '[core]\ntoken = secret\n');
+    await symlink(path.join(primary, '.git'), path.join(primary, 'git-dir-link'));
+    await symlink(path.join(primary, '.git', 'config'), path.join(primary, 'git-file-link'));
+
+    const f = edits({ maxFailures: 99 });
+    for (const badPath of ['.GIT/config', '.Git/hooks/pre-commit', '.git./config', 'GIT~1/config', 'git-dir-link/config', 'git-file-link']) {
+      await expect(resolveInRoot(primary, badPath)).rejects.toThrow(/Git metadata is not available/);
+      expect((await f.call('add_edit', { path: badPath, old_text: 'token', new_text: 'x' })).isError).toBe(true);
+      expect((await f.call('add_file', { path: badPath, content: 'x' })).isError).toBe(true);
+    }
+
+    // EditAgent read_file also refuses leaf symlinks and .GIT case variants.
+    const m = await model([
+      [
+        { tool: 'read_file', input: { path: '.GIT/config' } },
+        { tool: 'read_file', input: { path: 'git-dir-link/config' } },
+        { tool: 'read_file', input: { path: 'git-file-link' } },
+      ],
+      [{ text: 'blocked' }],
+    ]);
+    const agent = new EditAgent({ client: m.client, model: 'claude-haiku-5-5', root: primary, session: f.session });
+    await agent.send('Check git', new AbortController().signal);
+    const readResults = results(m.requests[1]!);
+    expect(readResults.every((r) => r.startsWith('failed: Error'))).toBe(true);
+
+    // ENOTDIR parent-is-file and add_file path-prefix clashes are rejected pre-write; directory appearing before apply returns EditFailure.
+    expect((await f.call('add_file', { path: 'src/a.ts/child.ts', content: 'x' })).text).toContain('invalid_input');
+    expect((await f.call('add_file', { path: 'fresh/node', content: 'file\n' })).isError).toBe(false);
+    expect((await f.call('add_file', { path: 'fresh/node/under.ts', content: 'clash\n' })).text).toContain('invalid_input');
+    expect((await f.call('submit', { summary: 'Add fresh/node' })).isError).toBe(false);
+
+    // Create a directory at fresh/node while the submission is waiting: previewEdits and applyEditList both report EditFailure without throwing.
+    await mkdir(path.join(primary, 'fresh', 'node'), { recursive: true });
+    const dirCollisionPreview = await previewEdits(primary, f.session.snapshot().list);
+    expect(dirCollisionPreview.failures).toEqual([{ id: 1, reason: 'fresh/node now exists' }]);
+    const dirCollisionApply = await applyEditList(primary, f.session.snapshot().list);
+    expect(dirCollisionApply).toEqual({ ok: false, failures: [{ id: 1, reason: 'fresh/node now exists' }] });
   });
 });

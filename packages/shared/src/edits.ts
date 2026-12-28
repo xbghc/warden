@@ -87,9 +87,17 @@ export function addEdit(
   return { list: { ...list, nextId: list.nextId + 1, records: [...list.records, record] }, record };
 }
 
+function pathsOverlapHierarchy(a: string, b: string): boolean {
+  return a !== b && (a.startsWith(`${b}/`) || b.startsWith(`${a}/`));
+}
+
 export function addFile(list: EditList, exists: boolean, input: { path: string; content: string }): { list: EditList; record: EditRecord } {
   const created = list.records.find((row) => row.kind === 'file' && row.path === input.path);
   if (created) throw new EditError('file_exists', `Edit #${created.id} already creates ${input.path}. Remove #${created.id} first.`);
+  const prefixClash = list.records.find((row) => pathsOverlapHierarchy(row.path, input.path));
+  if (prefixClash) {
+    throw new EditError('invalid_input', `${input.path} conflicts with path ${prefixClash.path} in edit #${prefixClash.id}.`);
+  }
   if (exists) throw new EditError('file_exists', `${input.path} already exists. Use add_edit to change it.`);
   const record: EditRecord = { id: list.nextId, kind: 'file', ...input };
   return { list: { ...list, nextId: list.nextId + 1, records: [...list.records, record] }, record };
@@ -116,7 +124,14 @@ export function planEdits(list: EditList, read: (path: string) => string | undef
   const failures: EditFailure[] = [];
   const writes: PlannedWrite[] = [];
   const byPath = new Map<string, Extract<EditRecord, { kind: 'edit' }>[]>();
+  const claimedPaths: Array<{ id: number; path: string }> = [];
   for (const row of list.records) {
+    const clash = claimedPaths.find((prior) => pathsOverlapHierarchy(prior.path, row.path));
+    if (clash) {
+      failures.push({ id: row.id, reason: `${row.path} conflicts with path ${clash.path} in edit #${clash.id}` });
+      continue;
+    }
+    claimedPaths.push({ id: row.id, path: row.path });
     if (row.kind === 'file') {
       if (read(row.path) !== undefined) failures.push({ id: row.id, reason: `${row.path} now exists` });
       else writes.push({ path: row.path, content: row.content, create: true });
