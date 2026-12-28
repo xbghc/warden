@@ -80,6 +80,6 @@ are written directly to the target files on disk.
 | `packages/engine/src/edits/mcp.ts` | MCP server and its stdio relay for ACP agents |
 | `packages/engine/src/edits/instructions.ts` | Instructions given to the model |
 | `packages/engine/src/acp/read-permissions.ts` | Deterministic tool approvals and declining an ACP agent's own writes and commands |
-| `packages/cli/src/runner.ts`, `diff.ts` | Non-interactive CLI task runs, unified diff rendering and stateless review/decision commands |
+| `packages/cli/src/runner.ts`, `diff.ts`, `pager.ts` | CLI task runs, unified diff rendering, the delta pager of `warden diff` and stateless review/decision commands |
 | `packages/vscode/src/acp/conversations.ts` | VS Code task runs, one edit session per task, review hand-off and stopping |
 | `packages/vscode/src/workbench.ts` | VS Code task launch, stop and review commands: diff, accept, reject |

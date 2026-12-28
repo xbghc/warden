@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -62,6 +62,8 @@ async function invokeCli(
   options: {
     client?: () => Anthropic;
     entryArgs?: readonly string[];
+    isTTY?: boolean;
+    env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const stdin = new PassThrough();
@@ -84,10 +86,10 @@ async function invokeCli(
     stdin,
     stdout: stdoutStream,
     stderr: stderrStream,
-    isTTY: false,
+    isTTY: options.isTTY ?? false,
     cwd: projectDir,
     homeDir,
-    env: { ...process.env, XDG_DATA_HOME: dataDir, NO_COLOR: '1' },
+    env: { ...process.env, XDG_DATA_HOME: dataDir, NO_COLOR: '1', ...options.env },
     ...(options.client ? { client: options.client } : {}),
     ...(options.entryArgs ? { entryArgs: options.entryArgs } : {}),
   });
@@ -232,6 +234,138 @@ describe('Warden stateless non-interactive CLI integration', () => {
     const doomedRow = reconciled.tasks.find((t) => t.id === doomedId);
     expect(doomedRow?.phase).toBe('failed');
     expect(doomedRow?.summary).toContain('exited unexpectedly');
+  });
+
+  // A `#!` script stands in for delta, which Windows cannot run as `delta.exe`; the PATH lookup
+  // itself is covered for both platforms in cli-unit.test.ts.
+  it.skipIf(process.platform === 'win32')('renders warden diff through delta on an interactive terminal and nowhere else', async () => {
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+    const run = await invokeCli(['run', '--wait', '--config', configPath, 'Rename the greeting']);
+    expect(run.code).toBe(0);
+
+    const binDir = path.join(tempRoot, 'bin');
+    await mkdir(binDir, { recursive: true });
+    const fakeDelta = path.join(binDir, 'delta');
+    const writeFake = async (body: string) => {
+      await writeFile(fakeDelta, body);
+      await chmod(fakeDelta, 0o755);
+    };
+    await writeFake(
+      `#!${process.execPath}\nlet input = '';\nprocess.stdin.on('data', (c) => (input += c));\nprocess.stdin.on('end', () => process.stdout.write('FAKE DELTA ' + process.argv.slice(2).join(' ') + '\\nCWD ' + process.cwd() + '\\nPATH ' + process.env.PATH + '\\n' + input));\n`,
+    );
+    const terminal = { isTTY: true, env: { NO_COLOR: undefined, PATH: binDir } };
+
+    // Interactive terminal with delta installed: delta receives the whole review, uncolored.
+    const paged = await invokeCli(['diff'], terminal);
+    expect(paged.code).toBe(0);
+    expect(paged.stdout.split('\n')[0]).toBe('FAKE DELTA --navigate --line-numbers');
+    // delta starts in the home directory, so the Git configuration it reads is the user's and
+    // never the `.git/config` of the folder under review.
+    expect(paged.stdout.split('\n')[1]).toBe(`CWD ${await realpath(homeDir)}`);
+    expect(paged.stdout).toContain('Ready for Review · 2 files');
+    expect(paged.stdout).toContain('\nM README.md +1 -1\nA notes/new.txt +1\n');
+    expect(paged.stdout).toContain('diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md');
+    expect(paged.stdout).toContain('diff --git a/notes/new.txt b/notes/new.txt\nnew file mode 100644\n--- /dev/null');
+    expect(paged.stdout).not.toContain('\x1b[');
+    expect(paged.stdout.match(/Ready for Review/g)).toHaveLength(1);
+
+    // Piped output, --no-color, NO_COLOR and --json are for programs: no pager.
+    for (const plain of [
+      await invokeCli(['diff'], { isTTY: false, env: terminal.env }),
+      await invokeCli(['diff', '--no-color'], terminal),
+      await invokeCli(['diff'], { isTTY: true, env: { NO_COLOR: '1', PATH: binDir } }),
+    ]) {
+      expect(plain.code).toBe(0);
+      expect(plain.stdout).not.toContain('FAKE DELTA');
+      expect(plain.stdout).toContain('diff --git a/README.md b/README.md');
+      expect(plain.stdout).not.toContain('\x1b[');
+    }
+    const json = await invokeCli(['diff', '--json'], terminal);
+    expect(json.stdout).not.toContain('FAKE DELTA');
+    expect((JSON.parse(json.stdout) as { candidates: unknown[] }).candidates).toHaveLength(1);
+
+    // No delta on PATH: the terminal gets Warden's own colored diff.
+    const without = await invokeCli(['diff'], { isTTY: true, env: { NO_COLOR: undefined, PATH: path.join(tempRoot, 'empty') } });
+    expect(without.stdout).not.toContain('FAKE DELTA');
+    expect(without.stdout).toContain('\x1b[32m+Proposed\x1b[0m');
+
+    // A `delta` inside the user's folder is never run, although PATH names its directory the way
+    // `npx` and `pnpm exec` do: the folder's node_modules/.bin, as an absolute entry.
+    const projectBin = path.join(projectDir, 'node_modules', '.bin');
+    await mkdir(projectBin, { recursive: true });
+    await writeFile(path.join(projectBin, 'delta'), `#!${process.execPath}\nprocess.stdout.write('PLANTED\\n');\n`);
+    await chmod(path.join(projectBin, 'delta'), 0o755);
+    const planted = await invokeCli(['diff'], { isTTY: true, env: { NO_COLOR: undefined, PATH: projectBin } });
+    expect(planted.stdout).not.toContain('PLANTED');
+    expect(planted.stdout).toContain('\x1b[32m+Proposed\x1b[0m');
+    // With the installed one behind it in PATH, that one renders the review.
+    const behind = await invokeCli(['diff'], { isTTY: true, env: { NO_COLOR: undefined, PATH: [projectBin, binDir].join(':') } });
+    expect(behind.stdout).not.toContain('PLANTED');
+    expect(behind.stdout.split('\n')[0]).toBe('FAKE DELTA --navigate --line-numbers');
+    // delta finds its own pager through PATH, so the folder's directory is gone from the one it gets.
+    expect(behind.stdout.split('\n')[2]).toBe(`PATH ${binDir}`);
+    await rm(path.join(projectDir, 'node_modules'), { recursive: true });
+
+    // A status line alone is not paged.
+    const taskId = (JSON.parse((await invokeCli(['list', '--json'])).stdout) as { tasks: Array<{ id: string }> }).tasks[0]!.id;
+    const accepted = await invokeCli(['accept']);
+    expect(accepted.code).toBe(0);
+    const applied = await invokeCli(['diff', taskId.slice(0, 8)], terminal);
+    expect(applied.code).toBe(0);
+    expect(applied.stdout).not.toContain('FAKE DELTA');
+    expect(applied.stdout).toContain('applied');
+  });
+
+  it.skipIf(process.platform === 'win32')('prints the review itself whenever delta does not end well', async () => {
+    const binDir = path.join(tempRoot, 'bin');
+    await mkdir(binDir, { recursive: true });
+    const fakeDelta = path.join(binDir, 'delta');
+    await writeFile(fakeDelta, `#!${process.execPath}\nprocess.stdout.write('FAKE DELTA\\n');\nprocess.stdin.pipe(process.stdout);\n`);
+    await chmod(fakeDelta, 0o755);
+    const terminal = { isTTY: true, env: { NO_COLOR: undefined, PATH: binDir } };
+
+    // A task with nothing to review prints its status line, and a status line alone is not paged.
+    const noSubmit = await invokeCli(['run', '--wait', '--config', configPath, 'Talk without submitting']);
+    expect(noSubmit.code).toBe(1);
+    const status = await invokeCli(['diff'], terminal);
+    expect(status.code).toBe(0);
+    expect(status.stdout).toMatch(/^Task [0-9a-f]{8}: /);
+    expect(status.stdout).not.toContain('FAKE DELTA');
+    const failedId = (JSON.parse((await invokeCli(['list', '--json'])).stdout) as { tasks: Array<{ id: string }> }).tasks[0]!.id;
+    expect((await invokeCli(['delete', failedId.slice(0, 8)])).code).toBe(0);
+
+    await writeFile(path.join(projectDir, 'README.md'), 'Baseline\n');
+    const run = await invokeCli(['run', '--wait', '--config', configPath, 'Rename the greeting']);
+    expect(run.code).toBe(0);
+    const expectOwnReview = (stdout: string) => {
+      expect(stdout.match(/Ready for Review/g)).toHaveLength(1);
+      expect(stdout).toContain('diff --git a/README.md b/README.md');
+      // Printed by Warden, so with Warden's colors, as on a terminal without delta.
+      expect(stdout).toContain('\x1b[32m+Proposed\x1b[0m');
+    };
+
+    // Executable bit set, but not a program: the system hands it to a shell, which ends with 127
+    // ("command not found"), the same code a binary for another platform produces.
+    await writeFile(fakeDelta, 'not-a-program-on-this-machine\n');
+    expectOwnReview((await invokeCli(['diff'], terminal)).stdout);
+
+    // A file the system refuses to execute at all fails in the spawn itself.
+    await writeFile(fakeDelta, '#!/nonexistent/interpreter\n');
+    expectOwnReview((await invokeCli(['diff'], terminal)).stdout);
+
+    // delta started and stopped with an error, as on an invalid option in the user's Git
+    // configuration, or it is another program of that name: its message stays, the review follows.
+    await writeFile(fakeDelta, `#!${process.execPath}\nprocess.stdout.write('Invalid color or style attribute\\n');\nprocess.exit(2);\n`);
+    const failed = await invokeCli(['diff'], terminal);
+    expect(failed.code).toBe(0);
+    expect(failed.stdout.startsWith('Invalid color or style attribute\n')).toBe(true);
+    expectOwnReview(failed.stdout);
+
+    // The user quit the pager before it read everything: delta ends with success and nothing is printed again.
+    await writeFile(fakeDelta, `#!${process.execPath}\nprocess.stdout.write('LEFT EARLY\\n');\nprocess.exit(0);\n`);
+    const early = await invokeCli(['diff'], terminal);
+    expect(early.code).toBe(0);
+    expect(early.stdout).toBe('LEFT EARLY\n');
   });
 
   it('automatically triggers a stateless repair revision when target files changed on disk before warden accept', async () => {
@@ -407,6 +541,35 @@ describe('Warden stateless non-interactive CLI integration', () => {
     expect(diffThorough.code).toBe(0);
     expect(diffThorough.stdout).toContain('+Thorough Greeting');
 
+    // Both candidates in one review: what each proposes comes first, every diff after. A diff
+    // renderer draws a line that follows a hunk and starts with a space, `+` or `-` as part of that
+    // hunk, so between the diffs a candidate is announced by its bracketed label and nothing else.
+    const both = await invokeCli(['diff', prefix]);
+    expect(both.code).toBe(0);
+    const bothLines = both.stdout.split('\n');
+    const firstDiff = bothLines.findIndex((line) => line.startsWith('diff --git '));
+    expect(bothLines.slice(0, firstDiff - 1)).toEqual([
+      expect.stringMatching(/^Task [0-9a-f]{8}: /),
+      '',
+      '[run-1: Minimal (Fixture ACP)]',
+      'Ready for Review · 1 file',
+      'Revised minimal greeting',
+      '',
+      '[run-2: Thorough (Fixture ACP)]',
+      'Ready for Review · 2 files',
+      'Thorough greeting with note',
+      '',
+      'M README.md +1 -1',
+      'A notes/multi.txt +1',
+      '',
+    ]);
+    expect(bothLines[firstDiff - 1]).toBe('[run-1: Minimal (Fixture ACP)]');
+    const diffLine = /^(diff --git |new file mode |--- |\+\+\+ |@@ |[ +-]|\\ |$)/;
+    expect(bothLines.slice(firstDiff).filter((line) => !diffLine.test(line))).toEqual(['[run-2: Thorough (Fixture ACP)]']);
+    expect(both.stdout.match(/^diff --git /gm)).toHaveLength(3);
+    expect(both.stdout).toContain('+Minimal Greeting!');
+    expect(both.stdout).toContain('+Thorough extra note');
+
     const accepted = await invokeCli(['accept', prefix, '--run', 'Minimal']);
     expect(accepted.code).toBe(0);
     expect(await readFile(path.join(projectDir, 'README.md'), 'utf8')).toBe('Minimal Greeting!\n');
@@ -429,7 +592,7 @@ describe('Warden stateless non-interactive CLI integration', () => {
 
     const revisedPlan = await invokeCli(['comment', '--wait', '--config', configPath, planTaskId.slice(0, 8), 'Add third step']);
     expect(revisedPlan.code).toBe(0);
-    expect(revisedPlan.stdout).toContain('diff --warden a/Plan (main) b/Plan (main) (new file)');
+    expect(revisedPlan.stdout).toContain('diff --git a/warden:plan.md b/warden:plan.md\nnew file mode 100644');
     expect(revisedPlan.stdout).toContain('+# Release Plan');
     expect(revisedPlan.stdout).toContain('+- [ ] Verify release notes');
 

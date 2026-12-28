@@ -107,6 +107,23 @@ candidate slots (`multiRunAgents`) come only from User or Remote User settings (
 path, falling back to global VS Code User settings). A folder's own settings cannot supply a
 command, an agent channel, a model, Multi-Run prompts or tool approvals.
 
+**The diff renderer.** `warden diff` on an interactive terminal pipes the review text to `delta`
+when it finds that executable in the user's `PATH` (`packages/cli/src/pager.ts`). Nothing the folder
+supplies may be run on the way, so Warden reduces `PATH` itself: only absolute entries count
+(Windows would search the current directory first, and a relative entry leads into the folder
+anywhere), and a directory that lies in the folder or resolves into it is left out, as when `npx`
+or `pnpm exec` put the folder's `node_modules/.bin` in `PATH`. `delta` is looked up in that reduced
+path, an executable that resolves into the folder is passed over, and delta receives the reduced
+path as its own, because it looks up its pager (`less`) there. delta also takes options from the
+Git configuration of the repository it is started in, and `[delta] pager` there names a command to
+run, so Warden starts it in the user's home directory: it reads the user's own Git configuration
+and never the folder's `.git/config`. The home directory and the folder are compared by their real
+paths; when the folder is the home directory or holds it, delta is not used. delta and its pager
+receive only the text Warden sends; file hyperlinks, if the user turned them on in delta, therefore
+resolve against the home directory. If delta does not end with success, Warden prints the review
+itself. Nothing is launched when the output is piped, colors are off or `--json` is passed, and
+neither `warden rpc` nor the VS Code extension launches it.
+
 **Credentials.** The `anthropic` channel uses the Anthropic SDK's default credential lookup in the
 extension host environment. Warden stores no key. ACP profile environment values are kept out of
 diagnostic logs.

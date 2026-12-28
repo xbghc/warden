@@ -489,7 +489,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
         ...(file.proposed !== undefined ? { proposed: file.proposed } : {}),
         unifiedDiff:
           file.proposed !== undefined
-            ? formatUnifiedDiff(displayLabel, file.original, file.proposed, { color: false })
+            ? formatUnifiedDiff(file.path, file.original, file.proposed, { color: false })
             : `${displayLabel}: preview unavailable until stale edits are repaired.`,
       };
     });

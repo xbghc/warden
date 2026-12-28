@@ -29,12 +29,13 @@ import {
   resolveMultiRunLabels,
   stopPersistedTask,
 } from '@warden/engine';
-import type { CandidatePhase, PersistedCandidateState, PersistedTaskRun, ReviewCommentInput } from '@warden/engine';
+import type { CandidatePhase, EditPreview, PersistedCandidateState, PersistedTaskRun, ReviewCommentInput } from '@warden/engine';
 import { findTodos, formatPlanStepPrompt, isPlanPath, normalizePlanStepKey, parsePlanDocument } from '@warden/shared';
 import type { Task, TodoComment } from '@warden/shared';
 import { formatUsage, parseCliArgs, type ParsedCliArgs } from './args.js';
 import { loadCliConfig, resolveAcpProfile, type CliConfig, type LoadCliConfigOptions } from './config.js';
-import { formatSubmissionReview } from './diff.js';
+import { formatSubmissionDiffs, formatSubmissionOverview, formatSubmissionReview } from './diff.js';
+import { resolvePager, writeThroughPager } from './pager.js';
 import { runRpcCommand } from './rpc.js';
 
 declare const __WARDEN_VERSION__: string | undefined;
@@ -526,6 +527,25 @@ async function runDiffCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
   const run = runsById.get(task.id);
   const planFile = stores.plans.filePath(task.branch);
 
+  // On an interactive terminal the review goes through delta when it is installed: side by side,
+  // highlighted, with n and N stepping between files and hunks. delta colors the text, so it gets
+  // none of ours; if it does not end well, the review is printed here with Warden's own colors.
+  const env = io.env ?? process.env;
+  const pager = resolvePager({
+    isTTY: Boolean(io.isTTY),
+    color: args.color,
+    json: args.json,
+    env,
+    platform: io.platform ?? process.platform,
+    columns: (io.stdout as Partial<NodeJS.WriteStream>).columns,
+    home: io.homeDir ?? os.homedir(),
+    folder: args.cwd,
+  });
+  const printReview = async (render: (color: boolean) => string): Promise<void> => {
+    if (pager && (await writeThroughPager(render(false), pager, io.stdout, io.stderr))) return;
+    io.stdout.write(render(args.color));
+  };
+
   if (task.status === 'applied') {
     if (args.json) {
       io.stdout.write(`${JSON.stringify({ taskId: task.id, title: task.title, branch: task.branch, phase: 'applied' }, null, 2)}\n`);
@@ -577,7 +597,7 @@ async function runDiffCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
       );
       return 0;
     }
-    io.stdout.write(`${formatSubmissionReview(preview, { summary: '' }, { color: args.color, branch: task.branch })}\n`);
+    await printReview((color) => `${formatSubmissionReview(preview, { summary: '' }, { color, branch: task.branch })}\n`);
     return 0;
   }
 
@@ -610,22 +630,44 @@ async function runDiffCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
     return 0;
   }
 
-  io.stdout.write(`Task ${task.id.slice(0, 8)}: ${task.title}${task.branch ? ` [${task.branch}]` : ''}\n`);
+  const reviews: Array<{ prefix: string; summary: string; preview: EditPreview }> = [];
+  const statuses: string[] = [];
   for (const cand of candidatesToShow) {
-    const prefix = run.multi ? `[${cand.runId}: ${cand.label} (${cand.agentLabel})] ` : '';
+    const prefix = run.multi ? `[${cand.runId}: ${cand.label} (${cand.agentLabel})]` : '';
     if (cand.phase === 'review') {
       const list = await readEditList(editsFilePath(stores.dir, task.id, run.multi, cand.runId)).catch(() => undefined);
       const preview = list && list.records.length > 0 ? await previewEdits(args.cwd, list, { planFile }) : { files: [], failures: [] };
-      if (prefix) io.stdout.write(`\n${prefix}\n`);
-      io.stdout.write(`${formatSubmissionReview(preview, { summary: cand.submission?.summary ?? '' }, { color: args.color, branch: task.branch })}\n`);
+      reviews.push({ prefix, summary: cand.submission?.summary ?? '', preview });
     } else if (cand.phase === 'running') {
       const list = await readEditList(editsFilePath(stores.dir, task.id, run.multi, cand.runId)).catch(() => undefined);
       const count = list?.records.length ?? 0;
-      io.stdout.write(`${prefix}Running (${count} ${count === 1 ? 'edit' : 'edits'} proposed so far)\n`);
+      statuses.push(`${prefix}${prefix ? ' ' : ''}Running (${count} ${count === 1 ? 'edit' : 'edits'} proposed so far)\n`);
     } else {
-      io.stdout.write(`${prefix}${cand.phase}${cand.detail ? `: ${cand.detail}` : ''}\n`);
+      statuses.push(`${prefix}${prefix ? ' ' : ''}${cand.phase}${cand.detail ? `: ${cand.detail}` : ''}\n`);
     }
   }
+
+  // Everything written in prose comes first and every diff after it: once a diff renderer has
+  // read a hunk, it takes a later line that starts with a space, `+` or `-` for part of that hunk.
+  // Among the diffs, a candidate is announced by its bracketed label alone.
+  const render = (color: boolean): string => {
+    let text = `Task ${task.id.slice(0, 8)}: ${task.title}${task.branch ? ` [${task.branch}]` : ''}\n`;
+    for (const review of reviews) {
+      if (review.prefix) text += `\n${review.prefix}\n`;
+      text += `${formatSubmissionOverview(review.preview, { summary: review.summary }, { color, branch: task.branch })}\n`;
+    }
+    if (statuses.length > 0 && reviews.some((review) => review.prefix)) text += '\n';
+    text += statuses.join('');
+    for (const review of reviews) {
+      const diffs = formatSubmissionDiffs(review.preview, { color, branch: task.branch });
+      if (!diffs) continue;
+      text += reviews.length > 1 ? `\n${review.prefix}\n${diffs}\n` : `\n${diffs}\n`;
+    }
+    return text;
+  };
+  // A status line alone needs no pager.
+  if (reviews.length > 0) await printReview(render);
+  else io.stdout.write(render(args.color));
   return 0;
 }
 

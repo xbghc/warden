@@ -20,7 +20,8 @@ npm install -g @xbghc/warden
 warden "Extract duplicate retry logic into a helper"
 ```
 
-The CLI (`@xbghc/warden`) runs non-interactively on Node.js 20+, reads
+The CLI (`@xbghc/warden`) runs on Node.js 20+ without prompting (only `warden diff` on a terminal
+opens a pager, when [delta](https://github.com/dandavison/delta) is installed), reads
 `~/.config/warden/config.json` (or falls back to `warden.*` entries in your global VS Code User
 `settings.json`), launches tasks in the background by default (`--wait` to wait for submission),
 and shares live running tasks, persisted **Ready for Review** submissions, edit lists and branch

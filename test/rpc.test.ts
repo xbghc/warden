@@ -335,7 +335,10 @@ describe('Warden stdio JSON-RPC server (warden rpc)', () => {
       expect(planCard.files).toHaveLength(1);
       expect(planCard.files[0]?.path).toBe('warden:plan.md');
       expect(planCard.files[0]?.absolute).toBe(initialPlan.filePath);
-      expect(planCard.files[0]?.unifiedDiff).toContain('Plan (main)');
+      // The diff names the plan by its path, as Git headers do for every other file.
+      expect(planCard.files[0]?.unifiedDiff).toContain(
+        'diff --git a/warden:plan.md b/warden:plan.md\nnew file mode 100644\n--- /dev/null\n+++ b/warden:plan.md\n',
+      );
 
       const acceptedPlan = await rpc.call<{ applied: boolean; files: string[] }>('acceptEdits', { taskId: planTask.taskId });
       expect(acceptedPlan).toEqual({ applied: true, files: ['warden:plan.md'] });

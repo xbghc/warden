@@ -59,7 +59,7 @@ warden --wait "Extract duplicate retry logic into a helper"
 # Launch all parallel candidate slots configured in multiRunAgents for one task
 warden --multi "Extract duplicate retry logic into a helper"
 
-# Inspect unified diffs, accept (0 model calls), reject or send feedback to revise
+# Inspect the proposed diffs, accept (0 model calls), reject or send feedback to revise
 warden diff [<task-id>] [--run <id|label>]
 warden accept [<task-id>] [--run <id|label>]
 warden reject [<task-id>] [--run <id|label>]
@@ -88,8 +88,19 @@ warden delete <task-id>
 warden rpc
 ```
 
-For a side-by-side review with a file list, inline comments and accept or reject, open the waiting
-submission in Neovim with [warden.nvim](../nvim/README.md): `nvim +WardenReview`.
+`warden diff` prints what each waiting submission is (its summary and a list of the changed files
+with their added and removed line counts), then one unified diff per file with Git's file headers.
+On an interactive terminal it renders that through [delta](https://github.com/dandavison/delta) when
+`delta` is installed: syntax-highlighted, paged, with `n` and `N` stepping between files and hunks.
+Warden asks delta for file navigation, line numbers and, from 120 columns, two side-by-side columns;
+the theme and every other option come from the `[delta]` section of your own Git configuration
+(`~/.gitconfig`). The `.git/config` of the folder under review is not read, and no `delta` or `less`
+inside that folder is run. Without delta, or when the output is piped, `--no-color` or `NO_COLOR` is
+set, or `--json` is passed, the diff is printed as it is, so `warden diff | delta` gives you delta
+with your configuration alone, and other diff tools work too.
+
+For a review with a file panel, inline comments and accept or reject, open the waiting submission in
+Neovim with [warden.nvim](../nvim/README.md): `nvim +WardenReview`.
 
 Pass `--json` to any command for structured machine-readable output.
 

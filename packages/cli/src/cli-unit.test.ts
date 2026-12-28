@@ -1,10 +1,12 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { Writable } from 'node:stream';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseCliArgs } from './args.js';
 import { loadCliConfig, parseJsonc, resolveAcpProfile } from './config.js';
-import { formatSubmissionReview, formatUnifiedDiff } from './diff.js';
+import { countChangedLines, formatSubmissionDiffs, formatSubmissionOverview, formatSubmissionReview, formatUnifiedDiff } from './diff.js';
+import { findDelta, resolvePager, trustedSearchPath, writeThroughPager } from './pager.js';
 
 const tempDirs: string[] = [];
 afterEach(async () => {
@@ -240,9 +242,23 @@ describe('CLI unified diff formatter', () => {
     expect(edited).toContain('-const b = 2;');
     expect(edited).toContain('+const b = 20;');
 
+    expect(edited.split('\n').slice(0, 3)).toEqual(['diff --git a/src/math.ts b/src/math.ts', '--- a/src/math.ts', '+++ b/src/math.ts']);
+
     const added = formatUnifiedDiff('notes/new.txt', undefined, 'hello\nworld\n');
-    expect(added).toContain('(new file)');
-    expect(added).toContain('--- /dev/null');
+    expect(added.split('\n').slice(0, 4)).toEqual([
+      'diff --git a/notes/new.txt b/notes/new.txt',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/notes/new.txt',
+    ]);
+
+    // Git ends a name that holds whitespace with a tab, so a reader can tell where it stops.
+    const spaced = formatUnifiedDiff('my notes/a b.txt', 'x\n', 'y\n');
+    expect(spaced.split('\n').slice(0, 3)).toEqual([
+      'diff --git a/my notes/a b.txt b/my notes/a b.txt',
+      '--- a/my notes/a b.txt\t',
+      '+++ b/my notes/a b.txt\t',
+    ]);
     expect(added).toContain('@@ -0,0 +1,2 @@');
     expect(added).toContain('+hello');
     expect(added).toContain('+world');
@@ -256,7 +272,15 @@ describe('CLI unified diff formatter', () => {
     );
     expect(stale).toContain('Ready for Review · 1 file');
     expect(stale).toContain('! Edit #1 cannot be applied: old_text was not found');
-    expect(stale).toContain('src/math.ts: preview unavailable until stale edits are repaired.');
+    // A file without a preview has no diff, so the list says so even for a single file.
+    expect(stale.split('\n')).toEqual([
+      'Ready for Review · 1 file',
+      'Update constant',
+      '',
+      '! Edit #1 cannot be applied: old_text was not found',
+      '',
+      'M src/math.ts (preview unavailable until stale edits are repaired)',
+    ]);
 
     const planReview = formatSubmissionReview(
       {
@@ -266,7 +290,326 @@ describe('CLI unified diff formatter', () => {
       { id: 'sub-plan', summary: 'Create branch plan', records: [] },
       { branch: 'main' },
     );
-    expect(planReview).toContain('diff --warden a/Plan (main) b/Plan (main) (new file)');
+    expect(planReview).toContain('diff --git a/warden:plan.md b/warden:plan.md\nnew file mode 100644\n--- /dev/null\n+++ b/warden:plan.md');
     expect(planReview).toContain('+# Plan');
+    expect(planReview).not.toContain('\nA ');
+  });
+
+  it('lists the files of a submission with their line counts when there is more than one', () => {
+    const review = formatSubmissionReview(
+      {
+        files: [
+          { path: 'src/math.ts', absolute: '/repo/src/math.ts', original: 'a\nb\nc\n', proposed: 'a\nB\nc\nd\n' },
+          { path: 'notes/new.txt', absolute: '/repo/notes/new.txt', proposed: 'hello\nworld\n' },
+          { path: 'warden:plan.md', absolute: '/xdg/plan.md', original: '# Plan\n- [ ] One\n', proposed: '# Plan\n' },
+        ],
+        failures: [],
+      },
+      { id: 'sub-2', summary: 'Three files', records: [] },
+      { branch: 'main' },
+    );
+    const lines = review.split('\n');
+    expect(lines.slice(0, 6)).toEqual(['Ready for Review · 3 files', 'Three files', '', 'M src/math.ts +2 -1', 'A notes/new.txt +2', 'M Plan (main) -1']);
+    expect(countChangedLines('a\nb\nc\n', 'a\nB\nc\nd\n')).toEqual({ added: 2, removed: 1 });
+    expect(countChangedLines(undefined, '')).toEqual({ added: 0, removed: 0 });
+
+    // A submission whose edits no longer match has no proposed text, so the list carries no counts.
+    const stale = formatSubmissionReview(
+      {
+        files: [
+          { path: 'a.txt', absolute: '/repo/a.txt', original: 'x\n' },
+          { path: 'b.txt', absolute: '/repo/b.txt' },
+        ],
+        failures: [{ id: 2, reason: 'old_text was not found' }],
+      },
+      { id: 'sub-3', summary: '', records: [] },
+    );
+    expect(stale).toMatch(/\nM a\.txt \(preview unavailable until stale edits are repaired\)\nA b\.txt \(preview unavailable[^\n]*\)$/);
+    expect(stale).not.toContain('diff --git');
+  });
+});
+
+describe('CLI diffs a renderer can read', () => {
+  it('marks a last line without a newline as Git does and counts it as a changed line', () => {
+    const removed = formatUnifiedDiff('a.txt', 'one\ntwo\n', 'one\ntwo');
+    expect(removed.split('\n').slice(3)).toEqual(['@@ -1,2 +1,2 @@', ' one', '-two', '+two', '\\ No newline at end of file']);
+    expect(countChangedLines('one\ntwo\n', 'one\ntwo')).toEqual({ added: 1, removed: 1 });
+
+    const added = formatUnifiedDiff('a.txt', 'one\ntwo', 'one\ntwo\n');
+    expect(added.split('\n').slice(4)).toEqual([' one', '-two', '\\ No newline at end of file', '+two']);
+
+    // Unchanged and unterminated on both sides: context, with the marker.
+    const kept = formatUnifiedDiff('a.txt', 'one\ntwo', 'ONE\ntwo');
+    expect(kept.split('\n').slice(3)).toEqual(['@@ -1,2 +1,2 @@', '-one', '+ONE', ' two', '\\ No newline at end of file']);
+
+    const fresh = formatUnifiedDiff('b.txt', undefined, 'only');
+    expect(fresh.split('\n').slice(4)).toEqual(['@@ -0,0 +1 @@', '+only', '\\ No newline at end of file']);
+
+    // An empty new file is what Git writes for one: no sides are named when no hunk follows.
+    expect(formatUnifiedDiff('empty.txt', undefined, '').split('\n')).toEqual(['diff --git a/empty.txt b/empty.txt', 'new file mode 100644']);
+
+    // Accepting writes line endings as proposed, so a change of CRLF to LF is a change of each
+    // line, shown without the terminator: the same text removed and added.
+    expect(formatUnifiedDiff('crlf.txt', 'a\r\nb\r\nc\r\n', 'a\r\nb\nc\r\n').split('\n').slice(3)).toEqual(['@@ -1,3 +1,3 @@', ' a', '-b', '+b', ' c']);
+    expect(countChangedLines('a\r\nb\r\n', 'a\nb\n')).toEqual({ added: 2, removed: 2 });
+    expect(formatUnifiedDiff('crlf.txt', 'a\r\nb\r\n', 'a\r\nB\r\n')).not.toContain('\r');
+  });
+
+  it('diffs a long file by its changes, and replaces the changed core only past the distance cap', () => {
+    const lines = Array.from({ length: 3000 }, (_, i) => `line ${i + 1}`);
+    const edited = [...lines];
+    edited[0] = 'FIRST';
+    edited[2999] = 'LAST';
+    const original = `${lines.join('\n')}\n`;
+    expect(countChangedLines(original, `${edited.join('\n')}\n`)).toEqual({ added: 2, removed: 2 });
+    const far = formatUnifiedDiff('long.txt', original, `${edited.join('\n')}\n`);
+    expect(far).toContain('@@ -1,4 +1,4 @@\n-line 1\n+FIRST\n line 2');
+    expect(far).toContain('@@ -2997,4 +2997,4 @@\n line 2997\n line 2998\n line 2999\n-line 3000\n+LAST');
+
+    // Every line differs: more changes than the cap follows, so the whole core is removed and added.
+    const rewritten = `${lines.map((line) => `new ${line}`).join('\n')}\n`;
+    expect(countChangedLines(original, rewritten)).toEqual({ added: 3000, removed: 3000 });
+    const whole = formatUnifiedDiff('long.txt', original, rewritten).split('\n');
+    expect(whole[3]).toBe('@@ -1,3000 +1,3000 @@');
+    expect(whole).toHaveLength(4 + 6000);
+  });
+
+  it('keeps prose out of the diffs so that no renderer reads it as part of a hunk', () => {
+    const preview = {
+      files: [
+        { path: 'a.txt', absolute: '/repo/a.txt', original: 'x\n', proposed: 'y\n' },
+        { path: 'stale.txt', absolute: '/repo/stale.txt', original: 'x\n' },
+        { path: 'b.txt', absolute: '/repo/b.txt', proposed: 'new\n' },
+      ],
+      failures: [{ id: 2, reason: 'old_text was not found' }],
+    };
+    const overview = formatSubmissionOverview(preview, { summary: '- a bullet\n+ another' });
+    expect(overview).not.toContain('diff --git');
+    expect(overview).toContain('\nM stale.txt (preview unavailable until stale edits are repaired)');
+    // After a hunk header, which a summary may quote, a renderer takes a line that starts with a
+    // space, `+` or `-` for a line of that hunk: nothing Warden writes itself starts that way.
+    const own = formatSubmissionOverview(preview, { summary: '' }).split('\n');
+    expect(own.filter((line) => /^[ +-]/.test(line))).toEqual([]);
+
+    const diffs = formatSubmissionDiffs(preview);
+    const allowed = /^(diff --git |new file mode |--- |\+\+\+ |@@ |[ +-]|\\ |$)/;
+    expect(diffs.split('\n').filter((line) => !allowed.test(line))).toEqual([]);
+    expect(diffs.match(/^diff --git /gm)).toHaveLength(2);
+    expect(diffs).not.toContain('stale.txt');
+    expect(formatSubmissionReview(preview, { summary: 'S' })).toBe(`${formatSubmissionOverview(preview, { summary: 'S' })}\n\n${diffs}`);
+    expect(formatSubmissionDiffs({ files: [preview.files[1]!], failures: [] })).toBe('');
+  });
+});
+
+describe('CLI pager lookup', () => {
+  const platform = process.platform === 'win32' ? 'win32' : 'linux';
+  const delimiter = platform === 'win32' ? ';' : ':';
+  const exe = platform === 'win32' ? 'delta.exe' : 'delta';
+  const pathKey = platform === 'win32' ? 'Path' : 'PATH';
+  let root: string;
+  let second: string;
+  let project: string;
+  let projectBin: string;
+  let home: string;
+
+  const executable = async (dir: string) => {
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, exe), '');
+    await chmod(path.join(dir, exe), 0o755);
+  };
+
+  beforeEach(async () => {
+    root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'warden-pager-')));
+    second = path.join(root, 'second');
+    project = path.join(root, 'project');
+    projectBin = path.join(project, 'node_modules', '.bin');
+    home = path.join(root, 'home');
+    await mkdir(home);
+    await executable(second);
+    await executable(projectBin);
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('searches only absolute PATH directories outside the folder', async () => {
+    const first = path.join(root, 'first');
+    // A directory named like the program is not the program.
+    await mkdir(path.join(first, exe), { recursive: true });
+    // Relative and empty entries are never searched, not even one that does lead to the executable.
+    const relative = path.relative(process.cwd(), second);
+    expect(path.isAbsolute(relative)).toBe(false);
+    const folders = [project];
+
+    // `npx` and `pnpm exec` put the folder's own node_modules/.bin in PATH as an absolute entry.
+    const entries = ['', '.', relative, first, projectBin, second];
+    expect(trustedSearchPath({ PATH: entries.join(delimiter) }, platform, folders)).toEqual([first, second]);
+    expect(trustedSearchPath({}, platform, folders)).toEqual([]);
+    expect(findDelta([first, second], platform, folders)).toBe(path.join(second, exe));
+    expect(findDelta([first], platform, folders)).toBeUndefined();
+    // Were the folder's directory searched, its file would be the one found.
+    expect(findDelta([projectBin], platform, [])).toBe(path.join(projectBin, exe));
+
+    if (platform !== 'win32') {
+      // A directory elsewhere that is a link into the folder, and a file elsewhere that is one.
+      const linkedBin = path.join(root, 'linked-bin');
+      await symlink(projectBin, linkedBin);
+      expect(trustedSearchPath({ PATH: [linkedBin, second].join(':') }, platform, folders)).toEqual([second]);
+      const links = path.join(root, 'links');
+      await mkdir(links);
+      await symlink(path.join(projectBin, 'delta'), path.join(links, 'delta'));
+      expect(findDelta([links, second], platform, folders)).toBe(path.join(second, 'delta'));
+      expect(findDelta([links], platform, folders)).toBeUndefined();
+    }
+  });
+
+  it('launches delta in the home directory with the trusted search path, for an interactive colored terminal only', async () => {
+    const env = { PATH: [projectBin, second].join(delimiter), KEPT: '1' };
+    const base = { env, platform, isTTY: true, color: true, json: false, columns: 200, home, folder: project } as const;
+    // delta starts in the home directory, where the Git configuration it finds is the user's, and
+    // looks for its own pager without the folder's directory in its search path.
+    expect(resolvePager(base)).toEqual({
+      command: path.join(second, exe),
+      args: ['--navigate', '--line-numbers', '--side-by-side'],
+      cwd: home,
+      env: { KEPT: '1', [pathKey]: second },
+    });
+    expect(resolvePager({ ...base, env: { PATH: projectBin } })).toBeUndefined();
+
+    // Two columns need room; a narrow or unknown width passes no layout.
+    expect(resolvePager({ ...base, columns: 120 })?.args).toEqual(['--navigate', '--line-numbers', '--side-by-side']);
+    expect(resolvePager({ ...base, columns: 119 })?.args).toEqual(['--navigate', '--line-numbers']);
+    expect(resolvePager({ ...base, columns: undefined })?.args).toEqual(['--navigate', '--line-numbers']);
+    expect(resolvePager({ ...base, isTTY: false })).toBeUndefined();
+    expect(resolvePager({ ...base, color: false })).toBeUndefined();
+    expect(resolvePager({ ...base, json: true })).toBeUndefined();
+
+    // A folder that is the home directory, or holds it, leaves delta no place to start outside
+    // it. delta itself lies outside these folders, so it is the home directory that rules it out.
+    const outer = path.join(root, 'outer');
+    expect(resolvePager({ ...base, home: outer, folder: outer })).toBeUndefined();
+    expect(resolvePager({ ...base, home: path.join(outer, 'users', 'me'), folder: outer })).toBeUndefined();
+    expect(resolvePager({ ...base, home: outer, folder: path.join(outer, 'project') })?.cwd).toBe(outer);
+  });
+
+  it.skipIf(process.platform === 'win32')('compares the folder and the home directory by where their links lead', async () => {
+    const env = { PATH: [projectBin, second].join(':') };
+    const base = { env, platform, isTTY: true, color: true, json: false, columns: 200, home, folder: project } as const;
+
+    // A home directory that is a link to the folder, or to a directory inside it.
+    const homeIsFolder = path.join(root, 'home-is-folder');
+    await symlink(project, homeIsFolder);
+    expect(resolvePager({ ...base, home: homeIsFolder })).toBeUndefined();
+    const homeInFolder = path.join(root, 'home-in-folder');
+    await mkdir(path.join(project, 'users', 'me'), { recursive: true });
+    await symlink(path.join(project, 'users'), homeInFolder);
+    expect(resolvePager({ ...base, home: path.join(homeInFolder, 'me') })).toBeUndefined();
+
+    // A home directory behind a harmless link: delta starts at the real place.
+    const homeLink = path.join(root, 'home-link');
+    await symlink(home, homeLink);
+    expect(resolvePager({ ...base, home: homeLink })?.cwd).toBe(home);
+
+    // The folder named through a link: its real node_modules/.bin is still left out.
+    const folderLink = path.join(root, 'folder-link');
+    await symlink(project, folderLink);
+    const viaLink = resolvePager({ ...base, folder: folderLink });
+    expect(viaLink?.command).toBe(path.join(second, 'delta'));
+    expect(viaLink?.env.PATH).toBe(second);
+    expect(resolvePager({ ...base, folder: folderLink, env: { PATH: path.join(folderLink, 'node_modules', '.bin') } })).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === 'win32')('runs the pager in its directory with its environment and ignores Ctrl-C only while it runs', async () => {
+    const command = path.join(root, 'pager.js');
+    await writeFile(
+      command,
+      `#!${process.execPath}\nprocess.stderr.write('note\\n');\nprocess.stdout.write(process.cwd() + '\\n' + process.env.MARK + '\\n');\nprocess.stdin.pipe(process.stdout);\n`,
+    );
+    await chmod(command, 0o755);
+    const collect = () => {
+      const chunks: Buffer[] = [];
+      const stream = new Writable({
+        write(chunk: Buffer, _encoding, done) {
+          chunks.push(chunk);
+          done();
+        },
+      });
+      return { stream, text: () => Buffer.concat(chunks).toString() };
+    };
+    const out = collect();
+    const err = collect();
+    const before = process.listenerCount('SIGINT');
+    const launch = { command, args: [], cwd: home, env: { MARK: 'from-launch' } };
+    const paged = writeThroughPager('review\n', launch, out.stream, err.stream);
+    expect(process.listenerCount('SIGINT')).toBe(before + 1);
+    expect(await paged).toBe(true);
+    expect(process.listenerCount('SIGINT')).toBe(before);
+    // The pager ran where and with what the launch says, not with this process's own.
+    expect(out.text()).toBe(`${home}\nfrom-launch\nreview\n`);
+    // What it wrote to stderr reaches the caller's stream.
+    expect(err.text()).toBe('note\n');
+
+    // A pager that cannot start leaves no handler behind either.
+    expect(await writeThroughPager('review\n', { ...launch, command: path.join(root, 'missing') }, out.stream, err.stream)).toBe(false);
+    expect(process.listenerCount('SIGINT')).toBe(before);
+    // Nor does a home directory that is gone: the caller prints the review itself.
+    expect(await writeThroughPager('review\n', { ...launch, cwd: path.join(root, 'gone') }, out.stream, err.stream)).toBe(false);
+  });
+
+  it('reads the Windows search path, quoted entries and executable name on any host', () => {
+    // The file system is replaced by the executables that exist and where each really is.
+    const existing: Record<string, string> = {
+      'C:\\Program Files\\delta\\delta.exe': 'C:\\Program Files\\delta\\delta.exe',
+      'C:\\Shims\\delta.exe': 'C:\\Repo\\tools\\delta.exe',
+      'D:\\bin\\delta.exe': 'D:\\bin\\delta.exe',
+    };
+    const probe = (candidate: string) => existing[candidate];
+    const searchPath = '.;relative;C:\\Repo\\node_modules\\.bin;C:\\Shims;C:\\Tools;"C:\\Program Files\\delta";D:\\bin';
+    // The folder compares without regard to case, as Windows paths do.
+    const folders = ['c:\\repo'];
+    const trusted = trustedSearchPath({ Path: searchPath }, 'win32', folders);
+    expect(trusted).toEqual(['C:\\Shims', 'C:\\Tools', 'C:\\Program Files\\delta', 'D:\\bin']);
+    // The shim resolves into the folder, so the next one is taken.
+    expect(findDelta(trusted, 'win32', folders, probe)).toBe('C:\\Program Files\\delta\\delta.exe');
+    // `Path` is the name Windows gives the variable; `PATH` is read when it is the only one.
+    expect(trustedSearchPath({ Path: 'D:\\bin', PATH: searchPath }, 'win32', folders)).toEqual(['D:\\bin']);
+    expect(trustedSearchPath({ PATH: 'D:\\bin' }, 'win32', folders)).toEqual(['D:\\bin']);
+    expect(trustedSearchPath({ PATH: '' }, 'win32', folders)).toEqual([]);
+    // Nothing exists at these paths on the real file system: the lookup must not throw.
+    expect(findDelta(['C:\\Tools', 'C:\\Program Files\\delta'], 'win32', [])).toBeUndefined();
+
+    const launch = resolvePager({
+      env: { Path: searchPath, PATH: 'C:\\Repo\\node_modules\\.bin', SystemRoot: 'C:\\Windows' },
+      platform: 'win32',
+      isTTY: true,
+      color: true,
+      json: false,
+      columns: 80,
+      home: 'C:\\Users\\me',
+      folder: 'C:\\Repo',
+      probe,
+    });
+    expect(launch).toEqual({
+      command: 'C:\\Program Files\\delta\\delta.exe',
+      args: ['--navigate', '--line-numbers'],
+      cwd: 'C:\\Users\\me',
+      // One search path, whatever the case of the names it came under.
+      env: { SystemRoot: 'C:\\Windows', Path: 'C:\\Shims;C:\\Tools;C:\\Program Files\\delta;D:\\bin' },
+    });
+    expect(
+      resolvePager({
+        ...launch!,
+        env: {},
+        platform: 'win32',
+        isTTY: true,
+        color: true,
+        json: false,
+        columns: 80,
+        home: 'C:\\Repo\\home',
+        folder: 'c:\\repo',
+        probe,
+      }),
+    ).toBeUndefined();
   });
 });
