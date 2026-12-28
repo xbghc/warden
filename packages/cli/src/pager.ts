@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
@@ -159,12 +159,20 @@ export function writeThroughPager(text: string, pager: PagerLaunch, stdout: Writ
     // The pager needs the terminal itself to size its columns and page; streams that are not the
     // process's own (a test, an embedding host) get its output forwarded instead.
     const ownsTerminal = stdout === process.stdout;
-    const child = spawn(pager.command, pager.args, {
-      cwd: pager.cwd,
-      stdio: ['pipe', ownsTerminal ? 'inherit' : 'pipe', ownsTerminal ? 'inherit' : 'pipe'],
-      env: pager.env,
-      windowsHide: true,
-    });
+    let child: ChildProcess;
+    try {
+      child = spawn(pager.command, pager.args, {
+        cwd: pager.cwd,
+        stdio: ['pipe', ownsTerminal ? 'inherit' : 'pipe', ownsTerminal ? 'inherit' : 'pipe'],
+        env: pager.env,
+        windowsHide: true,
+      });
+    } catch {
+      // Node reports a missing file through the `error` event and throws most other failures
+      // from spawn itself, as macOS does for a file that is not a program.
+      resolve(false);
+      return;
+    }
     // Ctrl-C reaches the whole foreground group. The pager handles it itself; if this process
     // ended on it, the shell would take the terminal back while the pager still draws on it.
     const ignoreInterrupt = () => {};

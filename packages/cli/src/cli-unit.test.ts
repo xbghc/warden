@@ -437,9 +437,11 @@ describe('CLI pager lookup', () => {
     const first = path.join(root, 'first');
     // A directory named like the program is not the program.
     await mkdir(path.join(first, exe), { recursive: true });
-    // Relative and empty entries are never searched, not even one that does lead to the executable.
-    const relative = path.relative(process.cwd(), second);
-    expect(path.isAbsolute(relative)).toBe(false);
+    // Relative and empty entries are never searched, not even one that does lead to the
+    // executable. On Windows the temporary directory may be on another drive than the current
+    // directory, and then no relative path leads to it.
+    const towards = path.relative(process.cwd(), second);
+    const relative = path.isAbsolute(towards) ? 'elsewhere' : towards;
     const folders = [project];
 
     // `npx` and `pnpm exec` put the folder's own node_modules/.bin in PATH as an absolute entry.
@@ -552,6 +554,10 @@ describe('CLI pager lookup', () => {
 
     // A pager that cannot start leaves no handler behind either.
     expect(await writeThroughPager('review\n', { ...launch, command: path.join(root, 'missing') }, out.stream, err.stream)).toBe(false);
+    expect(process.listenerCount('SIGINT')).toBe(before);
+    // Nor one whose failure Node throws from spawn instead of reporting it as an event: a path
+    // that leads through a file here, a file that is not a program on macOS.
+    expect(await writeThroughPager('review\n', { ...launch, command: path.join(command, 'delta') }, out.stream, err.stream)).toBe(false);
     expect(process.listenerCount('SIGINT')).toBe(before);
     // Nor does a home directory that is gone: the caller prints the review itself.
     expect(await writeThroughPager('review\n', { ...launch, cwd: path.join(root, 'gone') }, out.stream, err.stream)).toBe(false);
