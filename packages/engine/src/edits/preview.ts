@@ -50,7 +50,7 @@ export async function previewEdits(root: string, list: EditList, options?: Previ
       continue;
     }
     const { absolute } = await resolveInRoot(root, row.path);
-    const inspection = await inspectDiskEditTarget(absolute);
+    const inspection = await inspectDiskEditTarget(absolute, root);
     files.set(row.path, {
       preview: {
         path: row.path,

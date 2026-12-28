@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { replaceFile } from '../atomic.js';
 import { withFileLock } from '../lock.js';
@@ -146,10 +146,37 @@ export async function resolveInRoot(root: string, input: unknown, allowRoot = fa
   return { absolute, relative: parts.join('/') };
 }
 
-async function readRegularFile(absolute: string): Promise<string | undefined> {
-  const info = await lstat(absolute).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return undefined;
+/**
+ * Windows libuv maps `ERROR_PATH_NOT_FOUND` (including when an ancestor path component is a regular
+ * file rather than a directory) to `ENOENT` instead of `ENOTDIR`. Walk up to the nearest existing
+ * ancestor inside `stopAt` to check whether a non-directory blocks traversal on all platforms.
+ */
+async function hasNonDirectoryAncestor(absolute: string, stopAt?: string): Promise<boolean> {
+  const ceiling = stopAt ? path.resolve(stopAt) : undefined;
+  let current = path.dirname(absolute);
+  while (true) {
+    if (ceiling && current.toLowerCase() === ceiling.toLowerCase()) return false;
+    const linkInfo = await lstat(current).catch(enoentOrNotDir);
+    if (linkInfo) {
+      if (linkInfo.isDirectory()) return false;
+      const targetInfo = linkInfo.isSymbolicLink() ? await stat(current).catch(() => undefined) : undefined;
+      return !targetInfo?.isDirectory();
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+async function readRegularFile(absolute: string, stopAt?: string): Promise<string | undefined> {
+  const info = await lstat(absolute).catch(async (error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOTDIR') throw new EditError('invalid_input', 'A parent path component is not a directory.');
+    if (error.code === 'ENOENT') {
+      if (await hasNonDirectoryAncestor(absolute, stopAt)) {
+        throw new EditError('invalid_input', 'A parent path component is not a directory.');
+      }
+      return undefined;
+    }
     throw error;
   });
   if (!info) return undefined;
@@ -159,15 +186,18 @@ async function readRegularFile(absolute: string): Promise<string | undefined> {
 
 export type DiskTargetInspection = { state: 'missing' } | { state: 'file'; content: string } | { state: 'non_file' } | { state: 'parent_not_dir' };
 
-export async function inspectDiskEditTarget(absolute: string): Promise<DiskTargetInspection> {
+export async function inspectDiskEditTarget(absolute: string, stopAt?: string): Promise<DiskTargetInspection> {
   try {
     const info = await lstat(absolute);
     if (!info.isFile()) return { state: 'non_file' };
     return { state: 'file', content: await readFile(absolute, 'utf8') };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return { state: 'missing' };
     if (code === 'ENOTDIR') return { state: 'parent_not_dir' };
+    if (code === 'ENOENT') {
+      if (await hasNonDirectoryAncestor(absolute, stopAt)) return { state: 'parent_not_dir' };
+      return { state: 'missing' };
+    }
     throw error;
   }
 }
@@ -206,7 +236,7 @@ export async function applyEditList(root: string, list: EditList, options?: { pl
         const saved = await readSavedPlan(options?.planFile);
         inspection = saved === undefined ? { state: 'missing' } : { state: 'file', content: saved };
       } else {
-        inspection = await inspectDiskEditTarget(target.absolute);
+        inspection = await inspectDiskEditTarget(target.absolute, root);
       }
       files.set(row.path, { absolute: target.absolute, isPlan: target.isPlan, inspection });
     }
@@ -405,10 +435,15 @@ export class EditSession {
         if (file.isPlan) {
           exists = (await readSavedPlan(this.options.planFile)) !== undefined;
         } else {
-          const info = await lstat(file.absolute).catch((error: NodeJS.ErrnoException) => {
-            if (error.code === 'ENOENT') return undefined;
+          const info = await lstat(file.absolute).catch(async (error: NodeJS.ErrnoException) => {
             if (error.code === 'ENOTDIR') {
               throw new EditError('invalid_input', `Cannot create ${file.relative}: a parent path component is an existing file.`);
+            }
+            if (error.code === 'ENOENT') {
+              if (await hasNonDirectoryAncestor(file.absolute, this.options.root)) {
+                throw new EditError('invalid_input', `Cannot create ${file.relative}: a parent path component is an existing file.`);
+              }
+              return undefined;
             }
             throw error;
           });
@@ -418,7 +453,7 @@ export class EditSession {
       } else {
         if (typeof args.old_text !== 'string' || typeof args.new_text !== 'string')
           throw new EditError('invalid_input', 'old_text and new_text must be strings.');
-        const original = file.isPlan ? await readSavedPlan(this.options.planFile) : await readRegularFile(file.absolute);
+        const original = file.isPlan ? await readSavedPlan(this.options.planFile) : await readRegularFile(file.absolute, this.options.root);
         await this.replace(addEdit(this.list, original, { path: file.relative, oldText: args.old_text, newText: args.new_text }).list, signal);
       }
       this.options.editActivity?.({ action: 'editing', path: file.relative, count: this.list.records.length });

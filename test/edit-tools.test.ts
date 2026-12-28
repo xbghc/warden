@@ -651,17 +651,24 @@ describe('edit session and stateless applyEditList', () => {
     const readResults = results(m.requests[1]!);
     expect(readResults.every((r) => r.startsWith('failed: Error'))).toBe(true);
 
-    // ENOTDIR parent-is-file and add_file path-prefix clashes are rejected pre-write; directory appearing before apply returns EditFailure.
+    // ENOTDIR parent-is-file and add_file path-prefix clashes are rejected pre-write; directory/file collisions appearing before apply return EditFailure.
     expect((await f.call('add_file', { path: 'src/a.ts/child.ts', content: 'x' })).text).toContain('invalid_input');
+    expect((await f.call('add_edit', { path: 'src/a.ts/child.ts', old_text: 'a', new_text: 'b' })).text).toContain('invalid_input');
     expect((await f.call('add_file', { path: 'fresh/node', content: 'file\n' })).isError).toBe(false);
     expect((await f.call('add_file', { path: 'fresh/node/under.ts', content: 'clash\n' })).text).toContain('invalid_input');
-    expect((await f.call('submit', { summary: 'Add fresh/node' })).isError).toBe(false);
+    expect((await f.call('add_file', { path: 'fresh/sub/leaf.ts', content: 'leaf\n' })).isError).toBe(false);
+    expect((await f.call('submit', { summary: 'Add fresh/node and fresh/sub/leaf.ts' })).isError).toBe(false);
 
-    // Create a directory at fresh/node while the submission is waiting: previewEdits and applyEditList both report EditFailure without throwing.
+    // Create a directory at fresh/node and a regular file at fresh/sub while waiting: previewEdits and applyEditList both report EditFailure without throwing.
     await mkdir(path.join(primary, 'fresh', 'node'), { recursive: true });
+    await writeFile(path.join(primary, 'fresh', 'sub'), 'blocking file\n');
+    const expectedFailures = [
+      { id: 1, reason: 'fresh/node now exists' },
+      { id: 2, reason: 'cannot access fresh/sub/leaf.ts because a parent path is a file' },
+    ];
     const dirCollisionPreview = await previewEdits(primary, f.session.snapshot().list);
-    expect(dirCollisionPreview.failures).toEqual([{ id: 1, reason: 'fresh/node now exists' }]);
+    expect(dirCollisionPreview.failures).toEqual(expectedFailures);
     const dirCollisionApply = await applyEditList(primary, f.session.snapshot().list);
-    expect(dirCollisionApply).toEqual({ ok: false, failures: [{ id: 1, reason: 'fresh/node now exists' }] });
+    expect(dirCollisionApply).toEqual({ ok: false, failures: expectedFailures });
   });
 });
