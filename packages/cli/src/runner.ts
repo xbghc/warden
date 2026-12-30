@@ -8,7 +8,6 @@ import Anthropic from '@anthropic-ai/sdk';
 import {
   AcpReadinessCheck,
   DataDirectoryWatcher,
-  PlanStore,
   RunStore,
   TaskStore,
   WardenError,
@@ -22,7 +21,6 @@ import {
   flushPersistedQueuedComments,
   previewEdits,
   readEditList,
-  readPlanFileContent,
   rejectPersistedCandidate,
   resolveCandidateSelector,
   resolveInRoot,
@@ -30,7 +28,7 @@ import {
   stopPersistedTask,
 } from '@warden/engine';
 import type { CandidatePhase, EditPreview, PersistedCandidateState, PersistedTaskRun, ReviewCommentInput } from '@warden/engine';
-import { findTodos, formatPlanStepPrompt, isPlanPath, normalizePlanStepKey, parsePlanDocument } from '@warden/shared';
+import { findTodos } from '@warden/shared';
 import type { Task, TodoComment } from '@warden/shared';
 import { formatUsage, parseCliArgs, type ParsedCliArgs } from './args.js';
 import { loadCliConfig, resolveAcpProfile, type CliConfig, type LoadCliConfigOptions } from './config.js';
@@ -163,8 +161,7 @@ const openStores = (cwd: string, io: CliIo) => {
   const dir = dataDirectory(cwd, io.env ?? process.env);
   const tasks = new TaskStore(cwd, dir);
   const runs = new RunStore(cwd, dir);
-  const plans = new PlanStore(cwd, dir);
-  return { dir, tasks, runs, plans };
+  return { dir, tasks, runs };
 };
 
 function summarizeRunPhase(task: Task, run: PersistedTaskRun | undefined): { phase: CandidatePhase | 'applied' | 'idle'; label: string; summary?: string } {
@@ -340,7 +337,6 @@ async function dispatchCandidateWorkers(
           token: slot.token,
           tasks: stores.tasks,
           runs: stores.runs,
-          plans: stores.plans,
           resolveProfile: (profileId) => resolveAcpProfile(config, profileId),
           allowedTools: () => config.allowedTools,
           client: io.client ?? (() => new Anthropic()),
@@ -374,7 +370,6 @@ async function dispatchCandidateWorkers(
           token: slot.token,
           tasks: stores.tasks,
           runs: stores.runs,
-          plans: stores.plans,
           resolveProfile: (profileId) => resolveAcpProfile(config, profileId),
           allowedTools: () => config.allowedTools,
           client: io.client ?? (() => new Anthropic()),
@@ -422,7 +417,6 @@ async function runWorkerCommand(
       token,
       tasks: stores.tasks,
       runs: stores.runs,
-      plans: stores.plans,
       resolveProfile: (profileId) => resolveAcpProfile(config, profileId),
       allowedTools: () => config.allowedTools,
       client: io.client ?? (() => new Anthropic()),
@@ -525,7 +519,6 @@ async function runDiffCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
   const [{ tasks, runsById }, current] = await Promise.all([loadTasksWithRuns(stores.tasks, stores.runs), checkedOut(args.cwd)]);
   const task = resolveDefaultTask(tasks, runsById, current.branch, taskIdQuery, 'diff');
   const run = runsById.get(task.id);
-  const planFile = stores.plans.filePath(task.branch);
 
   // On an interactive terminal the review goes through delta when it is installed: side by side,
   // highlighted, with n and N stepping between files and hunks. delta colors the text, so it gets
@@ -565,7 +558,7 @@ async function runDiffCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
       }
       return 0;
     }
-    const preview = await previewEdits(args.cwd, list, { planFile });
+    const preview = await previewEdits(args.cwd, list);
     if (args.json) {
       io.stdout.write(
         `${JSON.stringify(
@@ -597,7 +590,7 @@ async function runDiffCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
       );
       return 0;
     }
-    await printReview((color) => `${formatSubmissionReview(preview, { summary: '' }, { color, branch: task.branch })}\n`);
+    await printReview((color) => `${formatSubmissionReview(preview, { summary: '' }, { color })}\n`);
     return 0;
   }
 
@@ -607,7 +600,7 @@ async function runDiffCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
     const items = await Promise.all(
       candidatesToShow.map(async (cand) => {
         const list = await readEditList(editsFilePath(stores.dir, task.id, run.multi, cand.runId)).catch(() => undefined);
-        const preview = list && list.records.length > 0 ? await previewEdits(args.cwd, list, { planFile }) : { files: [], failures: [] };
+        const preview = list && list.records.length > 0 ? await previewEdits(args.cwd, list) : { files: [], failures: [] };
         return {
           runId: cand.runId,
           label: cand.label,
@@ -636,7 +629,7 @@ async function runDiffCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
     const prefix = run.multi ? `[${cand.runId}: ${cand.label} (${cand.agentLabel})]` : '';
     if (cand.phase === 'review') {
       const list = await readEditList(editsFilePath(stores.dir, task.id, run.multi, cand.runId)).catch(() => undefined);
-      const preview = list && list.records.length > 0 ? await previewEdits(args.cwd, list, { planFile }) : { files: [], failures: [] };
+      const preview = list && list.records.length > 0 ? await previewEdits(args.cwd, list) : { files: [], failures: [] };
       reviews.push({ prefix, summary: cand.submission?.summary ?? '', preview });
     } else if (cand.phase === 'running') {
       const list = await readEditList(editsFilePath(stores.dir, task.id, run.multi, cand.runId)).catch(() => undefined);
@@ -654,12 +647,12 @@ async function runDiffCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
     let text = `Task ${task.id.slice(0, 8)}: ${task.title}${task.branch ? ` [${task.branch}]` : ''}\n`;
     for (const review of reviews) {
       if (review.prefix) text += `\n${review.prefix}\n`;
-      text += `${formatSubmissionOverview(review.preview, { summary: review.summary }, { color, branch: task.branch })}\n`;
+      text += `${formatSubmissionOverview(review.preview, { summary: review.summary }, { color })}\n`;
     }
     if (statuses.length > 0 && reviews.some((review) => review.prefix)) text += '\n';
     text += statuses.join('');
     for (const review of reviews) {
-      const diffs = formatSubmissionDiffs(review.preview, { color, branch: task.branch });
+      const diffs = formatSubmissionDiffs(review.preview, { color });
       if (!diffs) continue;
       text += reviews.length > 1 ? `\n${review.prefix}\n${diffs}\n` : `\n${diffs}\n`;
     }
@@ -702,7 +695,6 @@ async function runAcceptCommand(
     },
     tasks: stores.tasks,
     runs: stores.runs,
-    plans: stores.plans,
   });
 
   if (outcome.applied) {
@@ -842,28 +834,15 @@ async function runCommentCommand(
     const side = cmd.side ?? 'proposed';
     const startLine = cmd.startLine ?? 1;
     const endLine = cmd.endLine ?? startLine;
-    const planFile = stores.plans.filePath(task.branch);
-    let relativePath: string;
+    const resolved = await resolveInRoot(args.cwd, cmd.file);
+    const relativePath = resolved.relative;
     let sourceText = '';
-    if (isPlanPath(cmd.file)) {
-      relativePath = 'warden:plan.md';
-      if (side === 'proposed') {
-        const list = await readEditList(editsFilePath(stores.dir, task.id, run.multi, targetCand.runId)).catch(() => undefined);
-        const preview = list ? await previewEdits(args.cwd, list, { planFile }).catch(() => undefined) : undefined;
-        sourceText = preview?.files.find((f) => isPlanPath(f.path))?.proposed ?? '';
-      } else {
-        sourceText = (await readPlanFileContent(planFile).catch(() => undefined)) ?? '';
-      }
+    if (side === 'proposed') {
+      const list = await readEditList(editsFilePath(stores.dir, task.id, run.multi, targetCand.runId)).catch(() => undefined);
+      const preview = list ? await previewEdits(args.cwd, list).catch(() => undefined) : undefined;
+      sourceText = preview?.files.find((f) => f.path === relativePath)?.proposed ?? '';
     } else {
-      const resolved = await resolveInRoot(args.cwd, cmd.file);
-      relativePath = resolved.relative;
-      if (side === 'proposed') {
-        const list = await readEditList(editsFilePath(stores.dir, task.id, run.multi, targetCand.runId)).catch(() => undefined);
-        const preview = list ? await previewEdits(args.cwd, list, { planFile }).catch(() => undefined) : undefined;
-        sourceText = preview?.files.find((f) => f.path === relativePath)?.proposed ?? '';
-      } else {
-        sourceText = await readFile(resolved.absolute, 'utf8').catch(() => '');
-      }
+      sourceText = await readFile(resolved.absolute, 'utf8').catch(() => '');
     }
     commentPayload = {
       id: randomUUID(),
@@ -937,11 +916,10 @@ async function runCommentCommand(
           )}\n`,
         );
       } else {
-        const planFile = stores.plans.filePath(task.branch);
         const list = await readEditList(editsFilePath(stores.dir, task.id, run.multi, outcome.runId)).catch(() => undefined);
-        const preview = list ? await previewEdits(args.cwd, list, { planFile }) : { files: [], failures: [] };
+        const preview = list ? await previewEdits(args.cwd, list) : { files: [], failures: [] };
         io.stdout.write(
-          `Task ${task.id.slice(0, 8)}: ${(await stores.tasks.task(task.id)).title}\n${formatSubmissionReview(preview, settled.submission, { color: args.color, branch: task.branch })}\n`,
+          `Task ${task.id.slice(0, 8)}: ${(await stores.tasks.task(task.id)).title}\n${formatSubmissionReview(preview, settled.submission, { color: args.color })}\n`,
         );
       }
       return 0;
@@ -985,11 +963,10 @@ async function runCommentCommand(
         )}\n`,
       );
     } else {
-      const planFile = stores.plans.filePath(task.branch);
       const list = await readEditList(editsFilePath(stores.dir, task.id, run.multi, outcome.runId)).catch(() => undefined);
-      const preview = list ? await previewEdits(args.cwd, list, { planFile }) : { files: [], failures: [] };
+      const preview = list ? await previewEdits(args.cwd, list) : { files: [], failures: [] };
       io.stdout.write(
-        `Task ${task.id.slice(0, 8)}: ${(await stores.tasks.task(task.id)).title}\n${formatSubmissionReview(preview, turnResult.submission, { color: args.color, branch: task.branch })}\n`,
+        `Task ${task.id.slice(0, 8)}: ${(await stores.tasks.task(task.id)).title}\n${formatSubmissionReview(preview, turnResult.submission, { color: args.color })}\n`,
       );
     }
     return 0;
@@ -1153,7 +1130,7 @@ async function startStatelessTask(
   prompt: string,
   explicitTitle: string | undefined,
   io: CliIo,
-  options: { kind?: 'task' | 'plan'; stepKey?: string; initialTitle?: string } = {},
+  options: { initialTitle?: string } = {},
 ): Promise<number> {
   await ensureFolder(args.cwd);
   const config = await loadCliConfig(configOpts);
@@ -1255,8 +1232,6 @@ async function startStatelessTask(
     schemaVersion: 1,
     taskId: task.id,
     prompt,
-    kind: options.kind ?? 'task',
-    ...(options.stepKey ? { stepKey: options.stepKey } : {}),
     multi: args.multi,
     ...(explicitTitle !== undefined ? { named: true, userRenamed: true } : {}),
     candidates,
@@ -1288,7 +1263,6 @@ async function startStatelessTask(
   }
 
   const latestTask = (await stores.tasks.task(task.id).catch(() => undefined)) ?? task;
-  const planFile = stores.plans.filePath(latestTask.branch);
   const allOutcomes = dispatched.map((outcome, index) => ({ outcome, cand: candidates[index]! }));
   const readyOutcomes = allOutcomes.filter(
     (entry): entry is { outcome: Extract<(typeof dispatched)[number], { outcome: 'review' }>; cand: PersistedCandidateState } =>
@@ -1333,8 +1307,8 @@ async function startStatelessTask(
           io.stdout.write(`\n[${entry.cand.runId}: ${entry.cand.label} (${entry.cand.agentLabel})]\n`);
         }
         const list = await readEditList(editsFilePath(stores.dir, latestTask.id, args.multi, entry.cand.runId)).catch(() => undefined);
-        const preview = list ? await previewEdits(args.cwd, list, { planFile }) : { files: [], failures: [] };
-        io.stdout.write(`${formatSubmissionReview(preview, entry.outcome.submission, { color: args.color, branch: latestTask.branch })}\n`);
+        const preview = list ? await previewEdits(args.cwd, list) : { files: [], failures: [] };
+        io.stdout.write(`${formatSubmissionReview(preview, entry.outcome.submission, { color: args.color })}\n`);
       }
       if (args.multi) {
         for (const entry of allOutcomes) {
@@ -1425,82 +1399,6 @@ async function runTodoCommand(
   return startStatelessTask(args, configOpts, prompt, explicitTitle, io, { initialTitle: fallbackTitle });
 }
 
-async function runPlanCommand(
-  args: ParsedCliArgs,
-  configOpts: LoadCliConfigOptions,
-  cmd: Extract<ParsedCliArgs['command'], { kind: 'plan' }>,
-  io: CliIo,
-): Promise<number> {
-  await ensureFolder(args.cwd);
-  const stores = openStores(args.cwd, io);
-  const current = await checkedOut(args.cwd);
-
-  if (cmd.clear) {
-    await stores.plans.clear(current.branch);
-    if (args.json) {
-      io.stdout.write(`${JSON.stringify({ cleared: true, branch: current.branch }, null, 2)}\n`);
-    } else {
-      io.stdout.write(`Cleared ${current.branch ? `Plan (${current.branch})` : 'Plan'}.\n`);
-    }
-    return 0;
-  }
-
-  if (cmd.step !== undefined) {
-    const markdown = await stores.plans.read(current.branch);
-    if (!markdown) {
-      throw new Error(`No saved plan exists for ${current.branch ? `branch "${current.branch}"` : 'this folder'}. Create one with: warden plan "<goal>"`);
-    }
-    const parsed = parsePlanDocument(markdown);
-    const allSteps = parsed.sections.flatMap((section) => section.steps);
-    if (allSteps.length === 0) {
-      throw new Error('The current branch plan contains no "- [ ] <step>" checklist items.');
-    }
-    if (cmd.step < 1 || cmd.step > allSteps.length) {
-      throw new Error(`Plan has ${allSteps.length} steps; step #${cmd.step} does not exist.`);
-    }
-    const chosen = allSteps[cmd.step - 1]!;
-    const stepPrompt = formatPlanStepPrompt(chosen.text);
-    const fallbackTitle = deriveTitle(chosen.text);
-    return startStatelessTask(args, configOpts, stepPrompt, cmd.title, io, {
-      kind: 'task',
-      stepKey: normalizePlanStepKey(chosen.text),
-      initialTitle: fallbackTitle,
-    });
-  }
-
-  if (cmd.prompt) {
-    return startStatelessTask(args, configOpts, cmd.prompt, cmd.title, io, { kind: 'plan' });
-  }
-
-  const markdown = await stores.plans.read(current.branch);
-  const planFile = stores.plans.filePath(current.branch);
-  if (args.json) {
-    const parsed = markdown ? parsePlanDocument(markdown) : undefined;
-    io.stdout.write(
-      `${JSON.stringify(
-        {
-          folder: args.cwd,
-          branch: current.branch,
-          filePath: planFile,
-          planFile,
-          exists: Boolean(markdown),
-          markdown: markdown ?? null,
-          ...(parsed ? { parsed, plan: parsed } : {}),
-        },
-        null,
-        2,
-      )}\n`,
-    );
-    return 0;
-  }
-  if (!markdown) {
-    io.stdout.write(`No plan saved for ${args.cwd}${current.branch ? ` (branch: ${current.branch})` : ''}.\nCreate one with: warden plan "<goal>"\n`);
-    return 0;
-  }
-  io.stdout.write(`${markdown.endsWith('\n') ? markdown : `${markdown}\n`}`);
-  return 0;
-}
-
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
   const defaultColor = Boolean(io.isTTY) && !(io.env ?? process.env).NO_COLOR;
   let parsed: ParsedCliArgs;
@@ -1552,8 +1450,6 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         return await runTodosCommand(parsed, parsed.command.subpath, io);
       case 'todo':
         return await runTodoCommand(parsed, configOpts, parsed.command.target, parsed.command.title, io);
-      case 'plan':
-        return await runPlanCommand(parsed, configOpts, parsed.command, io);
       case 'run':
         return await startStatelessTask(parsed, configOpts, parsed.command.prompt, parsed.command.title, io);
     }

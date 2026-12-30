@@ -16,7 +16,6 @@ import {
   stopPersistedTask,
 } from './coordinator.js';
 import { fileEditStore } from './edits/session.js';
-import { PlanStore } from './plan-store.js';
 import { RunStore, editsFilePath, type PersistedCandidateState } from './runs.js';
 import { TaskStore } from './tasks.js';
 
@@ -40,8 +39,7 @@ afterEach(async () => {
 function openStores() {
   const tasks = new TaskStore(folder, dataDir);
   const runs = new RunStore(folder, dataDir);
-  const plans = new PlanStore(folder, dataDir);
-  return { tasks, runs, plans };
+  return { tasks, runs };
 }
 
 function fixtureProfile(): AcpProfile {
@@ -72,14 +70,13 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
     }
 
     // Start an in-process held turn and stop it externally via stopPersistedTask without aborting callerSignal.
-    const { tasks, runs, plans } = openStores();
+    const { tasks, runs } = openStores();
     const task = await tasks.create({ title: 'Hold task', agent: { kind: 'acp' }, branch: 'main' });
     const nowIso = new Date().toISOString();
     await runs.create({
       schemaVersion: 1,
       taskId: task.id,
       prompt: 'Hold task',
-      kind: 'task',
       multi: false,
       candidates: [
         {
@@ -104,7 +101,6 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
       token: 'tok-hold',
       tasks,
       runs,
-      plans,
       resolveProfile: () => profile,
       allowedTools: () => ['*'],
       client: () => ({}) as Anthropic,
@@ -134,14 +130,13 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
   });
 
   it('prevents double-apply corruption on concurrent same-task accepts and serializes cross-task accepts under apply.lock', async () => {
-    const { tasks, runs, plans } = openStores();
+    const { tasks, runs } = openStores();
     const task = await tasks.create({ title: 'Additive edit', agent: { kind: 'acp' }, branch: 'main' });
     const nowIso = new Date().toISOString();
     await runs.create({
       schemaVersion: 1,
       taskId: task.id,
       prompt: 'Add second export',
-      kind: 'task',
       multi: false,
       candidates: [
         {
@@ -172,8 +167,8 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
     });
 
     const results = await Promise.allSettled([
-      acceptPersistedCandidate({ folder, taskId: task.id, tasks, runs, plans }),
-      acceptPersistedCandidate({ folder, taskId: task.id, tasks, runs, plans }),
+      acceptPersistedCandidate({ folder, taskId: task.id, tasks, runs }),
+      acceptPersistedCandidate({ folder, taskId: task.id, tasks, runs }),
     ]);
     const fulfilled = results.filter((r) => r.status === 'fulfilled');
     const rejected = results.filter((r) => r.status === 'rejected');
@@ -195,7 +190,6 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
         schemaVersion: 1,
         taskId: t.id,
         prompt: `Set ${val}`,
-        kind: 'task',
         multi: false,
         candidates: [
           {
@@ -218,8 +212,8 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
     }
 
     const [outA, outB] = await Promise.all([
-      acceptPersistedCandidate({ folder, taskId: tA.id, tasks, runs, plans }),
-      acceptPersistedCandidate({ folder, taskId: tB.id, tasks, runs, plans }),
+      acceptPersistedCandidate({ folder, taskId: tA.id, tasks, runs }),
+      acceptPersistedCandidate({ folder, taskId: tB.id, tasks, runs }),
     ]);
     expect(outA.applied !== outB.applied).toBe(true);
     const winningVal = outA.applied ? '10' : '20';
@@ -227,7 +221,7 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
   });
 
   it('preserves valid ACP submissions when the agent exits non-zero after submit and promotes crashed post-submit workers', async () => {
-    const { tasks, runs, plans } = openStores();
+    const { tasks, runs } = openStores();
     await writeFile(path.join(folder, 'README.md'), 'Baseline\n');
     const task = await tasks.create({ title: 'Post-submit exit', agent: { kind: 'acp' }, branch: 'main' });
     const nowIso = new Date().toISOString();
@@ -235,7 +229,6 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
       schemaVersion: 1,
       taskId: task.id,
       prompt: 'Submit then crash',
-      kind: 'task',
       multi: false,
       candidates: [
         {
@@ -260,7 +253,6 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
       token: 'tok-crash',
       tasks,
       runs,
-      plans,
       resolveProfile: () => profile,
       allowedTools: () => ['*'],
       client: () => ({}) as Anthropic,
@@ -284,7 +276,6 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
       schemaVersion: 1,
       taskId: 'post-submit-host-crash',
       prompt: 'Refactor',
-      kind: 'task',
       multi: false,
       candidates: [
         {
@@ -308,7 +299,7 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
   });
 
   it('distinguishes shutdown aborts (failed) from user stops (stopped), guards off-branch revisions, and cleans Multi-Run artifacts', async () => {
-    const { tasks, runs, plans } = openStores();
+    const { tasks, runs } = openStores();
     const profile = fixtureProfile();
 
     // 1. Shutdown abort marks interrupted turn as failed rather than stopped.
@@ -318,7 +309,6 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
       schemaVersion: 1,
       taskId: tShutdown.id,
       prompt: 'Hold task',
-      kind: 'task',
       multi: false,
       candidates: [
         {
@@ -341,7 +331,6 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
       token: 'tok-shutdown',
       tasks,
       runs,
-      plans,
       resolveProfile: () => profile,
       allowedTools: () => ['*'],
       client: () => ({}) as Anthropic,
@@ -359,7 +348,6 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
       schemaVersion: 1,
       taskId: tBranch.id,
       prompt: 'Edit app',
-      kind: 'task',
       multi: false,
       candidates: [
         {
@@ -415,7 +403,6 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
       schemaVersion: 1,
       taskId: tMulti.id,
       prompt: 'Hold task',
-      kind: 'task',
       multi: true,
       candidates: [
         {
@@ -462,13 +449,12 @@ describe('stateless coordinator security, concurrency and lifecycle', () => {
       token: 'tok-m2',
       tasks,
       runs,
-      plans,
       resolveProfile: () => profile,
       allowedTools: () => ['*'],
       client: () => ({}) as Anthropic,
     });
     await new Promise((r) => setTimeout(r, 120));
-    const accepted = await acceptPersistedCandidate({ folder, taskId: tMulti.id, runSelector: 'Fast', tasks, runs, plans });
+    const accepted = await acceptPersistedCandidate({ folder, taskId: tMulti.id, runSelector: 'Fast', tasks, runs });
     expect(accepted.applied).toBe(true);
     await sibTurn;
     const leftoverEdits = (await readdir(path.join(dataDir, 'edits')).catch(() => [])).filter((f) => f.startsWith(tMulti.id));

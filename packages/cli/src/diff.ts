@@ -1,10 +1,8 @@
 import type { EditPreview, EditSubmission } from '@warden/engine';
-import { formatPlanLabel, isPlanPath } from '@warden/shared';
 
 export interface DiffFormatOptions {
   color?: boolean;
   contextLines?: number;
-  branch?: string | null;
 }
 
 type DiffOp = { type: 'equal' | 'delete' | 'insert'; line: string; oldLine: number; newLine: number };
@@ -242,8 +240,6 @@ export function formatUnifiedDiff(filePath: string, original: string | undefined
   return out.join('\n');
 }
 
-const labelOf = (filePath: string, branch: string | null | undefined) => (isPlanPath(filePath) ? formatPlanLabel(branch ?? null) : filePath);
-
 /**
  * What a submission is, before any diff: the status line, the agent's summary, edits that cannot
  * be applied and the list of files. With one file the diff's own header already names it, so the
@@ -274,7 +270,7 @@ export function formatSubmissionOverview(
       const status = file.original === undefined ? 'A' : 'M';
       // No indent: after a hunk header, which an agent's summary may quote, a diff renderer takes
       // a line that starts with a space for a line of that hunk.
-      let line = `${paint(color, status === 'A' ? '32' : '33', status)} ${labelOf(file.path, options.branch)}`;
+      let line = `${paint(color, status === 'A' ? '32' : '33', status)} ${file.path}`;
       if (file.proposed !== undefined) {
         const { added, removed } = countChangedLines(file.original, file.proposed);
         if (added > 0) line += ` ${paint(color, '32', `+${added}`)}`;
@@ -296,7 +292,6 @@ export function formatSubmissionOverview(
 export function formatSubmissionDiffs(preview: EditPreview, options: DiffFormatOptions = {}): string {
   const out: string[] = [];
   for (const file of preview.files) {
-    // The plan keeps its virtual path here; its label ("Plan (main)") is not a path.
     if (file.proposed !== undefined) out.push(formatUnifiedDiff(file.path, file.original, file.proposed, options));
   }
   return out.join('\n\n');

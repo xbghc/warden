@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import Anthropic from '@anthropic-ai/sdk';
-import { EditAgent, EditSession, PlanStore, applyEditList, buildRevisionPrompt, checkedOut, fileEditStore } from '@warden/engine';
+import { EditAgent, EditSession, applyEditList, buildRevisionPrompt, fileEditStore } from '@warden/engine';
 import type { EditSubmission } from '@warden/engine';
 
 const [folder, model = 'claude-haiku-5-5'] = process.argv.slice(2);
@@ -19,7 +19,6 @@ const root = path.resolve(folder);
 const cacheBase = path.join(os.homedir(), '.cache', 'warden');
 const folderKey = createHash('sha256').update(root).digest('hex').slice(0, 16);
 const editsFile = path.join(cacheBase, 'edits', `${folderKey}.json`);
-const plans = new PlanStore(root, path.join(cacheBase, 'data', folderKey));
 const terminal = createInterface({ input: process.stdin, output: process.stdout });
 const indent = (text: string, mark: string) =>
   text
@@ -38,12 +37,9 @@ let nextPrompt = initialPrompt;
 let previousSummary: string | undefined;
 
 for (;;) {
-  const { branch } = await checkedOut(root);
-  const planFile = plans.filePath(branch);
   let latestSubmission: EditSubmission | undefined;
   const session = new EditSession({
     root,
-    planFile,
     store: fileEditStore(editsFile),
     submitted(submission) {
       latestSubmission = submission;
@@ -93,7 +89,7 @@ for (;;) {
   }
   if (answer.toLowerCase() === 'y') {
     const list = session.snapshot().list;
-    const outcome = await applyEditList(root, list, { planFile });
+    const outcome = await applyEditList(root, list);
     if (outcome.ok) {
       await rm(editsFile, { force: true }).catch(() => undefined);
       console.log(`\nApplied (${outcome.written.length} file(s) written).`);

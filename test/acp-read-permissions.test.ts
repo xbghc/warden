@@ -27,16 +27,18 @@ describe('ACP deterministic tool permissions', () => {
       { kind: 'other' as const, name: 'warden/remove_edit' },
       { kind: 'other' as const, name: 'warden:submit' },
       { kind: 'other' as const, name: 'mcp__warden__set_title' },
-      { kind: 'read' as const, name: 'mcp__warden__read_plan' },
       { kind: 'edit' as const, title: 'warden: add_edit' },
       { kind: 'other' as const, title: 'warden: set_title' },
-      { kind: 'other' as const, title: 'warden: read_plan' },
     ]) {
       expect(decidePermission(request(toolCall), [])).toEqual({
         decision: 'own_tool',
         outcome: { outcome: 'selected', optionId: 'allow' },
       });
     }
+    expect(decidePermission(request({ kind: 'read', name: 'mcp__warden__read_plan' }), [])).toEqual({
+      decision: 'declined',
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
   });
 
   it('never treats execute or diff/terminal requests as Warden edit tools', () => {
@@ -44,7 +46,7 @@ describe('ACP deterministic tool permissions', () => {
       decision: 'declined_mutation',
       outcome: { outcome: 'selected', optionId: 'reject' },
     });
-    expect(decidePermission(request({ kind: 'execute', name: 'read_plan' }), ['*'])).toEqual({
+    expect(decidePermission(request({ kind: 'execute', name: 'set_title' }), ['*'])).toEqual({
       decision: 'declined_mutation',
       outcome: { outcome: 'selected', optionId: 'reject' },
     });
@@ -142,7 +144,7 @@ describe('ACP deterministic tool permissions', () => {
     // Native mutating calls whose titles or filenames merely contain a Warden tool word are never treated as own_tool.
     for (const spoof of [
       { kind: 'delete' as const, title: 'Delete src/submit.ts' },
-      { kind: 'move' as const, title: 'Move read_plan.md to docs/' },
+      { kind: 'move' as const, title: 'Move set_title.md to docs/' },
       { kind: 'edit' as const, title: 'Edit packages/add_edit.ts' },
     ]) {
       expect(decidePermission(request(spoof), ['*'])).toEqual({

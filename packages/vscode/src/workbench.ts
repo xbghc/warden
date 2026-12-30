@@ -8,7 +8,6 @@ import Anthropic from '@anthropic-ai/sdk';
 import {
   DataDirectoryWatcher,
   PerformanceLog,
-  PlanStore,
   ReviewFileWatcher,
   RunStore,
   TaskStore,
@@ -21,21 +20,10 @@ import {
   previewEditsSettled,
   previewSignature,
   readEditList,
-  readPlanFileContent,
   resolveMultiRunLabels,
 } from '@warden/engine';
 import type { EditPreview, MultiRunSlot, PerformanceSpan, PersistedTaskRun } from '@warden/engine';
-import {
-  DiagnosticLog,
-  deriveTaskTitle,
-  findNewlyCheckedPlanSteps,
-  findTodos,
-  formatPlanLabel,
-  formatPlanStepPrompt,
-  formatTodoPrompt,
-  isPlanPath,
-  normalizePlanStepKey,
-} from '@warden/shared';
+import { DiagnosticLog, deriveTaskTitle, findTodos, formatTodoPrompt } from '@warden/shared';
 import type { Task } from '@warden/shared';
 import { AcpConversations } from './acp/conversations.js';
 import type { CandidateRunSnapshot, TaskCandidateSpec } from './acp/conversations.js';
@@ -67,11 +55,6 @@ function normalizeFsPath(filePath: string): string {
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-function isPathInsideDirectory(directory: string, target: string): boolean {
-  const rel = path.relative(normalizeFsPath(directory), normalizeFsPath(target));
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
 /**
  * The workbench: an ordered task list for the open folder, stateless persisted submissions shared
  * with the CLI and Neovim, and the user's decision on each submitted edit list. It never edits
@@ -94,16 +77,10 @@ export class Workbench {
   private readonly errors = new Map<string, WorkbenchError>();
   private readonly contexts = new Map<string, unknown>();
   private multiRunPreference: boolean;
-  private viewFace: 'tasks' | 'plan';
   private inputHistory: string[];
-  private planInputHistory: string[];
-  private readonly planTaskIds = new Set<string>();
-  private readonly stepTaskKeys = new Map<string, string>();
   private store?: TaskStore;
   private runs?: RunStore;
-  private plans?: PlanStore;
   private dataWatcher?: DataDirectoryWatcher;
-  private planMarkdown?: string;
   private tasks: Task[] = [];
   private persistedRuns = new Map<string, PersistedTaskRun>();
   private readonly observedSubmissions = new Map<string, string>();
@@ -140,9 +117,7 @@ export class Workbench {
     this.extensionUri = context.extensionUri;
     this.workspaceState = context.workspaceState;
     this.multiRunPreference = context.workspaceState.get<boolean>('warden.multiRunEnabled', false);
-    this.viewFace = context.workspaceState.get<string>('warden.viewFace') === 'plan' ? 'plan' : 'tasks';
     this.inputHistory = sanitizeInputHistory(context.workspaceState.get<unknown>('warden.inputHistory'));
-    this.planInputHistory = sanitizeInputHistory(context.workspaceState.get<unknown>('warden.planInputHistory'));
     this.documents = new Documents(context);
     void this.documents.prune().catch((error) => this.log.write('warn', 'review.snapshots.prune.failed', { diagnostic: acpErrorDiagnostic(error) }));
     this.conversations = new AcpConversations(
@@ -208,9 +183,6 @@ export class Workbench {
       vscode.workspace.onDidSaveTextDocument((doc) => {
         if (doc.uri.scheme === 'file') {
           this.reviewWatcher.poke();
-          if (this.plans && isPathInsideDirectory(this.plans.plansDirectory, doc.uri.fsPath)) {
-            void this.refresh();
-          }
         }
       }),
       vscode.workspace.onDidCreateFiles(() => this.reviewWatcher.poke()),
@@ -243,11 +215,6 @@ export class Workbench {
       showOutput: () => this.output.show(true),
       configureAgents: () => this.configureAgents(),
       toggleMultiRun: () => this.toggleMultiRun(),
-      togglePlanView: () => this.setViewFace(this.viewFace === 'plan' ? 'tasks' : 'plan'),
-      showPlanView: () => this.setViewFace('plan'),
-      showTasksView: () => this.setViewFace('tasks'),
-      openPlan: () => this.openPlanInEditor(),
-      clearPlan: () => this.clearCurrentPlan(),
       checkAgent: () => (this.conversations.configuration().status === 'configured' ? this.agentSetup.check() : this.configureAgents()),
       cancelAgentCheck: () => this.agentSetup.disconnect(),
     };
@@ -308,10 +275,6 @@ export class Workbench {
     if (!this.store) throw new Error('Open a folder first.');
     return this.store;
   }
-  private requirePlans() {
-    if (!this.plans) throw new Error('Open a folder first.');
-    return this.plans;
-  }
 
   private isAgentSetupRequired(state: WorkbenchState): boolean {
     return state.channel === 'acp' && !state.loading && !state.ready && (state.agentConfiguration.status !== 'configured' || !this.agentSetup.connecting);
@@ -351,16 +314,9 @@ export class Workbench {
     const progress: Record<string, { activeAction?: 'inspecting' | 'editing'; activeFile?: string; editCount: number }> = {};
     const queuedComments: Record<string, number> = {};
     const candidates: Record<string, CandidateRunSnapshot[]> = {};
-    const planTasksSet = new Set<string>(this.planTaskIds);
-    const stepTasks: Record<string, string> = {};
-    for (const [taskId, stepKey] of this.stepTaskKeys) stepTasks[taskId] = stepKey;
 
     for (const task of this.tasks) {
       if (!folder) continue;
-      const persisted = this.persistedRuns.get(task.id);
-      if (persisted?.kind === 'plan') planTasksSet.add(task.id);
-      if (persisted?.stepKey && !stepTasks[task.id]) stepTasks[task.id] = persisted.stepKey;
-
       if (this.conversations.isRunning(folder, task.id)) running.push(task.id);
       if (this.conversations.isNaming(folder, task.id)) naming.push(task.id);
       const label = this.conversations.activity(folder, task.id);
@@ -386,14 +342,9 @@ export class Workbench {
       agentConfiguration: this.conversations.configuration(),
       agentReadiness: this.agentSetup.readiness.snapshot(),
       ready: this.ready,
-      face: this.viewFace,
-      ...(this.planMarkdown ? { planMarkdown: this.planMarkdown } : {}),
       multiRunEnabled,
       multiRunCount,
       ...(this.inputHistory.length > 0 ? { inputHistory: [...this.inputHistory] } : {}),
-      ...(this.planInputHistory.length > 0 ? { planInputHistory: [...this.planInputHistory] } : {}),
-      ...(planTasksSet.size > 0 ? { planTasks: [...planTasksSet] } : {}),
-      ...(Object.keys(stepTasks).length > 0 ? { stepTasks } : {}),
       reviewing,
       running,
       ...(naming.length > 0 ? { naming } : {}),
@@ -419,7 +370,6 @@ export class Workbench {
     this.publish('warden.agentReadiness', state.agentReadiness.status);
     this.publish('warden.agentReady', state.ready);
     this.publish('warden.loading', state.loading);
-    this.publish('warden.viewFace', this.viewFace);
     // A connection in progress needs nothing from the user; setup is offered only once it does.
     this.publish('warden.agentSetupRequired', this.isAgentSetupRequired(state));
     if (state.reviewing.length) {
@@ -479,7 +429,7 @@ export class Workbench {
             const folder = this.store.folder;
             const prevOpenIds = new Set(this.tasks.filter((t) => t.status === 'open').map((t) => t.id));
             this.observe(await checkedOut(folder));
-            const [loaded, planMarkdown] = await Promise.all([this.store.load(), this.plans?.read(this.branch)]);
+            const loaded = await this.store.load();
             const nextRuns = new Map<string, PersistedTaskRun>();
             const diskProgress = new Map<string, { editCount: number; lastPath?: string }>();
 
@@ -509,7 +459,6 @@ export class Workbench {
 
             this.tasks = loaded.tasks;
             this.persistedRuns = nextRuns;
-            this.planMarkdown = planMarkdown;
             this.conversations.syncPersistedState(folder, loaded.tasks, nextRuns, diskProgress);
 
             const currentOpenIds = new Set(loaded.tasks.filter((t) => t.status === 'open').map((t) => t.id));
@@ -618,7 +567,6 @@ export class Workbench {
     if (folder) {
       this.store = new TaskStore(folder, undefined, this.log);
       this.runs = new RunStore(folder, this.store.directory, this.log);
-      this.plans = new PlanStore(folder, this.store.directory, this.log);
       this.dataWatcher = new DataDirectoryWatcher(this.store.directory, () => void this.refresh());
       await this.dataWatcher.start();
     }
@@ -651,7 +599,7 @@ export class Workbench {
       return;
     }
     if (!this.ready) {
-      if (action.type === 'create-task' || action.type === 'create-plan-task') {
+      if (action.type === 'create-task') {
         this.sidebar.post({ type: 'task-create-failed', requestId: action.requestId });
       }
       await this.run('agent', () => this.configureAgents());
@@ -664,20 +612,6 @@ export class Workbench {
         this.sidebar.post({ type: created ? 'task-created' : 'task-create-failed', requestId: action.requestId });
         return;
       }
-      case 'create-plan-task': {
-        const created = await this.run('tasks', () => this.startTaskFromPrompt(action.prompt, { isPlanTask: true }));
-        this.sidebar.post({ type: created ? 'task-created' : 'task-create-failed', requestId: action.requestId });
-        return;
-      }
-      case 'start-plan-step':
-        await this.run('tasks', () => this.startPlanStep(action.stepText));
-        return;
-      case 'open-plan-editor':
-        await this.run('tasks', () => this.openPlanInEditor());
-        return;
-      case 'clear-plan':
-        await this.run('tasks', () => this.clearCurrentPlan());
-        return;
       case 'stop-task':
         await this.run(taskScope(action.taskId, action.runId), () => this.stopTask(action.taskId, action.runId));
         return;
@@ -812,45 +746,7 @@ export class Workbench {
     });
   }
 
-  private async setViewFace(next: 'tasks' | 'plan') {
-    if (this.viewFace === next) return;
-    this.viewFace = next;
-    await this.workspaceState.update('warden.viewFace', next);
-    this.log.write('info', 'workbench.face.switched', { face: next });
-    this.render();
-  }
-
-  private async openPlanInEditor() {
-    const plans = this.requirePlans();
-    const { branch } = await checkedOut(plans.folder);
-    const file = await plans.ensureFile(branch);
-    await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: false });
-  }
-
-  private async clearCurrentPlan() {
-    const plans = this.requirePlans();
-    const { branch } = await checkedOut(plans.folder);
-    const existing = await plans.read(branch);
-    if (!existing) return;
-    const label = branch ? `branch “${branch}”` : 'this folder';
-    if (!(await this.confirm(`Clear plan on ${label}?`, 'The saved branch planning document is removed. Your project files are not changed.', 'Clear Plan'))) {
-      return;
-    }
-    await plans.clear(branch);
-    await this.refresh();
-  }
-
-  private async startPlanStep(stepText: string) {
-    const cleaned = stepText.trim();
-    if (!cleaned) return;
-    const prompt = formatPlanStepPrompt(cleaned);
-    await this.startTaskFromPrompt(prompt, { stepKey: normalizePlanStepKey(cleaned), recordHistory: false });
-  }
-
-  private async startTaskFromPrompt(
-    rawPrompt: string,
-    options?: { isPlanTask?: boolean; stepKey?: string; recordHistory?: boolean },
-  ): Promise<Task | undefined> {
+  private async startTaskFromPrompt(rawPrompt: string): Promise<Task | undefined> {
     const prompt = rawPrompt.trim();
     if (!prompt) return undefined;
     const store = this.requireStore();
@@ -867,23 +763,9 @@ export class Workbench {
       agent,
       branch: (await checkedOut(store.folder)).branch,
     });
-    if (options?.isPlanTask) {
-      this.planTaskIds.add(task.id);
-      if (options.recordHistory !== false) {
-        this.planInputHistory = appendInputHistory(this.planInputHistory, prompt);
-        void this.workspaceState.update('warden.planInputHistory', this.planInputHistory);
-      }
-    } else if (options?.recordHistory !== false) {
-      this.inputHistory = appendInputHistory(this.inputHistory, prompt);
-      void this.workspaceState.update('warden.inputHistory', this.inputHistory);
-    }
-    if (options?.stepKey) {
-      this.stepTaskKeys.set(task.id, options.stepKey);
-    }
-    await this.conversations.start(store.folder, task.id, prompt, specs, {
-      isPlanTask: options?.isPlanTask,
-      stepKey: options?.stepKey,
-    });
+    this.inputHistory = appendInputHistory(this.inputHistory, prompt);
+    void this.workspaceState.update('warden.inputHistory', this.inputHistory);
+    await this.conversations.start(store.folder, task.id, prompt, specs);
     await this.refresh();
     return task;
   }
@@ -917,7 +799,6 @@ export class Workbench {
       dirty: document.isDirty,
     });
     this.log.write('info', 'todo.composer.prefilled', { path: relative, line: todo.line + 1, unsaved: document.isDirty });
-    if (this.viewFace !== 'tasks') await this.setViewFace('tasks');
     await this.sidebar.prefillComposer(prompt);
   }
 
@@ -955,8 +836,6 @@ export class Workbench {
       await store.remove(taskId).catch((error) => {
         if (!(error instanceof WardenError && error.code === 'task_not_found')) throw error;
       });
-      this.planTaskIds.delete(taskId);
-      this.stepTaskKeys.delete(taskId);
       this.clearTaskErrors(taskId);
       await this.conversations.forgetTask(store.folder, taskId);
     } finally {
@@ -1028,13 +907,9 @@ export class Workbench {
     return this.conversations.editsFile(store.folder, taskId, runId) ?? editsFilePath(store.directory, taskId, false, 'run-1');
   }
 
-  private planFileForTask(task: Task): string {
-    return this.requirePlans().filePath(task.branch);
-  }
-
   private async preview(task: Task, runId?: string) {
     const list = await readEditList(this.editsFile(task.id, runId));
-    return list ? previewEdits(this.requireStore().folder, list, { planFile: this.planFileForTask(task) }) : { files: [], failures: [] };
+    return list ? previewEdits(this.requireStore().folder, list) : { files: [], failures: [] };
   }
 
   private async previewSummary(task: Task, runId?: string): Promise<TaskPreviewSummary> {
@@ -1044,12 +919,9 @@ export class Workbench {
       if (review && preview.failures.length === 0 && !this.reviewPreviewSignatures.has(review.submission.id)) {
         this.reviewPreviewSignatures.set(review.submission.id, previewSignature(preview));
       }
-      const planEntry = preview.files.find((file) => isPlanPath(file.path));
-      const checkedPlanSteps = planEntry ? [...findNewlyCheckedPlanSteps(planEntry.original, planEntry.proposed)] : [];
       return {
         notices: preview.failures.map((row) => `Edit #${row.id} cannot be applied: ${row.reason}`),
         files: preview.files.map((file) => ({ path: file.path, create: file.original === undefined })),
-        ...(checkedPlanSteps.length > 0 ? { checkedPlanSteps } : {}),
       };
     } catch (error) {
       this.log.write('error', 'edits.preview.failed', { task: task.id, ...(runId ? { run: runId } : {}), diagnostic: acpErrorDiagnostic(error) });
@@ -1061,7 +933,6 @@ export class Workbench {
     if (this.closing || !this.store) return;
     const folder = this.store.folder;
     const paths = new Set<string>();
-    const planFiles = new Set<string>();
     const tasksById = new Map(this.tasks.map((task) => [task.id, task]));
     for (const review of this.conversations.reviews(folder)) {
       const task = tasksById.get(review.binding.taskId);
@@ -1070,12 +941,9 @@ export class Workbench {
       if (!list) continue;
       for (const record of list.records) {
         paths.add(record.path);
-        if (isPlanPath(record.path) && this.plans) {
-          planFiles.add(this.plans.filePath(task.branch));
-        }
       }
     }
-    await this.reviewWatcher.sync(folder, paths, { planFiles });
+    await this.reviewWatcher.sync(folder, paths);
   }
 
   /**
@@ -1112,7 +980,7 @@ export class Workbench {
 
         const list = await readEditList(review.editsFile).catch(() => undefined);
         if (!list || list.records.length === 0) continue;
-        const preview = await previewEditsSettled(folder, list, 60, { planFile: this.planFileForTask(task) });
+        const preview = await previewEditsSettled(folder, list, 60);
 
         // Re-check checked-out branch after async reads so an in-progress git checkout never triggers false re-proposal.
         const headAfter = await checkedOut(folder);
@@ -1228,9 +1096,7 @@ export class Workbench {
       const diskContents = new Map<string, string>();
       await Promise.all(
         [...untouchedPaths].map(async (rel) => {
-          const text = isPlanPath(rel)
-            ? ((await readPlanFileContent(this.planFileForTask(task)).catch(() => undefined)) ?? '')
-            : await readFile(path.join(folder, rel), 'utf8').catch(() => '');
+          const text = await readFile(path.join(folder, rel), 'utf8').catch(() => '');
           diskContents.set(rel, text);
         }),
       );
@@ -1253,15 +1119,13 @@ export class Workbench {
       throw new Error(
         'These edits no longer match your files. Click Accept to ask the agent to repair them against the current content, or Reject to discard this result.',
       );
-    const isPlan = isPlanPath(file.path);
-    const name = isPlan ? 'plan.md' : path.posix.basename(file.path);
-    const displayPath = isPlan ? formatPlanLabel(task.branch) : file.path;
+    const name = path.posix.basename(file.path);
     const left =
       file.original === undefined
         ? await this.documents.add(name, '', file.path, { folder, taskId: task.id, runId: effectiveRunId, side: 'base' })
         : vscode.Uri.file(file.absolute);
     const right = await this.documents.add(name, file.proposed, file.path, { folder, taskId: task.id, runId: effectiveRunId, side: 'proposed' });
-    const diffTitle = candLabel ? `${displayPath} (${task.title} · ${candLabel})` : `${displayPath} (${task.title})`;
+    const diffTitle = candLabel ? `${file.path} (${task.title} · ${candLabel})` : `${file.path} (${task.title})`;
     await vscode.commands.executeCommand('vscode.diff', left, right, diffTitle, { preview: true });
   }
 
@@ -1300,8 +1164,6 @@ export class Workbench {
       this.log.write('info', 'review.rejected', { task: task.id, run: review.runId, submission: review.submission.id, deleteTask });
       if (deleteTask) {
         await this.closeReviewDiffTabs(folder, task.id);
-        this.planTaskIds.delete(task.id);
-        this.stepTaskKeys.delete(task.id);
         this.clearTaskErrors(task.id);
         await this.conversations.forgetTask(folder, task.id);
       }

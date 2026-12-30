@@ -13,7 +13,6 @@ import {
   EditAgent,
   EditSession,
   EditToolServer,
-  PlanStore,
   ReviewFileWatcher,
   applyEditList,
   buildRevisionPrompt,
@@ -237,7 +236,7 @@ describe('edit tool relay', () => {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-  it('reports whether the agent has connected and serves the six tools through the relay', async () => {
+  it('reports whether the agent has connected and serves the five tools through the relay', async () => {
     const tools = await EditToolServer.start(edits().session);
     try {
       expect(tools.connected).toBe(false);
@@ -257,7 +256,6 @@ describe('edit tool relay', () => {
         'remove_edit',
         'submit',
         'set_title',
-        'read_plan',
       ]);
       relay.kill();
       await vi.waitFor(() => expect(tools.connected).toBe(false));
@@ -325,7 +323,6 @@ describe('edit agent (stateless turns)', () => {
       'remove_edit',
       'submit',
       'set_title',
-      'read_plan',
     ]);
     expect(results(m.requests[1]!)).toEqual(['const a = 1;\nconst b = 2;\n', 'src/', 'src/a.ts:2: const b = 2;\nsrc/b.ts:1: export const b = 1;']);
     expect(results(m.requests[2]!)).toEqual([
@@ -564,64 +561,35 @@ describe('edit session and stateless applyEditList', () => {
     expect(settledConflict.failures[0]?.id).toBe(1);
   });
 
-  it('reads, creates and updates external warden:plan.md atomically alongside workspace files', async () => {
-    const unconfigured = edits();
-    expect((await unconfigured.call('read_plan', {})).text).toContain('invalid_input');
-    expect((await unconfigured.call('add_file', { path: 'warden:plan.md', content: '# Plan\n' })).text).toContain('invalid_input');
+  it('rejects virtual warden:* paths so they never resolve inside the project folder on POSIX and watches review target directories', async () => {
+    const f = edits({ maxFailures: 99 });
+    expect((await f.call('read_plan', {})).text).toContain('Unknown tool read_plan');
 
-    const plans = new PlanStore(primary, path.join(directory, 'state'));
-    const planFile = await plans.ensureFile('main');
-    const createPlanSession = (editsName: string) =>
-      new EditSession({
-        root: primary,
-        planFile,
-        store: fileEditStore(path.join(directory, 'state', editsName)),
-      });
+    for (const virtualPath of ['warden:plan.md', 'WARDEN:plan.md', ' warden:plan.md ', 'warden:notes.md']) {
+      await expect(resolveInRoot(primary, virtualPath)).rejects.toMatchObject({ code: 'invalid_input' });
+      expect((await f.call('add_file', { path: virtualPath, content: '# Plan\n' })).text).toContain('invalid_input');
+      expect((await f.call('add_edit', { path: virtualPath, old_text: 'a', new_text: 'b' })).text).toContain('invalid_input');
+    }
 
-    const firstSession = createPlanSession('plan-1.json');
-    const signal = new AbortController().signal;
-    const initialRead = await firstSession.call('read_plan', {}, signal);
-    expect(initialRead.isError).toBe(false);
-    expect(initialRead.text).toContain('No plan exists for this branch yet.');
-    expect(
-      (await firstSession.call('add_file', { path: 'warden:plan.md', content: '# Rollout\n\n- [ ] Raise constant a\n- [ ] Document change\n' }, signal))
-        .isError,
-    ).toBe(false);
-    expect((await firstSession.call('submit', { summary: 'Create rollout plan' }, signal)).isError).toBe(false);
-    expect((await applyEditList(primary, firstSession.snapshot().list, { planFile })).ok).toBe(true);
-    expect(await plans.read('main')).toBe('# Rollout\n\n- [ ] Raise constant a\n- [ ] Document change\n');
+    // Even if a legacy edit list on disk carried warden:plan.md, previewEdits and applyEditList reject it without creating a literal file.
+    const legacyList = {
+      schemaVersion: 1 as const,
+      nextId: 2,
+      records: [{ id: 1, kind: 'file' as const, path: 'warden:plan.md', content: '# Legacy\n' }],
+    };
+    await expect(previewEdits(primary, legacyList)).rejects.toMatchObject({ code: 'invalid_input' });
+    await expect(applyEditList(primary, legacyList)).rejects.toMatchObject({ code: 'invalid_input' });
+    await expect(content('warden:plan.md')).rejects.toThrow();
 
-    const stepSession = createPlanSession('plan-2.json');
-    expect((await stepSession.call('read_plan', {}, signal)).text).toContain('- [ ] Raise constant a');
-    expect((await stepSession.call('add_file', { path: 'warden:plan.md', content: 'overwrite' }, signal)).text).toContain('file_exists');
-    expect(
-      (await stepSession.call('add_edit', { path: 'warden:plan.md', old_text: '- [ ] Raise constant a', new_text: '- [x] Raise constant a' }, signal)).isError,
-    ).toBe(false);
-    expect((await stepSession.call('add_edit', { path: 'src/a.ts', old_text: 'const a = 1;', new_text: 'const a = 42;' }, signal)).isError).toBe(false);
-
-    const preview = await previewEdits(primary, stepSession.snapshot().list, { planFile });
-    expect(preview.failures).toEqual([]);
-    expect(preview.files.find((row) => row.path === 'warden:plan.md')?.absolute).toBe(planFile);
-
-    const planChanged = new Promise<void>((resolve) => {
+    const watchedChange = new Promise<void>((resolve) => {
       const watcher = new ReviewFileWatcher(() => {
         watcher.close();
         resolve();
       }, 20);
       cleanup.push(async () => watcher.close());
-      void watcher
-        .sync(primary, ['warden:plan.md', 'src/a.ts'], { planFiles: [planFile] })
-        .then(() => plans.write('main', '# Rollout\n\n- [ ] Renamed step 1\n- [ ] Document change\n'));
+      void watcher.sync(primary, ['src/a.ts']).then(() => writeFile(file('src/a.ts'), 'const a = 2;\nconst b = 2;\n'));
     });
-    await planChanged;
-
-    // Atomic all-or-nothing guarantee: because warden:plan.md no longer matches, src/a.ts is NOT written either!
-    const failedApply = await applyEditList(primary, stepSession.snapshot().list, { planFile });
-    expect(failedApply).toEqual({
-      ok: false,
-      failures: [{ id: 1, reason: 'its original text is no longer in warden:plan.md' }],
-    });
-    expect(await content('src/a.ts')).toBe('const a = 1;\nconst b = 2;\n');
+    await watchedChange;
   });
 
   it('blocks case-variant, Windows-alias and intra-workspace symlink .git access and handles ENOTDIR/directory collisions cleanly', async () => {

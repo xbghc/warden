@@ -66,12 +66,6 @@ warden reject [<task-id>] [--run <id|label>]
 warden comment <task-id> "Use exponential backoff" [--file src/retry.ts --line 12-18] [-w]
 warden stop [<task-id>] [--run <id|label>]
 
-# Draft, inspect, run a step from, or clear the current branch's external Markdown plan
-warden plan "Plan migrating session tokens to short-lived JWTs"
-warden plan
-warden plan --step 1
-warden plan --clear
-
 # Start a task from a TODO or FIXME comment at path:line (1-based), or list TODOs
 warden todo src/client.ts:42
 warden todos

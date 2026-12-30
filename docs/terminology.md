@@ -21,7 +21,6 @@ paths, agent-provided text and file content keep their original language and spe
 | Apply | Matching every edit again in the current files and writing all of them, or none. Only an accepted submission is applied. |
 | Applied | The status of a task whose submission was applied. The task is finished. |
 | Multi-Run / Candidate | Multi-Run starts every slot of `warden.multiRunAgents` in parallel for one task. Each is a candidate with its own agent session and edit list; accepting one discards the others. |
-| Branch plan | The one Markdown checklist a branch may have, kept outside the user's folder. Agents read it with `read_plan` and change it only through edits to `warden:plan.md`. |
 | Profile | A named ACP agent entry in `warden.acpAgents`. |
 | Workbench connection | The ACP connection Warden opens at startup to verify the agent and its configured session options. It carries no task. |
 

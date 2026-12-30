@@ -2,8 +2,8 @@ import type { RequestPermissionRequest, ToolCallUpdate } from '@agentclientproto
 
 const mutating = new Set(['edit', 'delete', 'move', 'execute']);
 const nonMutatingKinds = new Set(['read', 'search', 'think', 'fetch', 'switch_mode', 'other']);
-const ownToolName = /^(?:(?:mcp__)?warden(?:__|\/|:|\.))?(?:add_edit|add_file|remove_edit|submit|set_title|read_plan)$/;
-const ownToolTitle = /^(?:mcp__)?warden(?:\s*[:/.]\s*|__)(?:add_edit|add_file|remove_edit|submit|set_title|read_plan)$/;
+const ownToolName = /^(?:(?:mcp__)?warden(?:__|\/|:|\.))?(?:add_edit|add_file|remove_edit|submit|set_title)$/;
+const ownToolTitle = /^(?:mcp__)?warden(?:\s*[:/.]\s*|__)(?:add_edit|add_file|remove_edit|submit|set_title)$/;
 
 export type PermissionOutcome = { outcome: 'cancelled' } | { outcome: 'selected'; optionId: string };
 export type PermissionDecision = {
@@ -91,7 +91,7 @@ export function toolMatchesAllowlist(tool: ToolCallUpdate, allowedTools: readonl
 
 /**
  * Answers every ACP permission request without interactive UI:
- * 1. Warden's own six MCP tools are approved once.
+ * 1. Warden's own five MCP tools are approved once.
  * 2. Mutating and command operations (`edit`, `delete`, `move`, `execute`, diff/terminal) are declined.
  * 3. Other non-mutating tools are approved once when matched by `allowedTools` (default `["*"]`), and declined otherwise.
  */

@@ -5,7 +5,6 @@ export type CliCommand =
   | { kind: 'help' }
   | { kind: 'version' }
   | { kind: 'run'; prompt: string; title?: string }
-  | { kind: 'plan'; prompt?: string; title?: string; clear?: boolean; step?: number }
   | { kind: 'todo'; target: string; title?: string }
   | { kind: 'todos'; subpath?: string }
   | { kind: 'list' }
@@ -48,7 +47,6 @@ export function formatUsage(): string {
 Usage:
   warden [options] "<task description>"
   warden run [options] "<task description>"
-  warden plan [options] ["<plan prompt>"]
   warden todo [options] <file:line>
   warden diff [options] [<task-id>]
   warden accept [options] [<task-id>]
@@ -76,8 +74,6 @@ Options:
       --line <n[-m]>       With 'warden comment': 1-based line or line range (e.g. 12 or 12-18)
       --side <side>        With 'warden comment': proposed (default) or current
       --title <text>       Explicit single-line task title (1–200 characters)
-      --step <n>           With 'warden plan': run step #n (1-based) from the branch plan
-      --clear              With 'warden plan': clear the current branch plan
       --json               Format output as JSON
       --no-color           Disable ANSI colors
   -h, --help               Show this help
@@ -117,8 +113,6 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
   let commentSide: 'current' | 'proposed' | undefined;
   let workerTask: string | undefined;
   let workerToken: string | undefined;
-  let clearPlan = false;
-  let planStep: number | undefined;
   let multi = false;
   let wait = false;
   let json = false;
@@ -236,17 +230,6 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
       const [val, next] = takeValue(arg, i);
       workerToken = val.trim();
       i = next;
-    } else if (arg === '--clear') {
-      clearPlan = true;
-    } else if (arg === '--step') {
-      const [val, next] = takeValue(arg, i);
-      if (!/^[1-9]\d*$/.test(val)) throw new Error('--step requires a positive 1-based step number.');
-      planStep = Number(val);
-      i = next;
-    } else if (arg.startsWith('--step=')) {
-      const val = arg.slice('--step='.length);
-      if (!/^[1-9]\d*$/.test(val)) throw new Error('--step requires a positive 1-based step number.');
-      planStep = Number(val);
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option: ${arg}`);
     } else {
@@ -269,9 +252,6 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
   if (version) return { ...base, command: { kind: 'version' } };
   if (help || positional.length === 0) return { ...base, command: { kind: 'help' } };
 
-  if ((clearPlan || planStep !== undefined) && positional[0] !== 'plan') {
-    throw new Error('--clear and --step are only valid with "warden plan".');
-  }
   if ((commentFile || commentRange || commentSide) && positional[0] !== 'comment') {
     throw new Error('--file, --line and --side are only valid with "warden comment".');
   }
@@ -288,25 +268,6 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
       return { ...base, command: { kind: 'help' } };
     case 'version':
       return { ...base, command: { kind: 'version' } };
-    case 'plan': {
-      const prompt = rest.join(' ').trim();
-      if (clearPlan && (prompt || planStep !== undefined)) {
-        throw new Error('Cannot combine --clear with a plan prompt or --step.');
-      }
-      if (planStep !== undefined && prompt) {
-        throw new Error('Cannot combine --step with a plan prompt.');
-      }
-      return {
-        ...base,
-        command: {
-          kind: 'plan',
-          ...(prompt ? { prompt } : {}),
-          ...(title ? { title } : {}),
-          ...(clearPlan ? { clear: true } : {}),
-          ...(planStep !== undefined ? { step: planStep } : {}),
-        },
-      };
-    }
     case 'check':
     case 'agents':
       if (rest.length > 0) throw new Error(`Unexpected arguments for "${first}": ${rest.join(' ')}`);

@@ -2,20 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { replaceFile } from '../atomic.js';
-import { withFileLock } from '../lock.js';
-import {
-  addEdit,
-  addFile,
-  DiagnosticLog,
-  EditError,
-  editSummary,
-  emptyEditList,
-  isPlanPath,
-  parseEditList,
-  planEdits,
-  removeEdit,
-  WARDEN_PLAN_PATH,
-} from '@warden/shared';
+import { addEdit, addFile, DiagnosticLog, EditError, editSummary, emptyEditList, parseEditList, planEdits, removeEdit } from '@warden/shared';
 import type { EditFailure, EditList, EditRecord } from '@warden/shared';
 
 export interface EditSubmission {
@@ -34,8 +21,6 @@ export interface EditStore {
 export interface EditSessionOptions {
   /** The user's folder. Edits are matched against, and applied to, the files in it. */
   root: string;
-  /** Optional external Markdown file holding the checked-out branch's planning document (`warden:plan.md`). */
-  planFile?: string;
   store: EditStore;
   /** Persists the submission metadata when the agent calls `submit`. */
   submitted?(submission: EditSubmission): void | Promise<void>;
@@ -57,7 +42,7 @@ export interface EditToolResult {
 export type ApplyEditListResult = { ok: true; written: string[] } | { ok: false; failures: EditFailure[] };
 
 const string = { type: 'string' };
-/** The six task tools, independent of how they reach the model. */
+/** The five task tools, independent of how they reach the model. */
 export const EDIT_TOOL_SPECS: { name: string; description: string; properties: Record<string, object>; required: string[] }[] = [
   {
     name: 'add_edit',
@@ -88,12 +73,6 @@ export const EDIT_TOOL_SPECS: { name: string; description: string; properties: R
     description: 'Set a short, specific title for this task (3-8 words, in the same language as the request). Call this early once you understand the change.',
     properties: { title: string },
     required: ['title'],
-  },
-  {
-    name: 'read_plan',
-    description: 'Read the current branch Markdown planning document (path "warden:plan.md") as saved by Warden, without your pending edits.',
-    properties: {},
-    required: [],
   },
 ];
 
@@ -126,6 +105,8 @@ export function isGitMetadataSegment(segment: string): boolean {
 /** Paths are relative to the root. A symlinked parent must not carry a read or write outside it or into `.git`. */
 export async function resolveInRoot(root: string, input: unknown, allowRoot = false) {
   if (typeof input !== 'string' || !input || input.includes('\0')) throw new EditError('invalid_input', 'path must be a file path.');
+  // Reject virtual warden:* scheme URIs explicitly because ':' is a valid filename character on POSIX.
+  if (/^warden:/i.test(input.trim())) throw new EditError('invalid_input', `${input} is not a project file path.`);
   const absolute = path.resolve(root, input);
   const relative = path.relative(root, absolute);
   const parts = relative ? relative.split(path.sep) : [];
@@ -202,113 +183,73 @@ export async function inspectDiskEditTarget(absolute: string, stopAt?: string): 
   }
 }
 
-async function readSavedPlan(planFile: string | undefined): Promise<string | undefined> {
-  if (!planFile) throw new EditError('invalid_input', 'Branch planning is not configured for this session.');
-  const saved = await readRegularFile(planFile);
-  return saved !== undefined && saved.trim().length > 0 ? saved : undefined;
-}
-
-async function resolveEditTarget(root: string, planFile: string | undefined, input: unknown): Promise<{ absolute: string; relative: string; isPlan: boolean }> {
-  if (isPlanPath(input)) {
-    if (!planFile) throw new EditError('invalid_input', 'Branch planning is not configured for this session.');
-    return { absolute: planFile, relative: WARDEN_PLAN_PATH, isPlan: true };
-  }
-  const resolved = await resolveInRoot(root, input);
-  return { ...resolved, isPlan: false };
-}
-
 /**
  * Statelessly matches every record in a persisted edit list against the current files on disk and
  * writes all of them, or none if any edit no longer matches. Invokes no model.
  */
-export async function applyEditList(root: string, list: EditList, options?: { planFile?: string; log?: DiagnosticLog }): Promise<ApplyEditListResult> {
+export async function applyEditList(root: string, list: EditList, options?: { log?: DiagnosticLog }): Promise<ApplyEditListResult> {
   const log = (options?.log ?? new DiagnosticLog()).child({ component: 'edits' });
   if (!list.records.length) throw new EditError('nothing_to_submit', 'There are no edits to apply.');
 
-  const touchesPlan = list.records.some((row) => isPlanPath(row.path));
-  const runApply = async (): Promise<ApplyEditListResult> => {
-    const files = new Map<string, { absolute: string; isPlan: boolean; inspection: DiskTargetInspection }>();
-    for (const row of list.records) {
-      if (files.has(row.path)) continue;
-      const target = await resolveEditTarget(root, options?.planFile, row.path);
-      let inspection: DiskTargetInspection;
-      if (target.isPlan) {
-        const saved = await readSavedPlan(options?.planFile);
-        inspection = saved === undefined ? { state: 'missing' } : { state: 'file', content: saved };
-      } else {
-        inspection = await inspectDiskEditTarget(target.absolute, root);
-      }
-      files.set(row.path, { absolute: target.absolute, isPlan: target.isPlan, inspection });
-    }
-
-    const preFailures: EditFailure[] = [];
-    for (const row of list.records) {
-      const entry = files.get(row.path)!;
-      if (entry.inspection.state === 'parent_not_dir') {
-        preFailures.push({ id: row.id, reason: `cannot access ${row.path} because a parent path is a file` });
-      } else if (entry.inspection.state === 'non_file') {
-        preFailures.push({
-          id: row.id,
-          reason: row.kind === 'file' ? `${row.path} now exists` : `${row.path} is not a regular file`,
-        });
-      }
-    }
-
-    const plan = planEdits(list, (file) => {
-      const entry = files.get(file)!;
-      if (entry.inspection.state === 'file') return entry.inspection.content;
-      if (entry.inspection.state === 'non_file') return '';
-      return undefined;
-    });
-    if (preFailures.length > 0 || !plan.ok) {
-      const byId = new Map<number, EditFailure>();
-      if (!plan.ok) for (const f of plan.failures) byId.set(f.id, f);
-      for (const f of preFailures) byId.set(f.id, f);
-      const failures = [...byId.values()].sort((a, b) => a.id - b.id);
-      log.write('info', 'edits.apply.stale', { failed: failures.map((row) => row.id).join(',') });
-      return { ok: false, failures };
-    }
-
-    const written: string[] = [];
-    try {
-      for (const write of plan.writes) {
-        const { absolute, isPlan } = files.get(write.path)!;
-        if (isPlan) {
-          if (write.create) {
-            const existingPlan = await readSavedPlan(options?.planFile);
-            if (existingPlan !== undefined) {
-              const planRecord = list.records.find((r) => isPlanPath(r.path));
-              return { ok: false, failures: [{ id: planRecord?.id ?? 1, reason: `${WARDEN_PLAN_PATH} now exists` }] };
-            }
-          }
-          await replaceFile(absolute, write.content);
-        } else {
-          if (write.create) await mkdir(path.dirname(absolute), { recursive: true });
-          // wx: a file that appeared since the check above is the user's and must not be replaced.
-          await writeFile(absolute, write.content, { flag: write.create ? 'wx' : 'w' });
-        }
-        written.push(write.path);
-        log.write('debug', 'edits.apply.written', { created: write.create, plan: isPlan });
-      }
-    } catch (error) {
-      log.write('error', 'edits.apply.failed', { written: written.length, total: plan.writes.length });
-      throw new Error(
-        `Applying the edits failed after writing ${written.length} of ${plan.writes.length} files (${written.join(', ') || 'none'}): ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-
-    log.write('info', 'edits.apply.ok', { files: written.length });
-    return { ok: true, written };
-  };
-
-  if (touchesPlan && options?.planFile) {
-    return withFileLock(`${options.planFile}.lock`, runApply);
+  const files = new Map<string, { absolute: string; inspection: DiskTargetInspection }>();
+  for (const row of list.records) {
+    if (files.has(row.path)) continue;
+    const target = await resolveInRoot(root, row.path);
+    const inspection = await inspectDiskEditTarget(target.absolute, root);
+    files.set(row.path, { absolute: target.absolute, inspection });
   }
-  return runApply();
+
+  const preFailures: EditFailure[] = [];
+  for (const row of list.records) {
+    const entry = files.get(row.path)!;
+    if (entry.inspection.state === 'parent_not_dir') {
+      preFailures.push({ id: row.id, reason: `cannot access ${row.path} because a parent path is a file` });
+    } else if (entry.inspection.state === 'non_file') {
+      preFailures.push({
+        id: row.id,
+        reason: row.kind === 'file' ? `${row.path} now exists` : `${row.path} is not a regular file`,
+      });
+    }
+  }
+
+  const plan = planEdits(list, (file) => {
+    const entry = files.get(file)!;
+    if (entry.inspection.state === 'file') return entry.inspection.content;
+    if (entry.inspection.state === 'non_file') return '';
+    return undefined;
+  });
+  if (preFailures.length > 0 || !plan.ok) {
+    const byId = new Map<number, EditFailure>();
+    if (!plan.ok) for (const f of plan.failures) byId.set(f.id, f);
+    for (const f of preFailures) byId.set(f.id, f);
+    const failures = [...byId.values()].sort((a, b) => a.id - b.id);
+    log.write('info', 'edits.apply.stale', { failed: failures.map((row) => row.id).join(',') });
+    return { ok: false, failures };
+  }
+
+  const written: string[] = [];
+  try {
+    for (const write of plan.writes) {
+      const { absolute } = files.get(write.path)!;
+      if (write.create) await mkdir(path.dirname(absolute), { recursive: true });
+      // wx: a file that appeared since the check above is the user's and must not be replaced.
+      await writeFile(absolute, write.content, { flag: write.create ? 'wx' : 'w' });
+      written.push(write.path);
+      log.write('debug', 'edits.apply.written', { created: write.create });
+    }
+  } catch (error) {
+    log.write('error', 'edits.apply.failed', { written: written.length, total: plan.writes.length });
+    throw new Error(
+      `Applying the edits failed after writing ${written.length} of ${plan.writes.length} files (${written.join(', ') || 'none'}): ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  log.write('info', 'edits.apply.ok', { files: written.length });
+  return { ok: true, written };
 }
 
 /**
- * One turn's edit list and its six agent tools. `submit` saves the submission metadata immediately
+ * One turn's edit list and its five agent tools. `submit` saves the submission metadata immediately
  * and ends the turn statelessly; only an explicit user acceptance later calls `applyEditList`.
  */
 export class EditSession {
@@ -385,14 +326,6 @@ export class EditSession {
         this.log.write('info', 'edits.title.set', { length: cleanTitle.length });
         return { text: `Task title set to "${cleanTitle}".`, isError: false };
       }
-      if (name === 'read_plan') {
-        const plan = await readSavedPlan(this.options.planFile);
-        this.log.write('debug', 'edits.plan.read', { exists: plan !== undefined });
-        return {
-          text: plan ?? `No plan exists for this branch yet. Use add_file with path "${WARDEN_PLAN_PATH}" to propose one.`,
-          isError: false,
-        };
-      }
       if (name === 'submit') return await this.submit(args, signal);
       if (name === 'remove_edit') {
         if (!Number.isSafeInteger(args.id)) throw new EditError('invalid_input', 'id must be an edit number.');
@@ -428,32 +361,26 @@ export class EditSession {
     if (this.failures >= this.maxFailures)
       throw new EditError('retry_limit', `${this.maxFailures} edits in a row were rejected. Stop adding edits and tell the user what went wrong.`);
     try {
-      const file = await resolveEditTarget(this.options.root, this.options.planFile, args.path);
+      const file = await resolveInRoot(this.options.root, args.path);
       if (name === 'add_file') {
         if (typeof args.content !== 'string') throw new EditError('invalid_input', 'content must be a string.');
-        let exists: boolean;
-        if (file.isPlan) {
-          exists = (await readSavedPlan(this.options.planFile)) !== undefined;
-        } else {
-          const info = await lstat(file.absolute).catch(async (error: NodeJS.ErrnoException) => {
-            if (error.code === 'ENOTDIR') {
+        const info = await lstat(file.absolute).catch(async (error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOTDIR') {
+            throw new EditError('invalid_input', `Cannot create ${file.relative}: a parent path component is an existing file.`);
+          }
+          if (error.code === 'ENOENT') {
+            if (await hasNonDirectoryAncestor(file.absolute, this.options.root)) {
               throw new EditError('invalid_input', `Cannot create ${file.relative}: a parent path component is an existing file.`);
             }
-            if (error.code === 'ENOENT') {
-              if (await hasNonDirectoryAncestor(file.absolute, this.options.root)) {
-                throw new EditError('invalid_input', `Cannot create ${file.relative}: a parent path component is an existing file.`);
-              }
-              return undefined;
-            }
-            throw error;
-          });
-          exists = Boolean(info);
-        }
-        await this.replace(addFile(this.list, exists, { path: file.relative, content: args.content }).list, signal);
+            return undefined;
+          }
+          throw error;
+        });
+        await this.replace(addFile(this.list, Boolean(info), { path: file.relative, content: args.content }).list, signal);
       } else {
         if (typeof args.old_text !== 'string' || typeof args.new_text !== 'string')
           throw new EditError('invalid_input', 'old_text and new_text must be strings.');
-        const original = file.isPlan ? await readSavedPlan(this.options.planFile) : await readRegularFile(file.absolute, this.options.root);
+        const original = await readRegularFile(file.absolute, this.options.root);
         await this.replace(addEdit(this.list, original, { path: file.relative, oldText: args.old_text, newText: args.new_text }).list, signal);
       }
       this.options.editActivity?.({ action: 'editing', path: file.relative, count: this.list.records.length });

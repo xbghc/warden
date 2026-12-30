@@ -23,7 +23,6 @@ describe('RunStore and DataDirectoryWatcher', () => {
       schemaVersion: 1,
       taskId: 'task-1',
       prompt: 'Refactor helper',
-      kind: 'task',
       multi: false,
       candidates: [
         {
@@ -74,11 +73,47 @@ describe('RunStore and DataDirectoryWatcher', () => {
 
     await mkdir(runs.runsDirectory, { recursive: true });
     const file = runs.filePath('broken');
-    for (const invalid of ['{bad json', JSON.stringify({ schemaVersion: 99 }), JSON.stringify({ schemaVersion: 1, taskId: 'broken', candidates: [] })]) {
+    for (const invalid of [
+      '{bad json',
+      JSON.stringify({ schemaVersion: 99 }),
+      JSON.stringify({ schemaVersion: 1, taskId: 'broken', candidates: [] }),
+      JSON.stringify({ schemaVersion: 1, taskId: 'broken', prompt: 'x', kind: 42, multi: false, candidates: [] }),
+    ]) {
       await writeFile(file, invalid);
       await expect(runs.load('broken')).rejects.toMatchObject({ code: 'state_invalid' });
       expect(await readFile(file, 'utf8')).toBe(invalid);
     }
+
+    // Legacy 1.16.x persisted runs containing deprecated `kind` and `stepKey` load cleanly without `state_invalid`.
+    const nowIso = new Date().toISOString();
+    await writeFile(
+      runs.filePath('legacy-116'),
+      JSON.stringify({
+        schemaVersion: 1,
+        taskId: 'legacy-116',
+        prompt: 'Legacy step prompt',
+        kind: 'plan',
+        stepKey: 'define schema',
+        multi: false,
+        candidates: [
+          {
+            runId: 'run-1',
+            label: '#1',
+            agentLabel: 'ACP',
+            target: { kind: 'acp', profileId: 'local' },
+            phase: 'review',
+            updatedAt: nowIso,
+            submission: { id: 'sub-legacy', summary: 'Legacy summary', submittedAt: nowIso },
+            queuedComments: [],
+          },
+        ],
+      }),
+    );
+    const legacyLoaded = await runs.load('legacy-116');
+    expect(legacyLoaded).toBeDefined();
+    expect('kind' in legacyLoaded!).toBe(false);
+    expect('stepKey' in legacyLoaded!).toBe(false);
+    expect(legacyLoaded?.candidates[0]?.submission?.id).toBe('sub-legacy');
   });
 
   it('reconciles candidates whose background worker process exited abruptly to failed', async () => {
@@ -92,7 +127,6 @@ describe('RunStore and DataDirectoryWatcher', () => {
       schemaVersion: 1,
       taskId: 'crashed',
       prompt: 'Fix parser',
-      kind: 'task',
       multi: false,
       candidates: [
         {
@@ -148,8 +182,7 @@ describe('RunStore and DataDirectoryWatcher', () => {
       await vi.waitFor(() => expect(events).toBeGreaterThan(0), { timeout: 2_000 });
 
       const afterRun = events;
-      await mkdir(path.join(dataDir, 'plans', 'no-branch'), { recursive: true });
-      await writeFile(path.join(dataDir, 'plans', 'no-branch', 'plan.md'), '- [ ] Step 1\n');
+      await writeFile(path.join(dataDir, 'edits', 't1.json'), '{}');
       await vi.waitFor(() => expect(events).toBeGreaterThan(afterRun), { timeout: 2_000 });
     } finally {
       watcher.close();

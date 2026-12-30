@@ -12,7 +12,7 @@ import { composeSlotPrompt } from './acp/profiles.js';
 import { AcpSession } from './acp/session.js';
 import { checkedOut } from './branch.js';
 import { ApiSession } from './edits/api-session.js';
-import { EDIT_INSTRUCTIONS, PLAN_INSTRUCTIONS, buildRevisionPrompt } from './edits/instructions.js';
+import { EDIT_INSTRUCTIONS, buildRevisionPrompt } from './edits/instructions.js';
 import { EditToolServer } from './edits/mcp.js';
 import { readEditList } from './edits/preview.js';
 import { formatReviewComments, type ReviewCommentInput } from './edits/review-comments-format.js';
@@ -20,7 +20,6 @@ import { EditSession, applyEditList, fileEditStore, type EditSubmission } from '
 import { WardenError } from './errors.js';
 import { processExited } from './liveness.js';
 import { withFileLock } from './lock.js';
-import type { PlanStore } from './plan-store.js';
 import {
   editsFilePath,
   registerActiveWorkerToken,
@@ -71,7 +70,6 @@ export interface ExecuteCandidateTurnOptions {
   token: string;
   tasks: TaskStore;
   runs: RunStore;
-  plans: PlanStore;
   resolveProfile(profileId?: string): AcpProfile;
   allowedTools(): readonly string[];
   client(): Anthropic;
@@ -99,7 +97,7 @@ export type CandidateTurnOutcome =
  * fresh stateless revision turn before finishing.
  */
 export async function executeCandidateTurn(options: ExecuteCandidateTurnOptions): Promise<CandidateTurnOutcome> {
-  const { folder, taskId, runId, token, tasks, runs, plans, signal } = options;
+  const { folder, taskId, runId, token, tasks, runs, signal } = options;
   const log = options.log ?? new DiagnosticLog();
   registerActiveWorkerToken(token);
 
@@ -161,7 +159,6 @@ export async function executeCandidateTurn(options: ExecuteCandidateTurnOptions)
       token,
       tasks,
       runs,
-      plans,
       callerSignal: signal,
       signal: turnAbort.signal,
       log,
@@ -193,7 +190,7 @@ async function finalizeAbortedCandidate(
 async function runCandidateTurnLoop(
   options: ExecuteCandidateTurnOptions & { log: DiagnosticLog; callerSignal: AbortSignal | undefined; signal: AbortSignal },
 ): Promise<CandidateTurnOutcome> {
-  const { folder, taskId, runId, token, tasks, runs, plans, callerSignal, signal, log } = options;
+  const { folder, taskId, runId, token, tasks, runs, callerSignal, signal, log } = options;
 
   for (;;) {
     if (signal.aborted) {
@@ -204,7 +201,6 @@ async function runCandidateTurnLoop(
 
     type ClaimedTurn = {
       prompt: string;
-      kind: 'task' | 'plan';
       multi: boolean;
       cand: PersistedCandidateState;
       pendingRevision?: PersistedPendingRevision;
@@ -231,7 +227,6 @@ async function runCandidateTurnLoop(
           save: true,
           value: {
             prompt: run.prompt,
-            kind: run.kind,
             multi: run.multi,
             cand: { ...cand },
             pendingRevision,
@@ -300,9 +295,8 @@ async function runCandidateTurnLoop(
       }
 
       const binding = await resolveAcpBinding(tasks, taskId);
-      const planFile = plans.filePath(task.branch);
       const editsFile = editsFilePath(tasks.directory, taskId, claimed.multi, runId);
-      const instructions = claimed.kind === 'plan' ? PLAN_INSTRUCTIONS : EDIT_INSTRUCTIONS;
+      const instructions = EDIT_INSTRUCTIONS;
       const basePrompt = composeSlotPrompt(claimed.prompt, claimed.cand.promptNote);
       const existingList = (await readEditList(editsFile).catch(() => undefined)) ?? emptyEditList();
       let editCount = existingList.records.length;
@@ -341,7 +335,6 @@ async function runCandidateTurnLoop(
 
       const edits = new EditSession({
         root: folder,
-        planFile,
         store: fileEditStore(editsFile),
         signal,
         log,
@@ -729,7 +722,7 @@ export type AcceptCandidateResult =
 
 /**
  * Statelessly accepts a waiting candidate submission under a folder-level `apply.lock`.
- * Lock hierarchy: `apply.lock` -> `runs/<taskId>.json.lock` -> `${planFile}.lock` -> `tasks.json.lock`.
+ * Lock hierarchy: `apply.lock` -> `runs/<taskId>.json.lock` -> `tasks.json.lock`.
  */
 export async function acceptPersistedCandidate(options: {
   folder: string;
@@ -739,10 +732,9 @@ export async function acceptPersistedCandidate(options: {
   validateRevisionTarget?(cand: PersistedCandidateState): void | Promise<void>;
   tasks: TaskStore;
   runs: RunStore;
-  plans: PlanStore;
   log?: DiagnosticLog;
 }): Promise<AcceptCandidateResult> {
-  const { folder, taskId, runSelector, tasks, runs, plans, log } = options;
+  const { folder, taskId, runSelector, tasks, runs, log } = options;
   const applyLockPath = path.join(tasks.directory, 'apply.lock');
 
   const outcome = await withFileLock(applyLockPath, async () => {
@@ -752,7 +744,6 @@ export async function acceptPersistedCandidate(options: {
       const head = await checkedOut(folder);
       const blocked = branchMismatchMessage(task, head.branch);
       if (blocked) throw new Error(blocked);
-      const planFile = plans.filePath(task.branch);
 
       const cand = resolveCandidateSelector(run.candidates, runSelector, true);
       if (cand.queuedComments.length > 0) {
@@ -764,7 +755,7 @@ export async function acceptPersistedCandidate(options: {
         throw new Error('No submitted edits are waiting for a decision.');
       }
 
-      const applied = await applyEditList(folder, list, { planFile, log });
+      const applied = await applyEditList(folder, list, { log });
       if (!applied.ok) {
         await options.validateRevisionTarget?.(cand);
         const nowIso = new Date().toISOString();

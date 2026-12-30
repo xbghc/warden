@@ -8,7 +8,6 @@ import {
   type WorkbenchClientMessage,
   type WorkbenchFileTreeNode,
   type WorkbenchHostMessage,
-  type WorkbenchPlanView,
   type WorkbenchTab,
   type WorkbenchTaskCard,
   type WorkbenchViewModel,
@@ -27,8 +26,6 @@ const SVG = {
   spinner: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5.5" stroke-opacity="0.24"/><path d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5" stroke-linecap="round"/></svg>`,
   check: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m3 8.5 3.2 3.2L13 5"/></svg>`,
   passFilled: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none"><circle cx="8" cy="8" r="6.3" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.3"/><path d="m5.2 8.2 2 2 3.8-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-  stepTodo: `<svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="8" cy="8" r="5.6"/></svg>`,
-  stepReview: `<svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.8"/><circle cx="8" cy="8" r="2.3" fill="currentColor" stroke="none"/></svg>`,
   stop: `<svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/></svg>`,
   warn: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.2 14.3 13.5H1.7L8 2.2Z" stroke-linejoin="round"/><path d="M8 6.3v3.5" stroke-linecap="round"/><circle cx="8" cy="11.7" r="0.7" fill="currentColor" stroke="none"/></svg>`,
   slash: `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.8"/><path d="m4.2 11.8 7.6-7.6"/></svg>`,
@@ -88,23 +85,6 @@ function extensionBadge(filePath: string): string {
   return ext.length <= 4 ? ext : ext.slice(0, 3);
 }
 
-function appendInlineCodeText(parent: HTMLElement, text: string) {
-  const codePattern = /`([^`\n]+)`/g;
-  let lastIndex = 0;
-  let match = codePattern.exec(text);
-  while (match !== null) {
-    if (match.index > lastIndex) {
-      parent.append(document.createTextNode(text.slice(lastIndex, match.index)));
-    }
-    parent.append(el('code', undefined, match[1]!));
-    lastIndex = match.index + match[0].length;
-    match = codePattern.exec(text);
-  }
-  if (lastIndex < text.length) {
-    parent.append(document.createTextNode(text.slice(lastIndex)));
-  }
-}
-
 let currentState: WorkbenchViewModel = { mode: 'loading', branch: null, cards: [], applied: [], branches: [] };
 let activeTab: WorkbenchTab = 'active';
 let hoveredTaskId: string | undefined;
@@ -130,7 +110,7 @@ interface ComposerController {
   completeFailed(): void;
 }
 
-function createComposerController(options: { ariaLabel: string; sendTitle: string; actionType: 'create-task' | 'create-plan-task' }): ComposerController {
+function createComposerController(options: { ariaLabel: string; sendTitle: string }): ComposerController {
   const card = el('div', 'composer-card hidden');
   const input = el('textarea', 'composer-input');
   input.rows = 1;
@@ -232,7 +212,7 @@ function createComposerController(options: { ariaLabel: string; sendTitle: strin
     controller.pendingRequestId = requestId;
     controller.pendingPrompt = prompt;
     controller.syncLayout();
-    post({ type: options.actionType, requestId, prompt });
+    post({ type: 'create-task', requestId, prompt });
   };
 
   input.addEventListener('pointerdown', () => history.breakChain());
@@ -277,7 +257,7 @@ function createComposerController(options: { ariaLabel: string; sendTitle: strin
   return controller;
 }
 
-// Persistent root elements so typing in either composer is never interrupted by background card updates.
+// Persistent root elements so typing in the composer is never interrupted by background card updates.
 const root = document.getElementById('root')!;
 const container = el('div', 'workbench');
 const bannerError = el('div', 'banner-error hidden');
@@ -290,11 +270,10 @@ setupButton.type = 'button';
 setupButton.addEventListener('click', () => post({ type: 'configure-acp' }));
 setupCard.append(setupText, setupButton);
 
-// Front Face: Task composer + segmented status tabs + task cards
+// Task composer + segmented status tabs + task cards
 const taskComposer = createComposerController({
   ariaLabel: 'New task description',
   sendTitle: 'Start Task (Enter)',
-  actionType: 'create-task',
 });
 
 const tabStrip = el('div', 'tab-strip hidden');
@@ -344,19 +323,7 @@ const cardsList = el('div', 'cards-list hidden');
 const tabList = el('div', 'tab-list hidden');
 tabPanel.append(emptyHint, cardsList, tabList);
 
-// Back Face: Plan composer + in-place plan review cards + structured branch plan sheet
-const planFace = el('div', 'plan-face hidden');
-const planComposer = createComposerController({
-  ariaLabel: 'Plan description',
-  sendTitle: 'Start Planning (Enter)',
-  actionType: 'create-plan-task',
-});
-planComposer.card.classList.remove('hidden');
-const planCardsList = el('div', 'cards-list hidden');
-const planBody = el('div');
-planFace.append(planComposer.card, planCardsList, planBody);
-
-container.append(bannerError, setupCard, taskComposer.card, tabStrip, tabPanel, planFace);
+container.append(bannerError, setupCard, taskComposer.card, tabStrip, tabPanel);
 root.replaceChildren(container);
 
 function hoverButtons(taskId: string): HTMLElement {
@@ -519,7 +486,7 @@ function appendFileList(containerNode: HTMLElement, taskId: string, files: reado
   const filesBox = el('div', 'card__files');
   filesBox.setAttribute('role', 'tree');
   filesBox.setAttribute('aria-label', 'Changed files');
-  renderFileTreeNodes(filesBox, buildFileTree(files, currentState.branch), taskId, runId);
+  renderFileTreeNodes(filesBox, buildFileTree(files), taskId, runId);
   containerNode.append(filesBox);
 }
 
@@ -855,127 +822,6 @@ function buildBranchGroup(group: WorkbenchBranchGroup): HTMLElement {
   return wrap;
 }
 
-function openStepReviewDiff(taskId: string) {
-  const card = currentState.cards.find((item) => item.id === taskId);
-  if (!card) return;
-  if (card.candidates?.length) {
-    const active = pickActiveCandidate(card);
-    const targetFile = active.files.find((f) => f.path !== 'warden:plan.md') ?? active.files[0];
-    if (targetFile) {
-      post({ type: 'open-diff', taskId: card.id, path: targetFile.path, runId: active.runId });
-    }
-    return;
-  }
-  const targetFile = card.files.find((f) => f.path !== 'warden:plan.md') ?? card.files[0];
-  if (targetFile) {
-    post({ type: 'open-diff', taskId: card.id, path: targetFile.path });
-  }
-}
-
-function buildPlanSheet(plan: WorkbenchPlanView): HTMLElement {
-  const sheet = el('section', 'plan-sheet');
-  const head = el('div', 'plan-head');
-  const headTop = el('div', 'plan-head__top');
-  const title = el('div', 'plan-title', plan.title);
-
-  const iconActions = el('div', 'plan-icon-actions');
-  const editBtn = el('button', 'mini-icon-btn');
-  editBtn.type = 'button';
-  editBtn.title = 'Open Plan in Editor';
-  editBtn.setAttribute('aria-label', 'Open Plan in Editor');
-  editBtn.append(iconSpan('edit'));
-  editBtn.addEventListener('click', () => post({ type: 'open-plan-editor' }));
-
-  const clearBtn = el('button', 'mini-icon-btn');
-  clearBtn.type = 'button';
-  clearBtn.title = 'Clear Plan';
-  clearBtn.setAttribute('aria-label', 'Clear Plan');
-  clearBtn.append(iconSpan('trash'));
-  clearBtn.addEventListener('click', () => post({ type: 'clear-plan' }));
-
-  iconActions.append(editBtn, clearBtn);
-  headTop.append(title, iconActions);
-  head.append(headTop);
-
-  if (plan.summary) {
-    head.append(el('div', 'plan-summary', plan.summary));
-  }
-
-  if (plan.totalSteps > 0) {
-    const progress = el('div', 'plan-progress');
-    const track = el('div', 'plan-progress__track');
-    const fill = el('div', 'plan-progress__fill');
-    const pct = Math.max(0, Math.min(100, Math.round((plan.completedSteps / plan.totalSteps) * 100)));
-    fill.style.width = `${pct}%`;
-    track.append(fill);
-    progress.append(track, el('span', 'plan-progress__count', `${plan.completedSteps}/${plan.totalSteps} complete`));
-    head.append(progress);
-  }
-
-  sheet.append(head);
-
-  for (const section of plan.sections) {
-    if (section.heading) {
-      sheet.append(el('div', 'plan-group-band', section.heading));
-    }
-    if (section.notes) {
-      sheet.append(el('div', 'plan-section-notes', section.notes));
-    }
-    for (const step of section.steps) {
-      const row = el('div', `plan-row${step.status === 'done' ? ' plan-row--done' : ''}`);
-      const glyph = el('span', 'plan-row__glyph');
-      if (step.status === 'done') {
-        glyph.append(iconSpan('passFilled', 'icon--passed'));
-      } else if (step.status === 'review') {
-        glyph.append(iconSpan('stepReview', 'icon--accent'));
-      } else if (step.status === 'running') {
-        glyph.append(iconSpan('spinner', 'icon--accent spin'));
-      } else {
-        glyph.append(iconSpan('stepTodo'));
-      }
-
-      const textSpan = el('span', 'plan-row__text');
-      appendInlineCodeText(textSpan, step.text);
-      row.append(glyph, textSpan);
-
-      if (step.status === 'todo') {
-        const startBtn = el('button', 'plan-start-btn', 'Start');
-        startBtn.type = 'button';
-        startBtn.title = 'Start this step in the background';
-        startBtn.addEventListener('click', () => post({ type: 'start-plan-step', line: step.line, stepText: step.text }));
-        row.append(startBtn);
-      } else if (step.status === 'review') {
-        if (step.taskId) {
-          const reviewBtn = el('button', 'plan-row__status plan-row__status--review', 'Review');
-          reviewBtn.type = 'button';
-          reviewBtn.title = 'Open review diff';
-          const linkedTaskId = step.taskId;
-          reviewBtn.addEventListener('click', () => openStepReviewDiff(linkedTaskId));
-          row.append(reviewBtn);
-        } else {
-          row.append(el('span', 'plan-row__status plan-row__status--review', 'Review'));
-        }
-      } else if (step.status === 'running') {
-        row.append(el('span', 'plan-row__status', 'Running'));
-      }
-
-      sheet.append(row);
-    }
-  }
-
-  return sheet;
-}
-
-function buildBarePlanEmpty(branch: string | null): HTMLElement {
-  const empty = el('div', 'bare-empty');
-  empty.append(el('span', 'bare-empty__label', branch ? `No plan on ${branch}.` : 'No plan yet.'));
-  const openLink = el('button', 'bare-empty__link', '+ Open in editor');
-  openLink.type = 'button';
-  openLink.addEventListener('click', () => post({ type: 'open-plan-editor' }));
-  empty.append(openLink);
-  return empty;
-}
-
 function renderCardsWithScrollAnchor(listEl: HTMLElement, visibleCards: readonly WorkbenchTaskCard[]) {
   const focusBefore = captureCardFocusDescriptor(listEl);
   const anchorTaskId = focusBefore?.taskId ?? hoveredTaskId;
@@ -1020,12 +866,10 @@ function render() {
   setupCard.classList.toggle('hidden', state.mode !== 'setup');
 
   const ready = state.mode === 'ready';
-  const isPlanFace = ready && state.face === 'plan';
 
-  taskComposer.card.classList.toggle('hidden', !ready || isPlanFace);
-  tabStrip.classList.toggle('hidden', !ready || isPlanFace);
-  tabPanel.classList.toggle('hidden', !ready || isPlanFace);
-  planFace.classList.toggle('hidden', !isPlanFace);
+  taskComposer.card.classList.toggle('hidden', !ready);
+  tabStrip.classList.toggle('hidden', !ready);
+  tabPanel.classList.toggle('hidden', !ready);
 
   if (!ready) {
     return;
@@ -1035,23 +879,6 @@ function render() {
   const multiOn = Boolean(state.multiRunEnabled && configuredCount > 0);
   taskComposer.input.placeholder = state.branch ? `New task on ${state.branch}…` : 'New task…';
   taskComposer.syncMultiRun(multiOn, configuredCount);
-  planComposer.input.placeholder = state.branch ? `Plan on ${state.branch}…` : 'Plan…';
-  planComposer.syncMultiRun(multiOn, configuredCount);
-
-  if (isPlanFace) {
-    planComposer.syncLayout();
-    const visiblePlanCards = state.planCards ?? [];
-    renderCardsWithScrollAnchor(planCardsList, visiblePlanCards);
-    if (state.plan) {
-      planBody.replaceChildren(buildPlanSheet(state.plan));
-    } else if (visiblePlanCards.length === 0) {
-      planBody.replaceChildren(buildBarePlanEmpty(state.branch));
-    } else {
-      planBody.replaceChildren();
-    }
-    return;
-  }
-
   taskComposer.syncLayout();
 
   const counts = computeWorkbenchTabCounts(state);
@@ -1113,7 +940,6 @@ window.addEventListener('message', (event: MessageEvent<WorkbenchHostMessage>) =
   if (message.type === 'state') {
     currentState = message.state;
     taskComposer.history.syncEntries(message.state.inputHistory);
-    planComposer.history.syncEntries(message.state.planInputHistory);
     render();
   } else if (message.type === 'task-created') {
     if (message.requestId === taskComposer.pendingRequestId) {
@@ -1122,18 +948,13 @@ window.addEventListener('message', (event: MessageEvent<WorkbenchHostMessage>) =
         activeTab = 'active';
         render();
       }
-    } else if (message.requestId === planComposer.pendingRequestId) {
-      planComposer.completeCreated();
     }
   } else if (message.type === 'task-create-failed') {
     if (message.requestId === taskComposer.pendingRequestId) {
       taskComposer.completeFailed();
-    } else if (message.requestId === planComposer.pendingRequestId) {
-      planComposer.completeFailed();
     }
   } else if (message.type === 'focus-composer') {
-    if (currentState.face === 'plan') planComposer.input.focus();
-    else taskComposer.input.focus();
+    taskComposer.input.focus();
   } else if (message.type === 'prefill-composer') {
     taskComposer.history.setDraft(message.prompt);
     taskComposer.input.value = message.prompt;

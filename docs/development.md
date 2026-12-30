@@ -32,8 +32,8 @@ and the custom-agent example, and no sources or native addons. `packages/cli/pac
 
 | Directory | Responsibility |
 | --- | --- |
-| `packages/engine` | `TaskStore` (`tasks.ts`), `RunStore` and `DataDirectoryWatcher` (`runs.ts`), stateless turn and decision coordinator (`coordinator.ts`), `PlanStore` (`plan-store.ts`), `withFileLock` (`lock.ts`), branch detection, error codes, process liveness, stateless edit sessions and MCP edit tools (`edits/`), and headless ACP client/permissions (`acp/`) |
-| `packages/shared` | Domain types, edit-list records and matching, branch-plan parsing (`plan.ts`), `TODO` parsing, task ordering and diagnostic logging |
+| `packages/engine` | `TaskStore` (`tasks.ts`), `RunStore` and `DataDirectoryWatcher` (`runs.ts`), stateless turn and decision coordinator (`coordinator.ts`), `withFileLock` (`lock.ts`), branch detection, error codes, process liveness, stateless edit sessions and MCP edit tools (`edits/`), and headless ACP client/permissions (`acp/`) |
+| `packages/shared` | Domain types, edit-list records and matching, `TODO` parsing, task ordering and diagnostic logging |
 | `packages/cli` | Published npm CLI (`@xbghc/warden`): user-level config loader (`config.ts`), Myers unified diff formatter (`diff.ts`), delta launcher for `warden diff` on a terminal (`pager.ts`), argument parser (`args.ts`), detached/waited task and review commands that never prompt (`runner.ts`) and stdio JSON-RPC host (`rpc.ts`) |
 | `packages/nvim` | Zero-dependency Neovim 0.10+ plugin (`warden.nvim`): Floating Cockpit (`cockpit.lua`), fullscreen native `:diffthis` review tabpage and inline comments (`diff.lua`), async JSON-RPC client (`rpc.lua`) and statusline component (`statusline.lua`) |
 | `packages/vscode` | Workbench card view (`webview/`), sidebar provider, agent menu, review documents, inline diff comments and VS Code settings/conversation host (`acp/`) |
@@ -223,11 +223,6 @@ checks:
   subprocesses inside one task card, isolates each candidate's diff snapshot, targeted **Reject**
   and individual **Stop**, and automatically terminates all sibling candidate subprocesses when any
   candidate is accepted;
-- Two-Sided Workbench & Plan view: user-controlled flipping (**Switch to Plan View** / **Switch to
-  Tasks View**) with zero automatic view jumps, drafting and revising `warden:plan.md` via native
-  `.md` diff and inline diff comments, dispatching planned checklist steps (`Start` → `running` →
-  `review` → `done` with atomic code + plan updates), live editor sync via **Open Plan in Editor**,
-  branch plan isolation, and **Clear Plan…**;
 - stateless CLI → VS Code live interop and window-reload persistence: detached CLI tasks appear
   live in the VS Code sidebar and apply from VS Code, persisted **Ready for Review** submissions
   survive reload, and interrupted turns reconcile as **Failed**.

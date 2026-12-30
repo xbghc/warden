@@ -2,7 +2,6 @@ import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 import type Anthropic from '@anthropic-ai/sdk';
 import {
-  PlanStore,
   RunStore,
   TaskStore,
   acceptPersistedCandidate,
@@ -105,7 +104,6 @@ interface LocalCandidateTurn {
 interface FolderStores {
   tasks: TaskStore;
   runs: RunStore;
-  plans: PlanStore;
 }
 
 /**
@@ -186,8 +184,7 @@ export class AcpConversations {
     if (!existing) {
       const tasks = new TaskStore(folder, undefined, this.log);
       const runs = new RunStore(folder, tasks.directory, this.log);
-      const plans = new PlanStore(folder, tasks.directory, this.log);
-      existing = { tasks, runs, plans };
+      existing = { tasks, runs };
       this.stores.set(folder, existing);
     }
     return existing;
@@ -247,7 +244,6 @@ export class AcpConversations {
       token,
       tasks: stores.tasks,
       runs: stores.runs,
-      plans: stores.plans,
       resolveProfile: (profileId) => this.profile(profileId),
       allowedTools: () => readAllowedTools(),
       client: this.client,
@@ -306,13 +302,7 @@ export class AcpConversations {
   }
 
   /** Persists a newly created task's candidate slots in `RunStore` and starts their stateless turns. */
-  async start(
-    folder: string,
-    taskId: string,
-    prompt: string,
-    candidateSpecs?: readonly TaskCandidateSpec[],
-    options?: { isPlanTask?: boolean; stepKey?: string },
-  ): Promise<void> {
+  async start(folder: string, taskId: string, prompt: string, candidateSpecs?: readonly TaskCandidateSpec[]): Promise<void> {
     if (this.closed || !vscode.workspace.isTrusted) throw new Error('Open and trust a workspace first.');
     const tKey = this.taskKey(folder, taskId);
     if (this.deleting.has(tKey)) throw new Error('This task is being deleted.');
@@ -359,8 +349,6 @@ export class AcpConversations {
       schemaVersion: 1,
       taskId,
       prompt,
-      kind: options?.isPlanTask ? 'plan' : 'task',
-      ...(options?.stepKey ? { stepKey: options.stepKey } : {}),
       multi,
       named: false,
       userRenamed: false,
@@ -612,7 +600,6 @@ export class AcpConversations {
       runSelector: runId,
       tasks: stores.tasks,
       runs: stores.runs,
-      plans: stores.plans,
       log: this.log,
     });
     if (outcome.applied) {

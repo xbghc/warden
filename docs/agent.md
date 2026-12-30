@@ -11,7 +11,7 @@ enforces as much of it as it can.
 | --- | --- | --- |
 | Model reached through | An ACP agent process configured in `warden.acpAgents` | The Anthropic Messages API, called by Warden |
 | Model and session options | `model`, `mode`, `thoughtLevel` and `configOptions` in the `warden.acpAgents` profile | `warden.anthropicModel` |
-| Tools the model has | The agent's own, plus Warden's MCP tools (`add_edit`, `add_file`, `remove_edit`, `submit`, `set_title`, `read_plan`) | Nine supplied by Warden: read, list, search and the six task/plan tools |
+| Tools the model has | The agent's own, plus Warden's MCP tools (`add_edit`, `add_file`, `remove_edit`, `submit`, `set_title`) | Eight supplied by Warden: read, list, search and the five task/edit tools |
 | Can the model write or run commands | Only if the agent does so without asking; requests are declined | No such tool exists |
 | Permission prompts | None: configured tools are approved once and all others declined | None |
 | How long `submit` waits | Returns immediately after saving the submission to disk | Returns immediately after saving the submission to disk |
@@ -44,7 +44,7 @@ writable and stdio untouched. Warden has tested no particular launcher and suppl
    terminal method, and announce boolean config options, notices and context compaction. A task
    session also announces the `_meta.terminal_output_delta` convention.
 2. `session/new` with the user's folder as `cwd`. A task session names one stdio entry in
-   `mcpServers`, the relay to Warden's six tools; the workbench connection sends an empty
+   `mcpServers`, the relay to Warden's five tools; the workbench connection sends an empty
    list and no prompt.
 3. Its instructions, as an appended system prompt when the agent advertises
    `agentCapabilities.sessionCapabilities.systemPrompt`, and otherwise as visible text on the task
@@ -75,9 +75,9 @@ A relay that cannot reach Warden exits with the reason on its stderr, prefixed `
 There are no interactive permission prompts. Warden answers every `session/request_permission`
 immediately in this order:
 
-1. Warden's own six MCP tools (`add_edit`, `add_file`, `remove_edit`, `submit`, `set_title`,
-   `read_plan`), when carrying no diff or terminal content and not of kind `execute`, get the
-   offered unique `allow_once` option.
+1. Warden's own five MCP tools (`add_edit`, `add_file`, `remove_edit`, `submit`, `set_title`),
+   when carrying no diff or terminal content and not of kind `execute`, get the offered unique
+   `allow_once` option.
 2. A request of kind `edit`, `delete`, `move` or `execute`, or one carrying a diff or terminal
    content, gets the offered `reject_once` option, or is cancelled when none is offered.
 3. Every other request is matched against the profile's `allowedTools`, or `warden.acpAllowedTools`

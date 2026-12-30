@@ -20,7 +20,7 @@ const tool = (name: string, description: string, properties: Record<string, obje
   input_schema: { type: 'object', properties, required },
 });
 
-/** The complete tool surface: three ways to read the user's files and six task/edit tools. No commands. */
+/** The complete tool surface: three ways to read the user's files and five task/edit tools. No commands. */
 export const AGENT_TOOLS: Anthropic.Tool[] = [
   tool('read_file', 'Read a text file. Always returns the file as the user has it, without your edits.', { path: string }, ['path']),
   tool('list_files', 'List the entries of a directory. Use "." for the project folder.', { path: string }, ['path']),

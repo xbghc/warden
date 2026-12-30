@@ -18,11 +18,10 @@ It offers the agent no filesystem and no terminal. There are no `fs/read_text_fi
 needs them does not fit.
 
 The agent reads the user's folder with its own tools and changes nothing there. It names the task
-and proposes through six tools that Warden serves (`set_title`, `read_plan`, `add_edit`,
-`add_file`, `remove_edit`, `submit`), and files are written only when the user accepts a
-submission. Each task run starts one local MCP server for those tools
-(`packages/engine/src/edits/mcp.ts`) and names it as the only stdio entry in `mcpServers` of
-`session/new`.
+and proposes through five tools that Warden serves (`set_title`, `add_edit`, `add_file`,
+`remove_edit`, `submit`), and files are written only when the user accepts a submission. Each task
+run starts one local MCP server for those tools (`packages/engine/src/edits/mcp.ts`) and names it as
+the only stdio entry in `mcpServers` of `session/new`.
 
 A task session runs with the user's folder, the first VS Code workspace folder, as the working
 directory of its process and session. That gives the agent its project; it does not confine what a
@@ -34,9 +33,9 @@ Every `session/request_permission` is answered immediately (`decidePermission` i
 `packages/engine/src/acp/read-permissions.ts`), merging any earlier `tool_call` or
 `tool_call_update` state for the same `toolCallId`:
 
-- Warden's own six MCP tools (`set_title`, `read_plan`, `add_edit`, `add_file`, `remove_edit`,
-  `submit`), without diff or terminal content and not of kind `execute`, `delete` or `move`,
-  receive the unique `allow_once` option.
+- Warden's own five MCP tools (`set_title`, `add_edit`, `add_file`, `remove_edit`, `submit`),
+  without diff or terminal content and not of kind `execute`, `delete` or `move`, receive the unique
+  `allow_once` option.
 - Requests of kind `edit`, `delete`, `move` or `execute`, and any request whose tool call carries
   diff or terminal content, receive `reject_once`, or the cancelled outcome when none is offered.
 - All other requests are tested against the profile's `allowedTools` or `warden.acpAllowedTools`
@@ -58,15 +57,14 @@ saved task list first. A deleted task therefore cannot receive a prompt or an ap
 
 ## Instructions
 
-Every ACP task session receives Warden's instructions (`EDIT_INSTRUCTIONS` for code tasks or
-`PLAN_INSTRUCTIONS` for planning tasks, in `packages/engine/src/edits/instructions.ts`). They say
-that edits take effect only when the user accepts them, that there is no follow-up chat so the
-agent must not stop to ask questions before calling `submit`, that `submit` saves the proposal
-statelessly and completes the turn immediately, that the agent always reads the original files, how
-to use Warden's six tools, and how to update a pre-loaded edit list in a `[Warden Revision Turn]`
-when the user leaves comments or an edit no longer matches the current files. The instruction text
-is fixed. It contains no path, task title, credential or file state, and it neither authorizes a
-tool nor supplies a sandbox.
+Every ACP task session receives Warden's instructions (`EDIT_INSTRUCTIONS` in
+`packages/engine/src/edits/instructions.ts`). They say that edits take effect only when the user
+accepts them, that there is no follow-up chat so the agent must not stop to ask questions before
+calling `submit`, that `submit` saves the proposal statelessly and completes the turn immediately,
+that the agent always reads the original files, how to use Warden's five tools, and how to update a
+pre-loaded edit list in a `[Warden Revision Turn]` when the user leaves comments or an edit no
+longer matches the current files. The instruction text is fixed. It contains no path, task title,
+credential or file state, and it neither authorizes a tool nor supplies a sandbox.
 
 When `initialize` advertises an object at `agentCapabilities.sessionCapabilities.systemPrompt`,
 Warden sends `systemPrompt: { mode: "append", content: [{ type: "text", text: ... }] }` with
@@ -170,7 +168,7 @@ the environment.
 
 There is no profile, agent process, permission request or authentication step, and the workbench
 needs no connection before a task can be created. Creating a task starts the turn immediately; the
-model has only the nine read and task/edit tools Warden supplies, listed in [Edit lists](edits.md).
+model has only the eight read and task/edit tools Warden supplies, listed in [Edit lists](edits.md).
 **Stop Task** aborts the request in flight.
 
 ## Implementation and verification

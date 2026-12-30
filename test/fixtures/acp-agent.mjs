@@ -249,30 +249,6 @@ async function handleWorkbenchPrompt(id, text) {
         answer(id, 'Updated footer');
         return;
       }
-
-      if (text.includes('Original task request:\nPlan ')) {
-        const planEditId = byPath.get('warden:plan.md') ?? 1;
-        await mcp.call('remove_edit', { id: planEditId });
-        const latestPlan = (await mcp.call('read_plan', {})).result?.content?.[0]?.text ?? '';
-        if (latestPlan.startsWith('No plan exists')) {
-          await mcp.call('add_file', {
-            path: 'warden:plan.md',
-            content: text.includes('Add third step')
-              ? '# Release Plan\n\nCoordinate greeting rollout.\n\n## Steps\n- [ ] Update greeting header\n- [ ] Add rollout note\n- [ ] Verify release notes\n'
-              : '# Release Plan\n\nCoordinate greeting rollout (revised).\n\n## Steps\n- [ ] Update greeting header\n- [ ] Add rollout note\n',
-          });
-        } else {
-          const lastLine = latestPlan.trimEnd().split('\n').at(-1) ?? '';
-          await mcp.call('add_edit', {
-            path: 'warden:plan.md',
-            old_text: lastLine,
-            new_text: `${lastLine}\n- [ ] Follow-up check`,
-          });
-        }
-        await mcp.call('submit', { summary: 'Revised branch release plan' });
-        answer(id, 'Updated branch plan');
-        return;
-      }
     }
 
     if (text.startsWith('Long verbose prompt:')) {
@@ -360,39 +336,6 @@ async function handleWorkbenchPrompt(id, text) {
       await mcp.call('add_file', { path: 'notes/branch.txt', content: 'Branch\n' });
       await mcp.call('submit', { summary: 'Add a note' });
       answer(id, 'Submitted branch note');
-      return;
-    }
-    if (text.startsWith('Plan ')) {
-      const planRead = await mcp.call('read_plan', {});
-      const currentPlan = planRead.result?.content?.[0]?.text ?? '';
-      if (currentPlan.startsWith('No plan exists')) {
-        await mcp.call('add_file', {
-          path: 'warden:plan.md',
-          content: '# Release Plan\n\nCoordinate greeting rollout.\n\n## Steps\n- [ ] Update greeting header\n- [ ] Add rollout note\n',
-        });
-      } else {
-        await mcp.call('add_edit', {
-          path: 'warden:plan.md',
-          old_text: '- [ ] Add rollout note',
-          new_text: '- [ ] Add rollout note\n- [ ] Verify release notes',
-        });
-      }
-      await mcp.call('submit', { summary: 'Propose branch release plan' });
-      answer(id, 'Updated branch plan');
-      return;
-    }
-    if (text.startsWith('Implement this planned step and mark it complete ([x]) in warden:plan.md:')) {
-      const stepMatch = /-\s+\[\s\]\s+([^\r\n]+)/.exec(text);
-      const stepText = stepMatch ? stepMatch[1].trim() : 'Update greeting header';
-      await mcp.call('read_plan', {});
-      await mcp.call('add_file', { path: 'notes/planned-step.txt', content: `Completed: ${stepText}\n` });
-      await mcp.call('add_edit', {
-        path: 'warden:plan.md',
-        old_text: `- [ ] ${stepText}`,
-        new_text: `- [x] ${stepText}`,
-      });
-      await mcp.call('submit', { summary: `Implement ${stepText}` });
-      answer(id, `Completed step: ${stepText}`);
       return;
     }
   } finally {

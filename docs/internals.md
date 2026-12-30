@@ -14,7 +14,6 @@ hex digits of the SHA-1 of the folder path.
 | `tasks.json` | `{ schemaVersion: 3, tasks: Task[] }` in the user's order | `TaskStore` in `packages/engine/src/tasks.ts` |
 | `runs/<taskId>.json` | Stateless task prompt, candidate slots, phase (`running`, `review`, `stopped`, `rejected`, `no_submission`, `failed`), worker PID/token, persisted submission summary and queued comments | `RunStore` in `packages/engine/src/runs.ts` |
 | `edits/<taskId>.json` (or `edits/<taskId>.run-<N>.json` in Multi-Run) | A task or candidate run's edit list, `{ schemaVersion: 1, nextId, records }` | `fileEditStore` in `packages/engine/src/edits/session.ts` |
-| `plans/<branchHash>/<slug>.md` (or `plans/no-branch/plan.md`) | Branch-scoped Markdown planning document exposed to edit tools as `warden:plan.md` | `PlanStore` in `packages/engine/src/plan-store.ts`, `applyEditList`, or the user's editor |
 
 A task is `{ id, title, createdAt, agent, status, branch }`. `agent` is `{ kind: 'acp' }` or
 `{ kind: 'anthropic', model }`; `status` is `open` or `applied`; `branch` is the branch name checked
@@ -33,12 +32,10 @@ owner's process id. A waiter reclaims a lock whose owner has exited (comparing t
 modification time against host boot and OS process start time), or one that never recorded a valid
 owner within two seconds, by renaming it away first, so two waiters cannot both reclaim it. A lock
 held by a live process is reported as `operation_locked` after five seconds. Accepting a submission
-serializes per folder under `apply.lock`, then `runs/<taskId>.json.lock`, `${planFile}.lock` (when
-`warden:plan.md` is updated) and `tasks.json.lock`.
+serializes per folder under `apply.lock`, then `runs/<taskId>.json.lock` and `tasks.json.lock`.
 
-Review snapshots, the selected Workbench face (`warden.viewFace`) and composer input histories
-(`warden.inputHistory`, `warden.planInputHistory`) live in VS Code's own workspace storage.
-Snapshots that no open tab refers to are removed at startup.
+Review snapshots and composer input history (`warden.inputHistory`) live in VS Code's own workspace
+storage. Snapshots that no open tab refers to are removed at startup.
 
 Persisted `Ready for Review` submissions (`runs/<taskId>.json` + `edits/<taskId>.json`) survive
 window reloads and process exits, and are shared live across the CLI, VS Code and Neovim through
@@ -58,32 +55,28 @@ writes, and only after the user explicitly accepted that submission (`Accept` in
 or `warden accept` in the CLI). Acceptance reads every target directly from disk, matches every
 saved edit again with zero model calls, and writes nothing if one fails.
 New workspace files are created with an exclusive flag, so a file that appeared in the meantime is
-not replaced; accepted changes to `warden:plan.md` write atomically to that branch's external plan
-file in the folder's Warden data directory (`replaceFile`). If a write fails midway the error names
-the files already written; there is no rollback.
+not replaced. If a write fails midway the error names the files already written; there is no
+rollback.
 
-**Paths.** Tool paths are relative to the user's folder (`resolveInRoot`), with the single exception
-of the exact virtual identifier `warden:plan.md`, which resolves only to the `planFile` configured
-for that task's branch by `PlanStore`. Any other path is refused when it leaves the folder, when an
-existing parent resolves outside it through a symlink, or when any lexical or post-`realpath`
-segment names `.git` (case-insensitively, including Windows trailing-dot and `git~*` aliases). The
-read tools of the `anthropic` channel use `resolveInRoot` and `lstat` (never following symlinks),
-while `read_plan` reads only the branch `planFile`.
+**Paths.** Tool paths are relative to the user's folder (`resolveInRoot`). Virtual `warden:*` scheme
+URIs and paths that leave the folder, have an existing parent that resolves outside it through a
+symlink, or contain any lexical or post-`realpath` segment naming `.git` (case-insensitively,
+including Windows trailing-dot and `git~*` aliases) are refused. The read tools of the `anthropic`
+channel use `resolveInRoot` and `lstat` (never following symlinks).
 
-**What the agent can do.** On the `anthropic` channel the model has nine tools and nothing else:
-read a file, list files, search files, `read_plan`, `set_title` and the four edit tools. On the
-`acp` channel the agent process is the user's own tool with its own file and command tools; Warden
-cannot remove them. It declines the permission requests it receives for edits, deletions, moves and
-commands, which stops an agent that asks first and does not stop one that does not. Select the
-agent's read-only or ask-first mode. Warden does not sandbox the process.
+**What the agent can do.** On the `anthropic` channel the model has eight tools and nothing else:
+read a file, list files, search files, `set_title` and the four edit tools. On the `acp` channel the
+agent process is the user's own tool with its own file and command tools; Warden cannot remove them.
+It declines the permission requests it receives for edits, deletions, moves and commands, which
+stops an agent that asks first and does not stop one that does not. Select the agent's read-only or
+ask-first mode. Warden does not sandbox the process.
 
 **Tool permissions.** There are no interactive permission dialogs. On the `acp` channel Warden
-approves its own six MCP tools (`add_edit`, `add_file`, `remove_edit`, `submit`, `set_title`,
-`read_plan`) once, declines mutating and command requests (`edit`, `delete`, `move`, `execute`, diff
-and terminal content), and approves other tools once only when matched by the profile's
-`allowedTools` or `warden.acpAllowedTools` (`["*"]` by default) after validating the task binding.
-Persistent approvals (`allow_always`) are never selected, and an invalid allowlist setting fails
-closed.
+approves its own five MCP tools (`add_edit`, `add_file`, `remove_edit`, `submit`, `set_title`) once,
+declines mutating and command requests (`edit`, `delete`, `move`, `execute`, diff and terminal
+content), and approves other tools once only when matched by the profile's `allowedTools` or
+`warden.acpAllowedTools` (`["*"]` by default) after validating the task binding. Persistent approvals
+(`allow_always`) are never selected, and an invalid allowlist setting fails closed.
 
 **The checked-out branch.** Warden reads the `HEAD` file of the folder's repository, following the
 pointer file of a linked worktree, and watches that directory for a replaced `HEAD`. It reads nothing
@@ -128,6 +121,5 @@ neither `warden rpc` nor the VS Code extension launches it.
 extension host environment. Warden stores no key. ACP profile environment values are kept out of
 diagnostic logs.
 
-**Content sent to a model.** Task descriptions, `TODO` comments, the current branch plan (`read_plan`)
-and file content the agent reads leave the machine through the chosen channel. Warden does not scan
-files for secrets.
+**Content sent to a model.** Task descriptions, `TODO` comments and file content the agent reads
+leave the machine through the chosen channel. Warden does not scan files for secrets.

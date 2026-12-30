@@ -24,8 +24,8 @@ The CLI (`@xbghc/warden`) runs on Node.js 20+ without prompting (only `warden di
 opens a pager, when [delta](https://github.com/dandavison/delta) is installed), reads
 `~/.config/warden/config.json` (or falls back to `warden.*` entries in your global VS Code User
 `settings.json`), launches tasks in the background by default (`--wait` to wait for submission),
-and shares live running tasks, persisted **Ready for Review** submissions, edit lists and branch
-plans with the VS Code extension and Neovim plugin.
+and shares live running tasks, persisted **Ready for Review** submissions and edit lists with the
+VS Code extension and Neovim plugin.
 
 ### Neovim plugin (`warden.nvim`)
 
@@ -70,16 +70,14 @@ code --install-extension packages/vscode/warden-1.17.0.vsix
 
 ## The loop
 
-1. **Start a task (or plan steps first).** Enter what should change in the sidebar composer (or
-   click **Implement with Warden** on a `TODO` or `FIXME` comment to pre-fill the composer), toggle
-   **Multi-Run (`N×`)** if desired (or pass `-M` / `--multi` in the CLI), and press **Enter** — or
-   flip the sidebar title bar to **Plan View** (`warden plan "<goal>"` in the CLI) to draft and
-   review a branch-scoped Markdown checklist outside your repo and **Start** steps one by one.
-   Nothing is copied or branched, and the agent starts immediately in its own card — or launches
-   all candidate slots configured in `warden.multiRunAgents` in parallel for the same task, using
-   different ACP profiles, Anthropic models or per-slot instructions without worktrees. Use **Stop**
-   on the card to stop a running task or candidate; if a run finishes without calling `submit`,
-   delete the card and create a clearer task.
+1. **Start a task.** Enter what should change in the sidebar composer (or click **Implement with
+   Warden** on a `TODO` or `FIXME` comment to pre-fill the composer), toggle **Multi-Run (`N×`)** if
+   desired (or pass `-M` / `--multi` in the CLI), and press **Enter**. Nothing is copied or
+   branched, and the agent starts immediately in its own card — or launches all candidate slots
+   configured in `warden.multiRunAgents` in parallel for the same task, using different ACP
+   profiles, Anthropic models or per-slot instructions without worktrees. Use **Stop** on the card
+   to stop a running task or candidate; if a run finishes without calling `submit`, delete the card
+   and create a clearer task.
 2. **Review.** When an agent calls `submit`, the submission is persisted statelessly on disk and
    its agent process closes immediately. The task card shows **Ready for Review** across VS Code,
    Neovim and `warden diff` / `warden list` (even across window reloads or CLI → VS Code hand-off)

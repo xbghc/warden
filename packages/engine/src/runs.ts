@@ -56,8 +56,6 @@ export interface PersistedTaskRun {
   schemaVersion: 1;
   taskId: string;
   prompt: string;
-  kind: 'task' | 'plan';
-  stepKey?: string;
   multi: boolean;
   named?: boolean;
   namedByRunId?: string;
@@ -156,20 +154,23 @@ function parseCandidate(raw: unknown): PersistedCandidateState {
 
 export function parsePersistedTaskRun(value: unknown): PersistedTaskRun {
   if (!value || typeof value !== 'object') throw new WardenError(409, 'The saved task run state is invalid.', 'state_invalid');
-  const run = value as PersistedTaskRun;
+  // Tolerate and strip deprecated 1.16.x `kind` and `stepKey` fields when loading older open runs.
+  const raw = value as PersistedTaskRun & { kind?: unknown; stepKey?: unknown };
   if (
-    run.schemaVersion !== 1 ||
-    typeof run.taskId !== 'string' ||
-    !isSafeTaskId(run.taskId) ||
-    typeof run.prompt !== 'string' ||
-    (run.kind !== 'task' && run.kind !== 'plan') ||
-    typeof run.multi !== 'boolean' ||
-    !Array.isArray(run.candidates) ||
-    run.candidates.length === 0
+    raw.schemaVersion !== 1 ||
+    typeof raw.taskId !== 'string' ||
+    !isSafeTaskId(raw.taskId) ||
+    typeof raw.prompt !== 'string' ||
+    (raw.kind !== undefined && raw.kind !== 'task' && raw.kind !== 'plan') ||
+    (raw.stepKey !== undefined && typeof raw.stepKey !== 'string') ||
+    typeof raw.multi !== 'boolean' ||
+    !Array.isArray(raw.candidates) ||
+    raw.candidates.length === 0
   ) {
     throw new WardenError(409, 'The saved task run state is invalid.', 'state_invalid');
   }
-  for (const cand of run.candidates) parseCandidate(cand);
+  for (const cand of raw.candidates) parseCandidate(cand);
+  const { kind: _legacyKind, stepKey: _legacyStepKey, ...run } = raw;
   return run;
 }
 
@@ -319,10 +320,10 @@ function isTransientWatchFilename(name: string): boolean {
   return name.endsWith('.tmp') || name.endsWith('.lock') || name.endsWith('.stale') || name.includes('.lock.');
 }
 
-type WatchedDirKind = 'root' | 'json-records' | 'plans-root' | 'plan-branch';
+type WatchedDirKind = 'root' | 'json-records';
 
 /**
- * Watches `$XDG_DATA_HOME/warden/<id>/` (`tasks.json`, `runs/<id>.json`, `edits/<id>.json`, `plans/<branch>/<slug>.md`)
+ * Watches `$XDG_DATA_HOME/warden/<id>/` (`tasks.json`, `runs/<id>.json`, `edits/<id>.json`)
  * for changes written by sibling processes (such as detached CLI runs or another editor frontend),
  * ignoring lock directories, directory-self metadata events (such as macOS FSEvents `filename = null`
  * when `mkdir` creates a `.lock` directory) and atomic-rename `.tmp` files.
@@ -342,34 +343,13 @@ export class DataDirectoryWatcher {
     if (this.closed) return;
     const runsDir = path.join(this.directory, 'runs');
     const editsDir = path.join(this.directory, 'edits');
-    const plansDir = path.join(this.directory, 'plans');
-    const dirs = [this.directory, runsDir, editsDir, plansDir];
+    const dirs = [this.directory, runsDir, editsDir];
     await Promise.all(dirs.map((dir) => mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => undefined)));
     if (this.closed) return;
 
     this.watchDir(this.directory, 'root');
     this.watchDir(runsDir, 'json-records');
     this.watchDir(editsDir, 'json-records');
-    this.watchDir(plansDir, 'plans-root');
-    await this.syncPlanSubdirs(false);
-  }
-
-  private async syncPlanSubdirs(notifyOnNew: boolean): Promise<void> {
-    if (this.closed) return;
-    const plansDir = path.join(this.directory, 'plans');
-    const entries = await readdir(plansDir, { withFileTypes: true }).catch(() => []);
-    if (this.closed) return;
-    let added = false;
-    for (const entry of entries) {
-      if (entry.isDirectory() && !isTransientWatchFilename(entry.name)) {
-        const subDir = path.join(plansDir, entry.name);
-        if (!this.watchers.has(subDir)) {
-          this.watchDir(subDir, 'plan-branch');
-          added = true;
-        }
-      }
-    }
-    if (added && notifyOnNew) this.poke();
   }
 
   private watchDir(dir: string, kind: WatchedDirKind): void {
@@ -382,15 +362,7 @@ export class DataDirectoryWatcher {
           if (name === 'tasks.json') this.poke();
           return;
         }
-        if (kind === 'json-records') {
-          if (name.endsWith('.json')) this.poke();
-          return;
-        }
-        if (kind === 'plans-root') {
-          void this.syncPlanSubdirs(true);
-          return;
-        }
-        if (name.endsWith('.md')) this.poke();
+        if (name.endsWith('.json')) this.poke();
       });
       watcher.on('error', () => {
         watcher.close();

@@ -8,7 +8,7 @@ line-by-line review and inline comments.
 
 It has zero mandatory Lua plugin dependencies and connects over stdio JSON-RPC to `@xbghc/warden`
 (`warden rpc`), sharing `~/.config/warden/config.json` (falling back to global VS Code User
-`settings.json`) and the folder's saved tasks, live runs, persisted submissions and branch plans
+`settings.json`) and the folder's saved tasks, live runs and persisted submissions
 (`$XDG_DATA_HOME/warden/<id>/`) live with the `warden` CLI and the VS Code extension.
 
 ## Install
