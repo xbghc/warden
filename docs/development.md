@@ -164,7 +164,7 @@ credentials. It speaks ACP over real stdio and calls the MCP server named in its
 - `test/acp-read-permissions.test.ts` covers deterministic permission rules for Warden edit tools,
   mutating requests and `allowedTools` patterns.
 - `test/acp-diagnostics.test.ts` covers redaction and bounds.
-- `test/agent-menu.test.ts` covers the Configure ACP rows of each state.
+- `test/agent-menu.test.ts` covers the Configure Agent rows of each state.
 - `test/edit-tools.test.ts` covers the edit tools over ACP, the Messages API agent and `EditSession`.
 
 ## UI verification
@@ -185,8 +185,10 @@ a failed run.
 The host runs `test/vscode/suite.cjs` with the fixture agent configured as the ACP profile. It
 checks:
 
-- the workbench resolves its strict-CSP webview with the **Configure ACP** setup card and the agent
+- the workbench resolves its strict-CSP webview with the **Open Config** setup card and the agent
   menu shows **Not Configured** until an agent is ready;
+- **Open Config** creates `$XDG_CONFIG_HOME/warden/config.jsonc` and opens it directly in the
+  editor, and saving `"agent": "anthropic"` or an `"acpAgents"` profile updates the workbench live;
 - a connection that fails is announced once by a notification offering **Connect ACP**;
 - the ACP connection after a profile is saved;
 - immediate execution from the inline composer card (and **New Task**): trimmed title, `session/new`

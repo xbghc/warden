@@ -58,9 +58,7 @@ exports.run = async () => {
 
   const agentRows = () => workbench.agentRows().map((row) => [row.action, row.description]);
   assert.deepEqual(agentRows(), [
-    ['profiles', 'Not Configured'],
-    ['example', undefined],
-    ['channel', 'ACP'],
+    ['config', 'Not Configured'],
     ['output', undefined],
   ]);
   const alerts = [];
@@ -751,4 +749,92 @@ token -> refresh
   assert.match(planAlerts.at(-1), /"token" is marked done/);
   assert.equal(planTasks().length, 1);
   assert(!(await model()).inputHistory.some((entry) => entry.includes('one step of the plan')), 'the composer recalls no prompt the user did not write');
+
+  console.log(
+    'Checking Open Config: creates and opens config.jsonc directly, switches live to Anthropic API, reports broken JSONC, and shares config with CLI',
+  );
+  const configAlerts = [];
+  workbench.notify = async (message, ...actions) => {
+    configAlerts.push([message, actions]);
+    return undefined;
+  };
+  const expectedConfigPath = path.join(process.env.XDG_CONFIG_HOME, 'warden', 'config.jsonc');
+  assert.equal(await exists(expectedConfigPath), false, 'no config.jsonc exists before clicking Open Config');
+
+  await sendViewAction({ type: 'open-config' });
+  await eventually(
+    () => vscode.window.activeTextEditor?.document.uri.fsPath.toLowerCase() === expectedConfigPath.toLowerCase(),
+    'Open Config to create and focus config.jsonc directly in an editor tab',
+  );
+  const configEditor = vscode.window.activeTextEditor;
+  assert.match(configEditor.document.getText(), /"agent": "acp"/, 'generated config.jsonc includes commented channel field');
+  assert.match(configEditor.document.getText(), /"Test agent"/, 'generated config.jsonc seeds existing User settings');
+
+  const replaceConfigText = async (nextText) => {
+    const fullRange = new vscode.Range(configEditor.document.positionAt(0), configEditor.document.positionAt(configEditor.document.getText().length));
+    await configEditor.edit((edit) => edit.replace(fullRange, nextText));
+    await configEditor.document.save();
+  };
+
+  // Switching to Anthropic API in config.jsonc unlocks immediately and closes the ACP workbench connection.
+  await replaceConfigText('// Switch to Anthropic API\n{\n  "agent": "anthropic",\n  "anthropicModel": "claude-sonnet-4-6"\n}\n');
+  await eventually(
+    async () =>
+      workbench.state().channel === 'anthropic' &&
+      workbench.state().model === 'claude-sonnet-4-6' &&
+      workbench.state().ready === true &&
+      (await model()).mode === 'ready' &&
+      !agentRows().some(([action]) => action === 'processes'),
+    'saving agent: "anthropic" in config.jsonc to unlock the workbench immediately and close the ACP process',
+  );
+  assert.deepEqual(agentRows(), [
+    ['config', 'Anthropic API · claude-sonnet-4-6'],
+    ['output', undefined],
+  ]);
+
+  // Saving broken JSONC gates the workbench and announces the parse error once with Open Config.
+  await replaceConfigText('{ "agent": \n');
+  await eventually(
+    async () => !workbench.state().ready && (await model()).mode === 'setup' && configAlerts.length === 1,
+    'broken config.jsonc to gate the workbench and announce once',
+  );
+  assert.match(configAlerts[0][0], /Invalid JSON in .*config\.jsonc/);
+  assert.deepEqual(configAlerts[0][1], ['Open Config', 'Show Output']);
+
+  // Fixing config.jsonc back to ACP reconnects automatically and shares the exact file with the CLI without --config.
+  await replaceConfigText(
+    JSON.stringify(
+      {
+        agent: 'acp',
+        acpAgents: {
+          fixture: { label: 'Shared config agent', command: fixture.node, args: [fixture.agent, fixture.journal, 'workbench'] },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  await eventually(
+    async () =>
+      workbench.state().channel === 'acp' &&
+      workbench.state().ready === true &&
+      (await model()).mode === 'ready' &&
+      agentRows()[0]?.[1] === 'Shared config agent · Connected',
+    'fixing config.jsonc to reconnect the ACP profile automatically',
+  );
+  await new Promise((resolveCheck, rejectCheck) => {
+    const child = spawn(fixture.node, [...fixture.cliArgs, 'check'], {
+      cwd: fixture.root,
+      env: { ...process.env, NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8').on('data', (d) => (out += d));
+    child.stderr.setEncoding('utf8').on('data', (d) => (err += d));
+    child.once('error', rejectCheck);
+    child.once('close', (code) =>
+      code === 0 && out.includes('Shared config agent') ? resolveCheck() : rejectCheck(new Error(`CLI check exited ${code}: ${out}\n${err}`)),
+    );
+  });
 };

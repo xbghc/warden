@@ -110,11 +110,15 @@ between its stdio and that socket. Anything that can connect to the socket while
 call Warden's tools for that task; it can propose and submit, and cannot apply. The socket is
 closed and removed as soon as the task's run ends.
 
-**Executable configuration.** Agent commands, session options, tool allowlists and Multi-Run
-candidate slots (`multiRunAgents`) come only from User or Remote User settings (or, in the CLI, from
-`~/.config/warden/config.json`, `$XDG_CONFIG_HOME/warden/config.json` or an explicit `--config`
-path, falling back to global VS Code User settings). A folder's own settings cannot supply a
-command, an agent channel, a model, Multi-Run prompts or tool approvals.
+**Executable configuration.** Agent commands, the channel, session options, tool allowlists and
+Multi-Run candidate slots (`multiRunAgents`) come only from user-level configuration:
+`~/.config/warden/config.jsonc` (or `config.json`, `$XDG_CONFIG_HOME/warden/`, or an explicit
+`--config` path in the CLI), shared across VS Code, the CLI and `warden rpc`, falling back to
+global VS Code User / Remote User settings when no Warden config file exists. **Open Config** in VS
+Code creates `~/.config/warden/config.jsonc` with mode `0600` (and directory `0700`) using an
+exclusive write so an existing file is never overwritten, and writes no agent presets. A folder's
+own settings cannot supply a command, an agent channel, a model, Multi-Run prompts or tool
+approvals.
 
 **The diff renderer.** `warden diff` on an interactive terminal pipes the review text to `delta`
 when it finds that executable in the user's `PATH` (`packages/cli/src/pager.ts`). Nothing the folder

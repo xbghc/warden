@@ -9,15 +9,15 @@ enforces as much of it as it can.
 
 | | `acp` | `anthropic` |
 | --- | --- | --- |
-| Model reached through | An ACP agent process configured in `warden.acpAgents` | The Anthropic Messages API, called by Warden |
-| Model and session options | `model`, `mode`, `thoughtLevel` and `configOptions` in the `warden.acpAgents` profile | `warden.anthropicModel` |
+| Model reached through | An ACP agent process configured in `acpAgents` | The Anthropic Messages API, called by Warden |
+| Model and session options | `model`, `mode`, `thoughtLevel` and `configOptions` in the `acpAgents` profile | `anthropicModel` |
 | Tools the model has | The agent's own, plus Warden's MCP tools (`add_edit`, `add_file`, `remove_edit`, `submit`, `set_title`) | Eight supplied by Warden: read, list, search and the five task/edit tools |
 | Can the model write or run commands | Only if the agent does so without asking; requests are declined | No such tool exists |
 | Permission prompts | None: configured tools are approved once and all others declined | None |
 | How long `submit` waits | Returns immediately after saving the submission to disk | Returns immediately after saving the submission to disk |
 | Credentials | The agent's own | The SDK's default lookup in the extension host environment |
 
-Choose the channel in `warden.agent`. A task keeps the channel it was created with.
+Choose the channel in `"agent"` inside `~/.config/warden/config.jsonc` (or `warden.agent` in User settings). A task keeps the channel it was created with.
 
 ## Configuring an ACP agent
 
@@ -88,11 +88,11 @@ immediately in this order:
 
 ## Connection and processes
 
-Warden connects to the configured ACP agent at startup and after profile changes, with an empty
+Warden connects to the configured ACP agent at startup and after configuration changes, with an empty
 session and no prompt, validating any configured session options. The workbench appears once that
 succeeds. Each proposal or revision turn starts its own connection and process in the user's folder
 and closes it as soon as `submit` succeeds, the turn ends or the task is stopped. Persisted
-**Ready for Review** submissions remain on disk with zero idle agent processes. **Configure ACP →
+**Ready for Review** submissions remain on disk with zero idle agent processes. **Configure Agent →
 Agent Processes** lists and ends the processes currently running in this window.
 
 The profile setting is described in [VS Code](vscode.md#acp-agent-configuration);

@@ -26,15 +26,17 @@ submitted task inputs while preserving any unsaved draft. Beside the send button
 **Multi-Run (`N×`)** toggle (**Warden: Toggle Multi-Run** in the Command Palette): it keeps its
 `N×` label whether Multi-Run is off or on so toggling never shifts the layout, and when lit (`N×`),
 creating a task from the composer or **Warden: New Task** launches all candidate slots configured in
-`warden.multiRunAgents` in parallel inside a single task card. Clicking the toggle before
-`warden.multiRunAgents` is configured opens that setting in User settings.
+`multiRunAgents` in parallel inside a single task card. Clicking the toggle before
+`multiRunAgents` is configured opens `~/.config/warden/config.jsonc` in the editor.
 With a task card focused, **Alt+Up** and **Alt+Down** reorder tasks; order has no other meaning.
 **Rename Task** and **Delete** are on each card and in the Command Palette. Deleting stops any
 running agent, discards its edit list, and changes no file in the user's folder.
 
-Until an agent is available the view shows only a **Configure ACP** card, which opens the
-[agent menu](#agent-menu). While the first connection is in progress the view stays empty. On the
-`anthropic` channel the workbench is available immediately.
+Until an agent is available the view shows only an **Open Config** card, which opens
+`~/.config/warden/config.jsonc` directly in an editor tab (creating a commented template when none
+exists yet, seeded with any existing User `warden.*` settings). Saving the file applies changes
+immediately across VS Code, the CLI and Neovim. While the first connection is in progress the view
+stays empty. On the `anthropic` channel the workbench is available immediately.
 
 Each open task on the checked-out branch renders as its own card under segmented status tabs
 (**Active**, **Review**, **Applied** and **Branches**):
@@ -60,16 +62,18 @@ directory (`DataDirectoryWatcher`), so tasks launched, revised, accepted or reje
 
 ### Agent menu
 
-**Warden: Configure ACP**, in the Command Palette and the view's `…` menu, opens a native picker with
-the actions the current state can use: **Connect ACP**, **Reconnect ACP**, **Cancel Connection** or
-**Authenticate Agent** with the agent and its connection state beside it, **Disconnect ACP**,
-**Agent Profiles**, **Allowed Tools**, **Multi-Run Agents**, **Custom Agent Example**, **Agent
-Processes** while any run, **Agent Channel**, **Model** on the `anthropic` channel, and **Show
-Output**.
+**Warden: Open Config** opens `~/.config/warden/config.jsonc` (or an existing `config.json`)
+directly in the editor. **Warden: Configure Agent**, in the Command Palette and the view's `…`
+menu, opens a native picker with the runtime actions the current state can use alongside **Open
+Config**: **Connect ACP**, **Reconnect ACP**, **Cancel Connection** or **Authenticate Agent** with
+the agent and its connection state beside it, **Disconnect ACP**, **Open Config**, **Agent
+Processes** while any run, and **Show Output**.
 
 A connection that fails, needs authentication or has invalid configuration is announced once by a
-notification carrying the reason, the action that answers it and **Show Output**. The same failure is
-not announced again until a new attempt has started. Nothing else in the window shows connection state.
+notification carrying the reason, the action that answers it (**Connect ACP**, **Authenticate
+Agent** or **Open Config**) and **Show Output**. The same failure is not announced again until a
+new attempt has started or the configuration changes. Nothing else in the window shows connection
+state.
 
 ### Multi-Run candidate tabs
 
@@ -88,11 +92,12 @@ of duplicating task rows:
 - Accepting any candidate writes its edit list atomically to disk, immediately stops and disposes
   all sibling candidate sessions, cleans up their edit lists and moves the task to **Applied**.
 
-Configure up to 8 candidate slots in `warden.multiRunAgents` in User or Remote User settings:
+Configure up to 8 candidate slots in `"multiRunAgents"` inside `~/.config/warden/config.jsonc` (or
+`warden.multiRunAgents` in User settings):
 
 ```json
 {
-  "warden.multiRunAgents": [
+  "multiRunAgents": [
     { "agent": "local-agent", "label": "Minimal", "prompt": "Keep the diff minimal; add no new files." },
     { "agent": "local-agent", "label": "Thorough", "prompt": "Cover edge cases and extract clean helpers." },
     { "agent": "anthropic", "model": "claude-sonnet-4-6", "label": "Sonnet" }
@@ -100,7 +105,7 @@ Configure up to 8 candidate slots in `warden.multiRunAgents` in User or Remote U
 }
 ```
 
-Each entry names an `agent` (a profile key from `warden.acpAgents`, or `"anthropic"`), an optional
+Each entry names an `agent` (a profile key from `acpAgents`, or `"anthropic"`), an optional
 `label`, an optional `prompt` appended to the task instructions for that candidate only, and an
 optional `model` when `agent` is `"anthropic"`. Repeating the same `agent` runs independent
 implementations in parallel against the same working tree without worktrees.
@@ -201,7 +206,7 @@ one. See [Edit lists](edits.md) for the matching rules.
 ## Stopping
 
 **Stop** on a running task card (or **Warden: Stop Task** in the Command Palette) cancels the active
-turn and ends that task's agent process; the task becomes **Stopped** and cannot run again. **Configure ACP →
+turn and ends that task's agent process; the task becomes **Stopped** and cannot run again. **Configure Agent →
 Agent Processes** lists the processes Warden started in this window: the workbench connection and
 each live task run, with its agent, status, PID, start time and executable. Selecting a row closes
 that connection and ends its process, after a confirmation when a turn is running. A row whose
@@ -212,15 +217,15 @@ changes no file; only an accepted submission does.
 
 ## Agent channel
 
-**Agent Channel** in the [agent menu](#agent-menu) opens `warden.agent` in User or Remote User settings.
+Set `"agent"` in `~/.config/warden/config.jsonc` (**Warden: Open Config**, or `warden.agent` in User / Remote User settings when no Warden config file exists).
 
 | Value | Meaning |
 | --- | --- |
 | `acp` (default) | Start the configured ACP agent in the user's folder. Warden offers it its five tools as an MCP server, approves configured tools automatically and declines write and command requests. |
-| `anthropic` | Call the Anthropic Messages API with the user's own credentials from the extension host environment. The model has only the tools Warden supplies. `warden.anthropicModel` chooses the model, `claude-haiku-5-5` by default. |
+| `anthropic` | Call the Anthropic Messages API with the user's own credentials from the extension host environment. The model has only the tools Warden supplies. `"anthropicModel"` chooses the model, `claude-haiku-5-5` by default. |
 
-A task keeps the channel, and on `anthropic` the model, it was created with. Changing the setting
-affects new tasks only.
+A task keeps the channel, and on `anthropic` the model, it was created with. Saving `config.jsonc`
+applies immediately to new tasks.
 
 ## ACP agent configuration
 
@@ -231,18 +236,20 @@ Warden names no agent and ships no preset. A profile is written by the user, or 
 user asks to follow [Configuring an ACP agent](agent.md#configuring-an-acp-agent), which also says
 what Warden expects of the agent.
 
-### The setting
+### The configuration file
 
-Profiles live in `warden.acpAgents`, in User settings or, for SSH, WSL and containers, Remote User
-settings. A workspace or folder setting cannot supply one. **Agent Profiles** in the
-[agent menu](#agent-menu) opens the setting. With no profile that row is **Add Agent Profile**, and
-with an invalid one **Fix Agent Configuration**. Choose **Edit in settings.json** there, or run
-**Preferences: Open User Settings (JSON)** (**Preferences: Open Remote Settings (JSON)** on a remote
-host), and paste the object.
+Profiles live in `~/.config/warden/config.jsonc` (or `config.json`, `$XDG_CONFIG_HOME/warden/`),
+shared by VS Code, the `warden` CLI and Neovim. When no Warden config file exists yet, VS Code also
+reads `warden.*` from User or Remote User `settings.json` — never from a workspace or folder
+setting. Clicking **Open Config** on the setup card (or running **Warden: Open Config**) creates
+`~/.config/warden/config.jsonc` with a commented template if missing and opens it directly in the
+editor:
 
-```json
+```jsonc
 {
-  "warden.acpAgents": {
+  "agent": "acp",
+  "anthropicModel": "claude-haiku-5-5",
+  "acpAgents": {
     "local-agent": {
       "label": "My ACP agent",
       "command": "/absolute/path/to/acp-agent",
@@ -292,7 +299,7 @@ the command and the adapter's JavaScript entry point as its first argument:
 
 ```json
 {
-  "warden.acpAgents": {
+  "acpAgents": {
     "local-agent": {
       "command": "C:\\Program Files\\nodejs\\node.exe",
       "args": ["C:\\Agents\\adapter.js"]
@@ -300,10 +307,6 @@ the command and the adapter's JavaScript entry point as its first argument:
   }
 }
 ```
-
-**Custom Agent Example** in the agent menu opens a
-[commented template](../packages/vscode/examples/acp-agents.jsonc) that ships with the extension.
-Opening or editing it changes no setting; copy what you need into your own settings.
 
 ### Connecting
 

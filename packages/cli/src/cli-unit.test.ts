@@ -6,7 +6,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseCliArgs } from './args.js';
 import { loadCliConfig, parseJsonc, resolveAcpProfile } from './config.js';
 import { countChangedLines, formatSubmissionDiffs, formatSubmissionOverview, formatSubmissionReview, formatUnifiedDiff } from './diff.js';
-import { findExecutable, trustedSearchPath } from '@warden/engine';
+import {
+  ensureUserConfigFile,
+  findExecutable,
+  formatUserConfigTemplate,
+  loadWardenUserConfigSync,
+  resolveEditableUserConfigPathSync,
+  trustedSearchPath,
+} from '@warden/engine';
 import { resolvePager, writeThroughPager } from './pager.js';
 
 const tempDirs: string[] = [];
@@ -118,6 +125,51 @@ describe('CLI JSONC configuration parser', () => {
     const cfg = path.join(dir, 'config.json');
     await writeFile(cfg, JSON.stringify({ acpAgent: {} }));
     await expect(loadCliConfig({ configPath: cfg })).rejects.toThrow(/Unsupported configuration keys/);
+  });
+
+  it('creates a self-documented config.jsonc without presets, seeds existing settings, and isolates XDG_CONFIG_HOME', async () => {
+    const home = await makeTempDir();
+    const xdg = await makeTempDir();
+    // Write a config under home to verify XDG_CONFIG_HOME does not leak out to home.
+    await mkdir(path.join(home, '.config', 'warden'), { recursive: true });
+    await writeFile(path.join(home, '.config', 'warden', 'config.json'), JSON.stringify({ agent: 'anthropic', anthropicModel: 'from-home' }));
+
+    const opts = { homeDir: home, platform: 'linux' as const, env: { XDG_CONFIG_HOME: xdg } };
+    expect(loadWardenUserConfigSync(opts)).toBeUndefined();
+    expect((await loadCliConfig(opts)).source).toBe('defaults');
+    expect(resolveEditableUserConfigPathSync(opts)).toBe(path.join(xdg, 'warden', 'config.jsonc'));
+
+    // Default template parses cleanly with zero active ACP presets.
+    const defaultParsed = parseJsonc(formatUserConfigTemplate()) as Record<string, unknown>;
+    expect(defaultParsed).toEqual({
+      agent: 'acp',
+      anthropicModel: 'claude-haiku-5-5',
+      acpAgents: {},
+      acpAllowedTools: ['*'],
+      multiRunAgents: [],
+    });
+
+    // Creating config.jsonc seeds existing VS Code User settings and never overwrites on repeat calls.
+    const created = await ensureUserConfigFile(opts, {
+      agent: 'anthropic',
+      anthropicModel: 'claude-sonnet-4-6',
+      acpAgents: { custom: { command: '/usr/local/bin/custom-acp', args: ['--stdio'] } },
+      multiRunAgents: [{ agent: 'anthropic', model: 'claude-sonnet-4-6', label: 'Sonnet' }],
+    });
+    expect(created).toEqual({ path: path.join(xdg, 'warden', 'config.jsonc'), created: true });
+
+    const synced = loadWardenUserConfigSync(opts);
+    expect(synced).toMatchObject({
+      source: created.path,
+      channel: 'anthropic',
+      anthropicModel: 'claude-sonnet-4-6',
+      profiles: [{ id: 'custom', command: '/usr/local/bin/custom-acp', args: ['--stdio'] }],
+      multiRunAgents: [{ agent: 'anthropic', model: 'claude-sonnet-4-6', label: 'Sonnet' }],
+    });
+
+    const second = await ensureUserConfigFile(opts, { agent: 'acp' });
+    expect(second).toEqual({ path: created.path, created: false });
+    expect(loadWardenUserConfigSync(opts)?.channel).toBe('anthropic');
   });
 });
 

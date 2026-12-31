@@ -12,20 +12,22 @@ WSL and Dev Containers.
 ## Get started
 
 1. Install **Warden Big Edit** (`xbghc.warden`) and open a trusted folder.
-2. Choose how tasks reach a model in the `warden.agent` setting:
+2. Click **Open Config** in the Warden sidebar (or run **Warden: Open Config**) to open
+   `~/.config/warden/config.jsonc` directly in the editor (shared with the `warden` CLI and Neovim;
+   VS Code User `settings.json` also remains supported as a fallback):
    - `acp` (default): add your ACP agent's command (and optional `model`, `mode`, `thoughtLevel`,
-     `configOptions` or `allowedTools`) to `warden.acpAgents`. **Configure ACP** in the Warden
-     sidebar opens a menu that leads to the setting, `warden.acpAllowedTools` and a commented
-     example. Warden connects at startup, gives the agent its edit tools over MCP, approves
-     configured read/search tools automatically and declines write and command requests. It cannot
-     stop an agent that writes without asking, so use the agent's read-only or ask-first mode.
-   - `anthropic`: Warden calls the Anthropic Messages API with your own credentials. The model
-     has only Warden's read tools and edit tools, so it cannot write. `warden.anthropicModel`
-     chooses the model.
+     `configOptions` or `allowedTools`) under `"acpAgents"` and save. Warden connects
+     automatically, gives the agent its edit tools over MCP, approves configured read/search tools
+     automatically and declines write and command requests. It cannot stop an agent that writes
+     without asking, so use the agent's read-only or ask-first mode.
+   - `anthropic`: set `"agent": "anthropic"` and save. Warden calls the Anthropic Messages API with
+     your own credentials. The model has only Warden's read tools and edit tools, so it cannot
+     write. `"anthropicModel"` chooses the model.
 
-**Warden: Configure ACP** also holds authentication, reconnecting and the agent processes Warden
-started. A failed connection is announced once by a notification. What Warden expects of an agent
-is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/agent.md#configuring-an-acp-agent).
+**Warden: Configure Agent** holds authentication, reconnecting, **Open Config** and the agent
+processes Warden started. A failed connection or invalid configuration is announced once by a
+notification. What Warden expects of an agent is in
+[Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/agent.md#configuring-an-acp-agent).
 
 ## The loop
 

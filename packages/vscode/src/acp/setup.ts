@@ -1,37 +1,200 @@
 import * as vscode from 'vscode';
-import { AcpReadinessCheck, acpErrorDiagnostic, parseAcpProfiles, parseAllowedTools, parseMultiRunAgents } from '@warden/engine';
-import type { AcpProfile, MultiRunSlot, PerformanceLog } from '@warden/engine';
+import { existsSync, statSync, watch, type FSWatcher } from 'node:fs';
+import path from 'node:path';
+import {
+  AcpReadinessCheck,
+  acpErrorDiagnostic,
+  ensureUserConfigFile,
+  loadWardenUserConfigSync,
+  normalizeUserConfigObject,
+  wardenConfigCandidates,
+} from '@warden/engine';
+import type { AcpProfile, MultiRunSlot, PerformanceLog, UserAgentChannel, UserConfig, UserConfigSeed } from '@warden/engine';
 import { DiagnosticLog, diagnosticError } from '@warden/shared';
 
-function profileValue() {
-  const inspected = vscode.workspace.getConfiguration('warden').inspect<unknown>('acpAgents');
-  return inspected?.globalValue === undefined ? inspected?.defaultValue : inspected.globalValue;
+export type EffectiveUserConfigInspection = { ok: true; config: UserConfig } | { ok: false; message: string };
+
+export function readUserSettingsSeed(): UserConfigSeed {
+  const cfg = vscode.workspace.getConfiguration('warden');
+  const globalVal = <T>(key: string): T | undefined => cfg.inspect<T>(key)?.globalValue;
+  return {
+    agent: globalVal('agent'),
+    anthropicModel: globalVal('anthropicModel'),
+    acpAgents: globalVal('acpAgents'),
+    acpAllowedTools: globalVal('acpAllowedTools'),
+    multiRunAgents: globalVal('multiRunAgents'),
+  };
 }
 
-export function readAcpProfiles() {
-  // Even a hand-edited workspace setting cannot supply an executable command.
-  return parseAcpProfiles(profileValue());
+/**
+ * Loads user-level Warden configuration from `~/.config/warden/config.json(c)` (or
+ * `$XDG_CONFIG_HOME/warden/config.json(c)`), falling back to VS Code User / Remote User settings
+ * when no Warden config file exists yet. Workspace/folder settings are never consulted.
+ */
+export function readEffectiveUserConfig(): UserConfig {
+  const fromFile = loadWardenUserConfigSync();
+  if (fromFile) return fromFile;
+
+  const cfg = vscode.workspace.getConfiguration('warden');
+  const pick = <T>(key: string) => {
+    const inspected = cfg.inspect<T>(key);
+    return inspected?.globalValue === undefined ? inspected?.defaultValue : inspected.globalValue;
+  };
+  return normalizeUserConfigObject(
+    {
+      'warden.agent': pick('agent'),
+      'warden.anthropicModel': pick('anthropicModel'),
+      'warden.acpAgents': pick('acpAgents'),
+      'warden.acpAllowedTools': pick('acpAllowedTools'),
+      'warden.multiRunAgents': pick('multiRunAgents'),
+    },
+    'VS Code User settings',
+    'vscode',
+  );
+}
+
+export function inspectEffectiveUserConfig(): EffectiveUserConfigInspection {
+  try {
+    return { ok: true, config: readEffectiveUserConfig() };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export function readAgentChannel(): UserAgentChannel {
+  const inspected = inspectEffectiveUserConfig();
+  return inspected.ok ? inspected.config.channel : 'acp';
+}
+
+export function readAnthropicModel(): string {
+  const inspected = inspectEffectiveUserConfig();
+  return inspected.ok ? inspected.config.anthropicModel : 'claude-haiku-5-5';
+}
+
+export function readDefaultAcpProfileId(): string | undefined {
+  const inspected = inspectEffectiveUserConfig();
+  return inspected.ok ? inspected.config.defaultProfileId : undefined;
+}
+
+export function readAcpProfiles(): AcpProfile[] {
+  return readEffectiveUserConfig().profiles;
 }
 
 export function readAllowedTools(): string[] {
-  const inspected = vscode.workspace.getConfiguration('warden').inspect<unknown>('acpAllowedTools');
-  // A folder's own settings cannot expand tool approvals configured in User or Remote User settings.
-  const value = inspected?.globalValue === undefined ? inspected?.defaultValue : inspected.globalValue;
-  return value === undefined ? ['*'] : parseAllowedTools(value);
+  return readEffectiveUserConfig().allowedTools;
 }
 
 export function readMultiRunAgents(): MultiRunSlot[] {
-  const inspected = vscode.workspace.getConfiguration('warden').inspect<unknown>('multiRunAgents');
-  // Multi-run agent selection and prompts come only from User or Remote User settings.
-  const value = inspected?.globalValue === undefined ? inspected?.defaultValue : inspected.globalValue;
-  return value === undefined ? [] : parseMultiRunAgents(value);
+  return readEffectiveUserConfig().multiRunAgents;
+}
+
+/** Creates `~/.config/warden/config.jsonc` if missing (seeded from any User settings) and opens it in an editor tab. */
+export async function openUserConfigInEditor(): Promise<vscode.TextEditor> {
+  const { path: configFile } = await ensureUserConfigFile({}, readUserSettingsSeed());
+  const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(configFile));
+  return vscode.window.showTextDocument(doc, { preview: false });
+}
+
+function configSemanticSignature(result: EffectiveUserConfigInspection): string {
+  if (!result.ok) return JSON.stringify({ ok: false, message: result.message });
+  const { channel, defaultProfileId, profiles, allowedTools, anthropicModel, multiRunAgents } = result.config;
+  return JSON.stringify({ ok: true, channel, defaultProfileId, profiles, allowedTools, anthropicModel, multiRunAgents });
+}
+
+function normalizeWatchPath(target: string): string {
+  const resolved = path.resolve(target);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/** Watches `~/.config/warden/config.json(c)` and fallback VS Code User settings for semantic changes. */
+export class UserConfigWatcher implements vscode.Disposable {
+  private readonly dirWatchers = new Map<string, FSWatcher>();
+  private readonly subscriptions: vscode.Disposable[];
+  private debounceTimer?: ReturnType<typeof setTimeout>;
+  private closed = false;
+  private lastResult: EffectiveUserConfigInspection;
+  private lastSignature: string;
+
+  constructor(private readonly onChange: (previous: EffectiveUserConfigInspection, current: EffectiveUserConfigInspection) => void) {
+    this.lastResult = inspectEffectiveUserConfig();
+    this.lastSignature = configSemanticSignature(this.lastResult);
+    this.syncDirectoryWatchers();
+    const candidateSet = () => new Set(wardenConfigCandidates().map(normalizeWatchPath));
+    this.subscriptions = [
+      vscode.workspace.onDidSaveTextDocument((doc) => {
+        if (doc.uri.scheme === 'file' && candidateSet().has(normalizeWatchPath(doc.uri.fsPath))) {
+          this.checkNow();
+        }
+      }),
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration('warden')) {
+          this.checkNow();
+        }
+      }),
+      vscode.window.onDidChangeWindowState((window) => {
+        if (window.focused) this.checkNow();
+      }),
+    ];
+  }
+
+  syncDirectoryWatchers() {
+    if (this.closed) return;
+    const dirs = new Set(wardenConfigCandidates().map((file) => path.dirname(file)));
+    for (const dir of dirs) {
+      const key = normalizeWatchPath(dir);
+      if (this.dirWatchers.has(key)) continue;
+      try {
+        if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
+        const watcher = watch(dir, (_event, filename) => {
+          if (!filename || /^config\.jsonc?$/i.test(String(filename))) {
+            this.scheduleCheck();
+          }
+        });
+        watcher.on('error', () => {
+          watcher.close();
+          this.dirWatchers.delete(key);
+        });
+        this.dirWatchers.set(key, watcher);
+      } catch {
+        // Directory may disappear concurrently; next save or window focus re-syncs.
+      }
+    }
+  }
+
+  private scheduleCheck() {
+    if (this.closed) return;
+    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = undefined;
+      this.checkNow();
+    }, 40);
+  }
+
+  checkNow() {
+    if (this.closed) return;
+    this.syncDirectoryWatchers();
+    const next = inspectEffectiveUserConfig();
+    const nextSignature = configSemanticSignature(next);
+    if (nextSignature === this.lastSignature) return;
+    const previous = this.lastResult;
+    this.lastResult = next;
+    this.lastSignature = nextSignature;
+    this.onChange(previous, next);
+  }
+
+  dispose() {
+    this.closed = true;
+    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    for (const watcher of this.dirWatchers.values()) watcher.close();
+    this.dirWatchers.clear();
+    for (const sub of this.subscriptions) sub.dispose();
+  }
 }
 
 /** Connects to the profile the user configured. Warden writes no profile itself: executable configuration is the user's. */
 export class AcpAgentSetup implements vscode.Disposable {
   private closed = false;
   readonly readiness: AcpReadinessCheck;
-  private readonly configurationChanged: vscode.Disposable;
   private checking?: Promise<void>;
   private started = false;
   private revision = 0;
@@ -57,14 +220,22 @@ export class AcpAgentSetup implements vscode.Disposable {
       performance,
       log,
     );
-    this.configurationChanged = vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration('warden.acpAgents')) this.scheduleConnection();
-      else if (event.affectsConfiguration('warden.acpAllowedTools') && !this.closed) this.changed();
-    });
   }
 
   start() {
-    if (this.started || this.closed) return;
+    if (this.closed) return;
+    if (!this.started) {
+      this.started = true;
+      this.scheduleConnection();
+      return;
+    }
+    if (!this.connecting && this.readiness.snapshot().status === 'unchecked') {
+      this.scheduleConnection();
+    }
+  }
+
+  reconnect() {
+    if (this.closed) return;
     this.started = true;
     this.scheduleConnection();
   }
@@ -105,14 +276,18 @@ export class AcpAgentSetup implements vscode.Disposable {
       return;
     }
     let profiles: AcpProfile[];
+    let configuredDefault: string | undefined;
     try {
-      profiles = readAcpProfiles();
-      readAllowedTools();
+      const config = readEffectiveUserConfig();
+      if (config.channel !== 'acp') return;
+      profiles = config.profiles;
+      configuredDefault = config.defaultProfileId;
     } catch (error) {
       this.log.write('warn', 'acp.configuration.invalid', { ...diagnosticError(error), diagnostic: acpErrorDiagnostic(error) });
       return;
     }
-    const profile = profiles.find((item) => item.id === this.preferredId) ?? profiles[0];
+    const targetId = configuredDefault ?? this.preferredId;
+    const profile = profiles.find((item) => item.id === targetId) ?? profiles[0];
     const cwd = this.directory();
     if (!profile || !cwd) {
       this.log.write('info', 'acp.connection.skipped', { reason: !profile ? 'no_profile' : 'no_workspace' });
@@ -154,7 +329,7 @@ export class AcpAgentSetup implements vscode.Disposable {
     const profiles = readAcpProfiles();
     readAllowedTools();
     if (!profiles.length) {
-      await vscode.commands.executeCommand('workbench.action.openSettings', 'warden.acpAgents');
+      await openUserConfigInEditor();
       return;
     }
     const cwd = this.directory();
@@ -209,7 +384,6 @@ export class AcpAgentSetup implements vscode.Disposable {
     ++this.revision;
     clearTimeout(this.reconnectTimer);
     this.selection?.cancel();
-    this.configurationChanged.dispose();
     void this.readiness.close().catch((error) => this.log.write('error', 'acp.close.failed', diagnosticError(error)));
   }
 

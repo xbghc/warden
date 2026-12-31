@@ -29,7 +29,7 @@ import type {
 } from '@warden/engine';
 import { DiagnosticLog } from '@warden/shared';
 import type { AcpBinding, AcpConfiguration, AcpStatus, EditFailure, Task } from '@warden/shared';
-import { readAcpProfiles, readAllowedTools } from './setup.js';
+import { inspectEffectiveUserConfig, readAcpProfiles, readAllowedTools } from './setup.js';
 
 export interface TaskCandidateSpec {
   runId: string;
@@ -163,20 +163,17 @@ export class AcpConversations {
 
   private profile(id?: string): AcpProfile {
     const resolvedId = id || this.defaultProfileId();
-    if (!resolvedId) throw new Error('Connect an agent with Warden: Configure ACP first.');
+    if (!resolvedId) throw new Error('Connect an agent or open config.jsonc with Warden: Open Config first.');
     const profile = this.profiles().find((row) => row.id === resolvedId);
-    if (!profile) throw new Error(`ACP agent profile "${resolvedId}" does not exist. Configure warden.acpAgents in User settings.`);
+    if (!profile) throw new Error(`ACP agent profile "${resolvedId}" does not exist. Configure "acpAgents" in config.jsonc.`);
     return profile;
   }
 
   configuration(): AcpConfiguration {
-    try {
-      const count = this.profiles().length;
-      readAllowedTools();
-      return count ? { status: 'configured', count } : { status: 'missing' };
-    } catch (error) {
-      return { status: 'invalid', message: error instanceof Error ? error.message : String(error) };
-    }
+    const inspected = inspectEffectiveUserConfig();
+    if (!inspected.ok) return { status: 'invalid', message: inspected.message };
+    const count = inspected.config.profiles.length;
+    return count ? { status: 'configured', count } : { status: 'missing' };
   }
 
   private folderStores(folder: string): FolderStores {

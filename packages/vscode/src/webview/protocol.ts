@@ -346,7 +346,7 @@ export type WorkbenchHostMessage =
 
 export type WorkbenchClientMessage =
   | { type: 'ready' }
-  | { type: 'configure-acp' }
+  | { type: 'open-config' }
   | { type: 'toggle-multi-run' }
   | { type: 'create-task'; requestId: string; prompt: string }
   | { type: 'stop-task'; taskId: string; runId?: string }
@@ -377,7 +377,7 @@ export function parseWorkbenchClientMessage(value: unknown): WorkbenchClientMess
   };
   switch (raw.type) {
     case 'ready':
-    case 'configure-acp':
+    case 'open-config':
     case 'toggle-multi-run':
       return { type: raw.type };
     case 'create-task': {

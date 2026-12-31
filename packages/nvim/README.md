@@ -4,7 +4,7 @@ Neovim 0.10+ frontend for Warden, built around **Option B: Zero-Sidebar Floating
 
 - **Zero mandatory Lua dependencies** — pure Neovim Lua (`vim.system`, floating windows, `:diffthis`, `extmark` virtual comment threads, `vim.ui.select`).
 - **Zero-sidebar idle footprint** — keeps 100% of your editor width for code, surfacing background activity through `require("warden").statusline()` / `lualine_component()`.
-- **Shared stateless runtime & state** — connects to `@xbghc/warden` over stdio JSON-RPC (`warden rpc`), sharing `~/.config/warden/config.json` (and global VS Code User settings fallback) plus the folder's saved tasks, live runs, persisted **Ready for Review** submissions and Multi-Run (`multiRunAgents`) configuration with the `warden` CLI and VS Code extension.
+- **Shared stateless runtime & state** — connects to `@xbghc/warden` over stdio JSON-RPC (`warden rpc`), sharing `~/.config/warden/config.jsonc` / `config.json` (and global VS Code User settings fallback) plus the folder's saved tasks, live runs, persisted **Ready for Review** submissions and Multi-Run (`multiRunAgents`) configuration with the `warden` CLI and VS Code extension.
 
 ## Install
 

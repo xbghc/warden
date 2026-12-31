@@ -264,10 +264,14 @@ const bannerError = el('div', 'banner-error hidden');
 
 // Setup view
 const setupCard = el('div', 'setup-card hidden');
-const setupText = el('div', 'setup-card__text', 'Connect an ACP agent profile in User settings to start proposing and reviewing edits.');
-const setupButton = el('button', 'btn btn--primary', 'Configure ACP');
+const setupText = el(
+  'div',
+  'setup-card__text',
+  'Configure an ACP agent or switch to the Anthropic API in config.jsonc to start proposing and reviewing edits.',
+);
+const setupButton = el('button', 'btn btn--primary', 'Open Config');
 setupButton.type = 'button';
-setupButton.addEventListener('click', () => post({ type: 'configure-acp' }));
+setupButton.addEventListener('click', () => post({ type: 'open-config' }));
 setupCard.append(setupText, setupButton);
 
 // Task composer + segmented status tabs + task cards

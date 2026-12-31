@@ -28,7 +28,15 @@ import { DiagnosticLog, deriveTaskTitle, findTodos, formatTodoPrompt, parsePlan,
 import type { Task } from '@warden/shared';
 import { AcpConversations } from './acp/conversations.js';
 import type { CandidateRunSnapshot, TaskCandidateSpec } from './acp/conversations.js';
-import { AcpAgentSetup, readAcpProfiles, readMultiRunAgents } from './acp/setup.js';
+import {
+  AcpAgentSetup,
+  UserConfigWatcher,
+  openUserConfigInEditor,
+  readAcpProfiles,
+  readAgentChannel,
+  readAnthropicModel,
+  readMultiRunAgents,
+} from './acp/setup.js';
 import { Documents } from './documents.js';
 import type { AgentChannel, AgentProcess, WorkbenchError, WorkbenchState } from './model.js';
 import { agentMenu, agentProblem, agentRemedy, processRow } from './agent-menu.js';
@@ -42,7 +50,7 @@ import { TodoLens } from './todo-lens.js';
 type TaskTarget = string | { id: string } | { task: { id: string }; path?: string } | undefined;
 
 /** Commands that stay usable while no agent is available, so the user can fix that. */
-const agentCommands = new Set(['configureAgents', 'checkAgent', 'cancelAgentCheck', 'showOutput', 'toggleMultiRun']);
+const agentCommands = new Set(['openConfig', 'configureAgents', 'checkAgent', 'cancelAgentCheck', 'showOutput', 'toggleMultiRun']);
 
 function targetTaskId(target: TaskTarget): string | undefined {
   if (typeof target === 'string') return target;
@@ -72,6 +80,7 @@ export class Workbench {
   private readonly reviewComments: ReviewComments;
   private readonly conversations: AcpConversations;
   private readonly agentSetup: AcpAgentSetup;
+  private readonly configWatcher: UserConfigWatcher;
   private readonly sidebar: Sidebar;
   private readonly todos = new TodoLens(() => this.ready && !!this.store);
   private readonly plans: Plans;
@@ -118,6 +127,25 @@ export class Workbench {
       this.performance,
       this.log.child({ component: 'acp.workbench' }),
     );
+    this.configWatcher = new UserConfigWatcher((previous, current) => {
+      const prevChannel = previous.ok ? previous.config.channel : 'acp';
+      const nextChannel = current.ok ? current.config.channel : 'acp';
+      if (prevChannel !== nextChannel) {
+        this.log.write('info', 'agent.channel.changed', { channel: nextChannel });
+      }
+      this.notified = undefined;
+      if (!current.ok || current.config.channel === 'anthropic') {
+        void this.agentSetup.disconnect();
+        this.render();
+        return;
+      }
+      const prevAcp = previous.ok ? JSON.stringify([previous.config.profiles, previous.config.defaultProfileId]) : '';
+      const nextAcp = JSON.stringify([current.config.profiles, current.config.defaultProfileId]);
+      if (!previous.ok || prevChannel !== 'acp' || prevAcp !== nextAcp) {
+        this.agentSetup.reconnect();
+      }
+      this.render();
+    });
     this.extensionUri = context.extensionUri;
     this.workspaceState = context.workspaceState;
     this.multiRunPreference = context.workspaceState.get<boolean>('warden.multiRunEnabled', false);
@@ -178,6 +206,7 @@ export class Workbench {
     this.status.command = 'warden.task.focus';
     context.subscriptions.push(
       this.agentSetup,
+      this.configWatcher,
       this.documents,
       this.reviewComments,
       this.sidebar,
@@ -197,12 +226,6 @@ export class Workbench {
       vscode.workspace.onDidCreateFiles(() => this.reviewWatcher.poke()),
       vscode.workspace.onDidDeleteFiles(() => this.reviewWatcher.poke()),
       vscode.workspace.onDidRenameFiles(() => this.reviewWatcher.poke()),
-      vscode.workspace.onDidChangeConfiguration((event) => {
-        if (!event.affectsConfiguration('warden.agent') && !event.affectsConfiguration('warden.anthropicModel')) return;
-        this.log.write('info', 'agent.channel.changed', { channel: this.channel });
-        if (this.channel === 'acp') this.agentSetup.start();
-        this.render();
-      }),
       // Another window or CLI run on the same folder may have changed the task list.
       vscode.window.onDidChangeWindowState((window) => {
         if (window.focused) void this.refresh();
@@ -222,9 +245,10 @@ export class Workbench {
       rejectEdits: (target) => this.decide(target, false),
       copyLocation: () => this.documents.copyLocation(),
       showOutput: () => this.output.show(true),
+      openConfig: () => this.openConfig(),
       configureAgents: () => this.configureAgents(),
       toggleMultiRun: () => this.toggleMultiRun(),
-      checkAgent: () => (this.conversations.configuration().status === 'configured' ? this.agentSetup.check() : this.configureAgents()),
+      checkAgent: () => (this.conversations.configuration().status === 'configured' ? this.agentSetup.check() : this.openConfig()),
       cancelAgentCheck: () => this.agentSetup.disconnect(),
     };
     context.subscriptions.push(
@@ -234,7 +258,7 @@ export class Workbench {
       vscode.commands.registerCommand('warden.submitDiffComment', (reply?: vscode.CommentReply) =>
         this.run('tasks', async () => {
           if (!this.ready) {
-            await this.configureAgents();
+            await this.promptUnavailableAgent();
             return;
           }
           await this.reviewComments.submitReply(reply);
@@ -252,7 +276,7 @@ export class Workbench {
           const id = targetTaskId(target);
           return this.run(agentCommands.has(name) ? 'agent' : id ? `task:${id}` : 'tasks', async () => {
             if (!agentCommands.has(name) && !this.ready) {
-              await this.configureAgents();
+              await this.promptUnavailableAgent();
               return;
             }
             return action(target, extra);
@@ -264,23 +288,19 @@ export class Workbench {
   private get folder() {
     return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   }
-  // Like agent commands, the channel and model come from User or Remote User settings only: a
-  // folder's own settings must not redirect its content to another service.
-  private userSetting(key: string) {
-    const inspected = vscode.workspace.getConfiguration('warden').inspect<string>(key);
-    return inspected?.globalValue ?? inspected?.defaultValue;
-  }
+  // Executable commands, the channel and the model come from user-level config.jsonc (or User /
+  // Remote User settings as fallback): a folder's own files supply none of them.
   private get channel(): AgentChannel {
-    return this.userSetting('agent') === 'anthropic' ? 'anthropic' : 'acp';
+    return readAgentChannel();
   }
   private get model() {
-    return this.userSetting('anthropicModel')?.trim() || 'claude-haiku-5-5';
+    return readAnthropicModel();
   }
   /** The API channel needs no connection; ACP is ready once its workbench connection is. */
   private get ready() {
-    return (
-      this.channel === 'anthropic' || (this.conversations.configuration().status === 'configured' && this.agentSetup.readiness.snapshot().status === 'ready')
-    );
+    const configStatus = this.conversations.configuration().status;
+    if (configStatus === 'invalid') return false;
+    return this.channel === 'anthropic' || (configStatus === 'configured' && this.agentSetup.readiness.snapshot().status === 'ready');
   }
   private requireStore() {
     if (!this.store) throw new Error('Open a folder first.');
@@ -288,7 +308,9 @@ export class Workbench {
   }
 
   private isAgentSetupRequired(state: WorkbenchState): boolean {
-    return state.channel === 'acp' && !state.loading && !state.ready && (state.agentConfiguration.status !== 'configured' || !this.agentSetup.connecting);
+    if (state.loading || state.ready) return false;
+    if (state.agentConfiguration.status === 'invalid') return true;
+    return state.channel === 'acp' && (state.agentConfiguration.status !== 'configured' || !this.agentSetup.connecting);
   }
 
   private waitingElsewhere(): ReadonlySet<string> {
@@ -601,8 +623,8 @@ export class Workbench {
   }
 
   private async handleSidebarAction(action: WorkbenchClientMessage) {
-    if (action.type === 'configure-acp') {
-      await this.run('agent', () => this.configureAgents());
+    if (action.type === 'open-config') {
+      await this.run('agent', () => this.openConfig());
       return;
     }
     if (action.type === 'toggle-multi-run') {
@@ -613,7 +635,7 @@ export class Workbench {
       if (action.type === 'create-task') {
         this.sidebar.post({ type: 'task-create-failed', requestId: action.requestId });
       }
-      await this.run('agent', () => this.configureAgents());
+      await this.run('agent', () => this.promptUnavailableAgent());
       return;
     }
     const taskScope = (taskId: string, runId?: string) => (runId ? `task:${taskId}:${runId}` : `task:${taskId}`);
@@ -650,7 +672,20 @@ export class Workbench {
     }
   }
 
-  /** Offers what the current state allows; without a profile that is the profile settings and the example. */
+  private async openConfig(): Promise<void> {
+    await openUserConfigInEditor();
+    this.configWatcher.syncDirectoryWatchers();
+  }
+
+  private async promptUnavailableAgent(): Promise<void> {
+    if (this.conversations.configuration().status !== 'configured') {
+      await this.openConfig();
+      return;
+    }
+    await this.configureAgents();
+  }
+
+  /** Offers runtime connection/process actions alongside direct access to config.jsonc. */
   private async configureAgents() {
     const picked = await vscode.window.showQuickPick(this.agentRows(), { title: 'Warden Agent' });
     if (picked) await this.agentAction(picked.action);
@@ -660,7 +695,6 @@ export class Workbench {
   }
 
   private async agentAction(action: AgentMenuAction) {
-    const setting = (key: string) => vscode.commands.executeCommand('workbench.action.openSettings', key);
     switch (action) {
       case 'connect':
       case 'authenticate':
@@ -668,18 +702,8 @@ export class Workbench {
       case 'cancel':
       case 'disconnect':
         return this.agentSetup.disconnect();
-      case 'profiles':
-        return setting('warden.acpAgents');
-      case 'allowedTools':
-        return setting('warden.acpAllowedTools');
-      case 'multiRun':
-        return setting('warden.multiRunAgents');
-      case 'channel':
-        return setting('warden.agent');
-      case 'model':
-        return setting('warden.anthropicModel');
-      case 'example':
-        return vscode.commands.executeCommand('vscode.open', vscode.Uri.joinPath(this.extensionUri, 'examples', 'acp-agents.jsonc'));
+      case 'config':
+        return this.openConfig();
       case 'processes':
         return this.pickAgentProcess();
       case 'output':
@@ -713,8 +737,8 @@ export class Workbench {
       this.multiRunPreference = false;
       await this.workspaceState.update('warden.multiRunEnabled', false);
       this.render();
-      await vscode.commands.executeCommand('workbench.action.openSettings', 'warden.multiRunAgents');
-      void vscode.window.showInformationMessage('Warden: add entries to warden.multiRunAgents in User settings to run multiple candidate agents per task.');
+      await this.openConfig();
+      void vscode.window.showInformationMessage('Warden: add entries to "multiRunAgents" in config.jsonc to run multiple candidate agents per task.');
       return;
     }
     this.multiRunPreference = !this.multiRunPreference;
@@ -798,7 +822,7 @@ export class Workbench {
   /** Clicking Implement with Warden focuses the sidebar composer and pre-fills the TODO prompt. */
   private async implementTodo(uri?: vscode.Uri, line?: number) {
     const store = this.requireStore();
-    if (!this.ready) return this.configureAgents();
+    if (!this.ready) return this.promptUnavailableAgent();
     const editor = vscode.window.activeTextEditor;
     const target = uri ?? editor?.document.uri;
     if (!target) throw new Error('Open the file that holds the TODO first.');
@@ -843,7 +867,7 @@ export class Workbench {
   /** Starts the named step, or the one under the cursor when the command came from the keyboard. */
   private async startPlanStep(uri?: vscode.Uri, id?: string) {
     this.requireStore();
-    if (!this.ready) return this.configureAgents();
+    if (!this.ready) return this.promptUnavailableAgent();
     const editor = vscode.window.activeTextEditor;
     const target = uri ?? editor?.document.uri;
     const file = target && this.relativePath(target);

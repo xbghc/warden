@@ -17,9 +17,10 @@ Requires Node.js 20 or newer.
 
 ## Configure
 
-Create `~/.config/warden/config.json` (or `$XDG_CONFIG_HOME/warden/config.json`). If no Warden CLI
-configuration file exists, Warden automatically falls back to `warden.*` entries in your global
-VS Code User `settings.json` — never from a project folder's own files.
+Create `~/.config/warden/config.jsonc` or `config.json` (or under `$XDG_CONFIG_HOME/warden/`, shared
+with the VS Code extension's **Open Config** action and Neovim). If no Warden configuration file
+exists, Warden automatically falls back to `warden.*` entries in your global VS Code User
+`settings.json` — never from a project folder's own files.
 
 ```json
 {

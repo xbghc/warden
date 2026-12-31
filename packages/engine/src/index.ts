@@ -52,6 +52,21 @@ export { ApiSession } from './edits/api-session.js';
 export type { ApiSessionOptions } from './edits/api-session.js';
 export { MAX_ACP_MESSAGE_BYTES } from './acp/contracts.js';
 export type { AcpProfile, AcpSessionOptions, AgentProcessInfo, MultiRunSlot } from './acp/contracts.js';
+export {
+  configCandidates,
+  defaultUserConfig,
+  ensureUserConfigFile,
+  formatUserConfigTemplate,
+  loadUserConfig,
+  loadWardenUserConfigSync,
+  normalizeUserConfigObject,
+  parseJsonc,
+  resolveAcpProfileFromConfig,
+  resolveEditableUserConfigPathSync,
+  wardenConfigCandidates,
+  wardenConfigDirectory,
+} from './config.js';
+export type { LoadUserConfigOptions, UserAgentChannel, UserConfig, UserConfigCandidate, UserConfigSeed } from './config.js';
 export { MAX_MULTI_RUN_AGENTS, composeSlotPrompt, parseAcpProfiles, parseAllowedTools, parseMultiRunAgents, resolveMultiRunLabels } from './acp/profiles.js';
 export { decidePermission, declineMutation, mergeToolCallUpdate, toolMatchesAllowlist } from './acp/read-permissions.js';
 export type { PermissionDecision, PermissionOutcome } from './acp/read-permissions.js';

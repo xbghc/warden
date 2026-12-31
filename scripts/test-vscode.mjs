@@ -12,6 +12,7 @@ await mkdir(root);
 try {
   await writeFile(path.join(root, 'README.md'), 'Baseline\n');
   process.env.XDG_DATA_HOME = path.join(directory, 'data');
+  process.env.XDG_CONFIG_HOME = path.join(directory, 'config');
   const fixture = path.join(directory, 'fixture.json');
   await writeFile(
     fixture,
@@ -40,7 +41,11 @@ try {
       : { version: process.env.WARDEN_VSCODE_VERSION ?? '1.106.0' }),
     extensionDevelopmentPath: path.join(unpacked, 'extension'),
     extensionTestsPath: path.resolve('test/vscode/suite.cjs'),
-    extensionTestsEnv: { XDG_DATA_HOME: process.env.XDG_DATA_HOME, WARDEN_VSCODE_FIXTURE: fixture },
+    extensionTestsEnv: {
+      XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      WARDEN_VSCODE_FIXTURE: fixture,
+    },
     launchArgs: [
       root,
       '--no-sandbox',

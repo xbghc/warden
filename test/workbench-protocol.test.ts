@@ -46,7 +46,7 @@ const baseState = (overrides: Partial<WorkbenchState> = {}): WorkbenchState => (
 describe('workbench webview client message validation', () => {
   const valid: WorkbenchClientMessage[] = [
     { type: 'ready' },
-    { type: 'configure-acp' },
+    { type: 'open-config' },
     { type: 'toggle-multi-run' },
     { type: 'create-task', requestId: 'req-1', prompt: 'Validate session tokens' },
     { type: 'stop-task', taskId: 't-1' },
@@ -80,6 +80,7 @@ describe('workbench webview client message validation', () => {
     'ready',
     [],
     { type: 'unknown' },
+    { type: 'configure-acp' },
     { type: 'create-task', requestId: 'r', prompt: '   ' },
     { type: 'create-task', requestId: '', prompt: 'valid' },
     { type: 'create-task', requestId: 'r', prompt: 'a\0b' },

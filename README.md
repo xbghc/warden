@@ -22,10 +22,10 @@ warden "Extract duplicate retry logic into a helper"
 
 The CLI (`@xbghc/warden`) runs on Node.js 20+ without prompting (only `warden diff` on a terminal
 opens a pager, when [delta](https://github.com/dandavison/delta) is installed), reads
-`~/.config/warden/config.json` (or falls back to `warden.*` entries in your global VS Code User
-`settings.json`), launches tasks in the background by default (`--wait` to wait for submission),
-and shares live running tasks, persisted **Ready for Review** submissions and edit lists with the
-VS Code extension and Neovim plugin.
+`~/.config/warden/config.jsonc` or `config.json` (falling back to `warden.*` entries in your global
+VS Code User `settings.json`), launches tasks in the background by default (`--wait` to wait for
+submission), and shares live running tasks, persisted **Ready for Review** submissions and edit
+lists with the VS Code extension and Neovim plugin.
 
 ### Neovim plugin (`warden.nvim`)
 
@@ -47,18 +47,19 @@ Use `<leader>wn` (`:WardenNew`) to launch a task from a centered mini prompt, `<
 candidate switching, and `<CR>` (`:WardenReview`) to open a fullscreen native dual-pane `:diffthis`
 review tabpage with inline `gc` comments. See [Neovim](docs/nvim.md).
 
-Choose how tasks reach a model in the `warden.agent` setting:
+Choose how tasks reach a model in `~/.config/warden/config.jsonc` (**Open Config** in the Warden
+sidebar or **Warden: Open Config**, shared across VS Code, the CLI and Neovim; User `settings.json`
+remains supported as a fallback):
 
 - `acp` (default): add your ACP agent's command (and optional `model`, `mode`, `thoughtLevel`,
-  `configOptions` or `allowedTools`) to `warden.acpAgents`; **Warden: Configure ACP** opens a menu
-  that leads to the setting and a commented example. Warden connects at startup, gives the agent
-  its edit tools over MCP, approves tools matched by `warden.acpAllowedTools` (`["*"]` by default)
-  and declines write and command requests without interactive prompts. It cannot stop an agent that
-  writes without asking, so use the agent's read-only or ask-first mode. See
+  `configOptions` or `allowedTools`) under `"acpAgents"`. Warden connects at startup and on save,
+  gives the agent its edit tools over MCP, approves tools matched by `"acpAllowedTools"` (`["*"]`
+  by default) and declines write and command requests without interactive prompts. It cannot stop
+  an agent that writes without asking, so use the agent's read-only or ask-first mode. See
   [Configuring an ACP agent](docs/agent.md#configuring-an-acp-agent).
-- `anthropic`: Warden calls the Anthropic Messages API with your own credentials. The model has
-  only Warden's read tools and edit tools, so it cannot write. `warden.anthropicModel` chooses the
-  model.
+- `anthropic`: set `"agent": "anthropic"` to call the Anthropic Messages API with your own
+  credentials. The model has only Warden's read tools and edit tools, so it cannot write.
+  `"anthropicModel"` chooses the model.
 
 To build a local VSIX:
 

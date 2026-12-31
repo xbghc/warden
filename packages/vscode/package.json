@@ -135,8 +135,13 @@
         "category": "Warden"
       },
       {
+        "command": "warden.openConfig",
+        "title": "Open Config",
+        "category": "Warden"
+      },
+      {
         "command": "warden.configureAgents",
-        "title": "Configure ACP",
+        "title": "Configure Agent",
         "category": "Warden"
       },
       {
