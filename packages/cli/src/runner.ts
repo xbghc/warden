@@ -19,6 +19,8 @@ import {
   executeCandidateTurn,
   extractCommentSnippet,
   flushPersistedQueuedComments,
+  loadPlan,
+  planTask,
   previewEdits,
   readEditList,
   rejectPersistedCandidate,
@@ -33,6 +35,7 @@ import type { Task, TodoComment } from '@warden/shared';
 import { formatUsage, parseCliArgs, type ParsedCliArgs } from './args.js';
 import { loadCliConfig, resolveAcpProfile, type CliConfig, type LoadCliConfigOptions } from './config.js';
 import { formatSubmissionDiffs, formatSubmissionOverview, formatSubmissionReview } from './diff.js';
+import { padToWidth, textWidth } from './width.js';
 import { resolvePager, writeThroughPager } from './pager.js';
 import { runRpcCommand } from './rpc.js';
 
@@ -1130,7 +1133,7 @@ async function startStatelessTask(
   prompt: string,
   explicitTitle: string | undefined,
   io: CliIo,
-  options: { initialTitle?: string } = {},
+  options: { initialTitle?: string; planFile?: string } = {},
 ): Promise<number> {
   await ensureFolder(args.cwd);
   const config = await loadCliConfig(configOpts);
@@ -1232,6 +1235,7 @@ async function startStatelessTask(
     schemaVersion: 1,
     taskId: task.id,
     prompt,
+    ...(options.planFile ? { planFile: options.planFile } : {}),
     multi: args.multi,
     ...(explicitTitle !== undefined ? { named: true, userRenamed: true } : {}),
     candidates,
@@ -1399,6 +1403,44 @@ async function runTodoCommand(
   return startStatelessTask(args, configOpts, prompt, explicitTitle, io, { initialTitle: fallbackTitle });
 }
 
+async function runPlanCommand(
+  args: ParsedCliArgs,
+  configOpts: LoadCliConfigOptions,
+  command: Extract<ParsedCliArgs['command'], { kind: 'plan' }>,
+  io: CliIo,
+): Promise<number> {
+  await ensureFolder(args.cwd);
+  const plan = await loadPlan(args.cwd, command.file);
+
+  if (command.start !== undefined) {
+    const { prompt, title, planFile } = planTask(plan, command.start);
+    // The label is the user's own title for the step, so the agent does not rename the task.
+    return startStatelessTask(args, configOpts, prompt, title, io, { planFile });
+  }
+
+  for (const problem of plan.problems) {
+    io.stderr.write(`${problem.kind === 'syntax' ? 'Error' : 'Warning'}: ${plan.file}:${problem.line + 1}: ${problem.message}\n`);
+  }
+  const code = plan.problems.some((problem) => problem.kind === 'syntax') ? 1 : 0;
+  if (args.json) {
+    // Lines count from 1 wherever a user or a script reads them.
+    const steps = plan.steps.map(({ ranges: _ranges, groups: _groups, line, ...step }) => ({ ...step, line: line + 1 }));
+    const notes = plan.notes.map((note) => ({ ...note, line: note.line + 1 }));
+    const problems = plan.problems.map((problem) => ({ ...problem, line: problem.line + 1 }));
+    io.stdout.write(`${JSON.stringify({ file: plan.file, steps, notes, problems }, null, 2)}\n`);
+    return code;
+  }
+  if (plan.steps.length === 0) io.stdout.write(`${plan.file} has no steps.\n`);
+  const idWidth = Math.max(0, ...plan.steps.map((step) => textWidth(step.id)));
+  const labelWidth = Math.max(0, ...plan.steps.map((step) => textWidth(step.label)));
+  for (const step of plan.steps) {
+    const order = step.after.length > 0 ? `  after ${step.after.join(', ')}` : '';
+    const row = `${step.done ? '+' : ' '} ${padToWidth(step.id, idWidth)}  ${order ? padToWidth(step.label, labelWidth) : step.label}${order}`;
+    io.stdout.write(`${step.done && args.color ? `\u001b[32m${row}\u001b[0m` : row}\n`);
+  }
+  return code;
+}
+
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
   const defaultColor = Boolean(io.isTTY) && !(io.env ?? process.env).NO_COLOR;
   let parsed: ParsedCliArgs;
@@ -1432,6 +1474,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         return await runWorkerCommand(parsed, configOpts, parsed.command.taskId, parsed.command.runId, parsed.command.token, io);
       case 'list':
         return await runListCommand(parsed, io);
+      case 'plan':
+        return await runPlanCommand(parsed, configOpts, parsed.command, io);
       case 'diff':
         return await runDiffCommand(parsed, parsed.command.taskId, parsed.command.runSelector, io);
       case 'accept':

@@ -201,6 +201,7 @@ async function runCandidateTurnLoop(
 
     type ClaimedTurn = {
       prompt: string;
+      planFile?: string;
       multi: boolean;
       cand: PersistedCandidateState;
       pendingRevision?: PersistedPendingRevision;
@@ -227,6 +228,7 @@ async function runCandidateTurnLoop(
           save: true,
           value: {
             prompt: run.prompt,
+            planFile: run.planFile,
             multi: run.multi,
             cand: { ...cand },
             pendingRevision,
@@ -336,6 +338,7 @@ async function runCandidateTurnLoop(
       const edits = new EditSession({
         root: folder,
         store: fileEditStore(editsFile),
+        planFile: claimed.planFile,
         signal,
         log,
         titled: (newTitle) => applyAgentTitle(newTitle, false),

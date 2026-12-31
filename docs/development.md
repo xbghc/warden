@@ -32,12 +32,12 @@ and the custom-agent example, and no sources or native addons. `packages/cli/pac
 
 | Directory | Responsibility |
 | --- | --- |
-| `packages/engine` | `TaskStore` (`tasks.ts`), `RunStore` and `DataDirectoryWatcher` (`runs.ts`), stateless turn and decision coordinator (`coordinator.ts`), `withFileLock` (`lock.ts`), branch detection, error codes, process liveness, stateless edit sessions and MCP edit tools (`edits/`), and headless ACP client/permissions (`acp/`) |
-| `packages/shared` | Domain types, edit-list records and matching, `TODO` parsing, task ordering and diagnostic logging |
+| `packages/engine` | `TaskStore` (`tasks.ts`), `RunStore` and `DataDirectoryWatcher` (`runs.ts`), stateless turn and decision coordinator (`coordinator.ts`), `withFileLock` (`lock.ts`), branch detection, plan steps and pictures (`plan.ts`, `plan-picture.ts`), lookup of the user's own programs (`executables.ts`), error codes, process liveness, stateless edit sessions and MCP edit tools (`edits/`), and headless ACP client/permissions (`acp/`) |
+| `packages/shared` | Domain types, edit-list records and matching, `TODO` parsing, reading steps from a D2 plan (`plan.ts`), task ordering and diagnostic logging |
 | `packages/cli` | Published npm CLI (`@xbghc/warden`): user-level config loader (`config.ts`), Myers unified diff formatter (`diff.ts`), delta launcher for `warden diff` on a terminal (`pager.ts`), argument parser (`args.ts`), detached/waited task and review commands that never prompt (`runner.ts`) and stdio JSON-RPC host (`rpc.ts`) |
-| `packages/nvim` | Zero-dependency Neovim 0.10+ plugin (`warden.nvim`): Floating Cockpit (`cockpit.lua`), fullscreen native `:diffthis` review tabpage and inline comments (`diff.lua`), async JSON-RPC client (`rpc.lua`) and statusline component (`statusline.lua`) |
-| `packages/vscode` | Workbench card view (`webview/`), sidebar provider, agent menu, review documents, inline diff comments and VS Code settings/conversation host (`acp/`) |
-| `test` | Integration tests (`acp*.test.ts`, `edit-tools.test.ts`, `cli.test.ts`, `rpc.test.ts`), the ACP fixture agent (`fixtures/acp-agent.mjs`), the headless Neovim suite (`nvim/suite.lua`) and the packaged-host suite (`vscode/suite.cjs`) |
+| `packages/nvim` | Zero-dependency Neovim 0.10+ plugin (`warden.nvim`): Floating Cockpit (`cockpit.lua`), fullscreen native `:diffthis` review tabpage and inline comments (`diff.lua`), plans and terminal pictures (`plan.lua`, `picture.lua`), async JSON-RPC client (`rpc.lua`) and statusline component (`statusline.lua`) |
+| `packages/vscode` | Workbench card view and plan picture (`webview/`), plans (`plans.ts`), sidebar provider, agent menu, review documents, inline diff comments and VS Code settings/conversation host (`acp/`) |
+| `test` | Integration tests (`acp*.test.ts`, `edit-tools.test.ts`, `cli.test.ts`, `plan.test.ts`, `rpc.test.ts`), the ACP fixture agent (`fixtures/acp-agent.mjs`), the headless Neovim suite (`nvim/suite.lua`) and the packaged-host suite (`vscode/suite.cjs`) |
 
 `pnpm typecheck` checks engine, shared, cli and tests, then the extension and webview. `pnpm test` runs vitest in
 two projects. The unit project holds the colocated tests in `packages/shared/src`,
@@ -216,6 +216,10 @@ checks:
   a running agent and leaving the user's files unchanged;
 - **Implement with Warden** on a `TODO` comment pre-fills the sidebar composer without starting
   immediately, while an identifier named `TODO` gets no lens and a stale lens creates nothing;
+- a D2 plan: a button above each open step, the picture (or the notice that `d2` is missing), the
+  cursor and the picture following each other, the refusal of an unsaved plan, a double click making
+  one ordinary task, and a step's button going when the user marks it done, while the plan file
+  stays as written;
 - branch isolation: tasks record the checked-out branch, checkouts are noticed automatically,
   other-branch tasks move into the **Branches** tab without offering review decisions, and
   **Move here** (`move-task-to-branch`) moves a task to the checked-out branch;

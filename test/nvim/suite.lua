@@ -723,6 +723,141 @@ local ok, err = xpcall(function()
     return true
   end, "panel order task rejected")
 
+  io.stdout:write("12. Checking :WardenPlan: list, picture, done, starting a step, broken plans and cleanup\n")
+  local plan_path = fixture.root .. "/login.d2"
+  local function plan_text(first)
+    return table.concat({
+      first,
+      "token: 抽出 token 校验 {",
+      "  tooltip: ||md",
+      '    fixture-tools [["add_file",{"path":"token.js","content":"ok\\n"}],["submit",{"summary":"Extract the check"}]]',
+      "  ||",
+      "}",
+      "refresh: 自动刷新",
+      "token -> refresh",
+      "说明: |md",
+      "  只改登录",
+      "|",
+      "",
+    }, "\n")
+  end
+  write_file(plan_path, plan_text("# 登录改造"))
+  vim.cmd("WardenPlan " .. vim.fn.fnameescape(plan_path))
+  local plan = warden.plan
+  local function view_lines()
+    return vim.api.nvim_buf_get_lines(plan.session.view_buf, 0, -1, false)
+  end
+  eventually(function()
+    return plan.is_open() and view_lines()[1] ~= ""
+  end, "the plan to open")
+  local plan_buf = vim.api.nvim_get_current_buf()
+  local plan_win = vim.api.nvim_get_current_win()
+  assert_eq(vim.api.nvim_tabpage_list_wins(0), { plan_win, plan.session.win }, "the picture is to the right and the cursor stays in the source")
+  -- No interface is attached here, so the right window lists the steps instead of drawing them.
+  assert_eq({ view_lines()[1], view_lines()[2] }, {
+    "    token    抽出 token 校验",
+    "    refresh  自动刷新         after token",
+  }, "plan as a list")
+  assert_eq(vim.wo[plan_win].winbar, "", "the source window gets no bar of its own")
+
+  if vim.fn.has("win32") == 0 then
+    local sent = {}
+    require("warden.picture").writer = function(data)
+      table.insert(sent, data)
+    end
+    vim.o.termguicolors = true
+    require("warden.config").options.plan_picture = true
+    vim.cmd("WardenPlan")
+    eventually(function()
+      return view_lines()[1]:find(vim.fn.nr2char(0x10EEEE, true), 1, true) ~= nil
+    end, "the picture to replace the list")
+    assert_true(sent[1]:find("^\27_Ga=T,U=1,q=2,f=100,t=d,i=%d+,c=1,r=1,m=0;iVBOR") ~= nil, "the PNG goes to the terminal as data")
+    local id = tonumber(sent[1]:match("i=(%d+)"))
+    local mark = vim.api.nvim_buf_get_extmarks(plan.session.view_buf, plan.ns, 0, -1, { details = true })[1]
+    assert_eq(vim.api.nvim_get_hl(0, { name = mark[4].hl_group }).fg, id, "the cells carry the picture's id as their color")
+
+    -- Moving to another step marks it in a new picture, and the old one is freed.
+    vim.api.nvim_win_set_cursor(plan_win, { 7, 0 })
+    vim.cmd("doautocmd CursorMoved")
+    eventually(function()
+      return sent[#sent]:find("a=d,d=I,i=" .. id, 1, true) ~= nil
+    end, "the previous picture to be freed")
+    assert_true(vim.wo[plan.session.win].winbar:find("login.d2", 1, true) ~= nil, "the bar names the plan")
+
+    -- A plan that d2 cannot read keeps the last picture and says why.
+    write_file(plan_path, plan_text("# D2_FAILS"))
+    vim.cmd("edit")
+    eventually(function()
+      return vim.wo[plan.session.win].winbar:find("Line 2: unexpected text", 1, true) ~= nil
+    end, "the reason d2 gave")
+    assert_true(view_lines()[1]:find(vim.fn.nr2char(0x10EEEE, true), 1, true) ~= nil, "the last picture stays")
+    write_file(plan_path, plan_text("# 登录改造"))
+    vim.cmd("edit")
+  end
+
+  notifications = {}
+  vim.api.nvim_win_set_cursor(plan_win, { 3, 0 })
+  vim.bo[plan_buf].modified = true
+  press("<leader>wt")
+  assert_true(notifications[#notifications].msg:find("save the plan first", 1, true) ~= nil, "unsaved plan is not started")
+  vim.bo[plan_buf].modified = false
+  vim.api.nvim_win_set_cursor(plan_win, { 10, 0 })
+  press("<leader>wt")
+  assert_true(notifications[#notifications].msg:find("put the cursor on a step", 1, true) ~= nil, "a note is not started")
+  vim.api.nvim_win_set_cursor(plan_win, { 3, 0 })
+  local function plan_tasks()
+    return vim.tbl_filter(function(task)
+      return task.title == "抽出 token 校验"
+    end, warden.rpc.state.tasks)
+  end
+  notifications = {}
+  press("<leader>wt")
+  press("<leader>wt")
+  eventually(function()
+    return vim.iter(notifications):any(function(row)
+      return row.msg == "Warden: started 抽出 token 校验"
+    end)
+  end, "the start to be announced")
+  eventually(function()
+    return #plan_tasks() > 0 and plan_tasks()[1].status == "review"
+  end, "the step under the cursor to run as an ordinary task")
+  assert_eq(#plan_tasks(), 1, "a key pressed twice starts one task")
+  assert_eq(plan.session.plan.steps[1].done, false, "a submission does not make a step done")
+  assert_eq(read_file(plan_path), plan_text("# 登录改造"), "Warden never writes the plan")
+
+  -- The user marks the step, and Warden shows it and does not start it again.
+  write_file(plan_path, plan_text("token.class: done"))
+  vim.cmd("edit")
+  eventually(function()
+    return plan.session.plan.steps[1].done
+  end, "the user's mark to be read")
+  press("<leader>wt")
+  eventually(function()
+    return notifications[#notifications].msg:find('"token" is marked done', 1, true) ~= nil
+  end, "a finished step to be refused")
+
+  write_file(plan_path, "token -> refresh -> token\n")
+  vim.cmd("edit")
+  eventually(function()
+    return #vim.diagnostic.get(plan_buf) == 1
+  end, "a circle to be marked in the source")
+  assert_eq(vim.diagnostic.get(plan_buf)[1].message, "These arrows form a circle: token -> refresh -> token.", "circle")
+
+  vim.api.nvim_win_close(plan.session.win, true)
+  eventually(function()
+    return plan.session == nil
+  end, "closing the picture to end the plan view")
+  assert_eq(#vim.diagnostic.get(plan_buf), 0, "no marks are left in the source")
+  vim.cmd("WardenPlan")
+  eventually(plan.is_open, "the plan to open again")
+  vim.cmd("edit " .. vim.fn.fnameescape(readme_path))
+  eventually(function()
+    return plan.session == nil and #vim.api.nvim_tabpage_list_wins(0) == 1
+  end, "leaving the plan to close its picture")
+  notifications = {}
+  vim.cmd("WardenPlan")
+  assert_true(notifications[1].msg:find("open a .d2 file first", 1, true) ~= nil, "other files are not plans")
+
   warden.rpc.stop()
   io.stdout:write("All warden.nvim assertions passed.\n")
 end, debug.traceback)

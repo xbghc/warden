@@ -163,6 +163,15 @@ async function handleWorkbenchPrompt(id, text) {
   }
   const mcp = await openMcp();
   try {
+    // A plan step's tooltip carries the calls this agent makes for it.
+    const request = text.startsWith('[Warden Revision Turn]') ? (text.split('Their feedback:\n')[1] ?? '') : text;
+    const script = /^fixture-tools (.+)$/m.exec(request)?.[1];
+    if (script) {
+      const replies = [];
+      for (const [name, args] of JSON.parse(script)) replies.push((await mcp.call(name, args)).result.content[0].text);
+      answer(id, replies.join('\n'));
+      return;
+    }
     if (text.startsWith('[Warden Revision Turn]')) {
       appendFileSync(`${journal}.submits`, `${JSON.stringify(text)}\n`);
       const byPath = parsePreloadedEditIds(text);

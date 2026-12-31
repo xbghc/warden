@@ -8,6 +8,7 @@ export type CliCommand =
   | { kind: 'todo'; target: string; title?: string }
   | { kind: 'todos'; subpath?: string }
   | { kind: 'list' }
+  | { kind: 'plan'; file: string; start?: string }
   | { kind: 'diff'; taskId?: string; runSelector?: string }
   | { kind: 'accept'; taskId?: string; runSelector?: string }
   | { kind: 'reject'; taskId?: string; runSelector?: string }
@@ -48,6 +49,7 @@ Usage:
   warden [options] "<task description>"
   warden run [options] "<task description>"
   warden todo [options] <file:line>
+  warden plan [options] <file.d2> [--start <step>]
   warden diff [options] [<task-id>]
   warden accept [options] [<task-id>]
   warden reject [options] [<task-id>]
@@ -70,6 +72,7 @@ Options:
   -M, --multi              Launch all candidate slots configured in multiRunAgents
   -w, --wait               Wait for the agent turn to finish submitting before exiting
       --run <id|label>     Target Multi-Run candidate (e.g. run-1, 1, or slot label)
+      --start <step>       With 'warden plan': start the task for one step
       --file <path>        With 'warden comment': target file path for an inline comment
       --line <n[-m]>       With 'warden comment': 1-based line or line range (e.g. 12 or 12-18)
       --side <side>        With 'warden comment': proposed (default) or current
@@ -111,6 +114,7 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
   let commentFile: string | undefined;
   let commentRange: { startLine: number; endLine: number } | undefined;
   let commentSide: 'current' | 'proposed' | undefined;
+  let startStep: string | undefined;
   let workerTask: string | undefined;
   let workerToken: string | undefined;
   let multi = false;
@@ -202,6 +206,13 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
       const val = arg.slice('--run='.length).trim();
       if (!val) throw new Error('--run requires a value.');
       runSelector = val;
+    } else if (arg === '--start') {
+      const [val, next] = takeValue(arg, i);
+      startStep = val.trim();
+      i = next;
+    } else if (arg.startsWith('--start=')) {
+      startStep = arg.slice('--start='.length).trim();
+      if (!startStep) throw new Error('--start requires a value.');
     } else if (arg === '--file') {
       const [val, next] = takeValue(arg, i);
       commentFile = val.trim();
@@ -256,6 +267,8 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
     throw new Error('--file, --line and --side are only valid with "warden comment".');
   }
 
+  if (startStep !== undefined && positional[0] !== 'plan') throw new Error('--start is only valid with "warden plan".');
+
   const [first, ...rest] = positional;
   switch (first) {
     case '__worker': {
@@ -279,6 +292,10 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
     case 'ls':
       if (rest.length > 0) throw new Error(`Unexpected arguments for "${first}": ${rest.join(' ')}`);
       return { ...base, command: { kind: 'list' } };
+    case 'plan': {
+      if (rest.length !== 1 || !rest[0]?.trim()) throw new Error('Usage: warden plan <file.d2> [--start <step>]');
+      return { ...base, command: { kind: 'plan', file: rest[0].trim(), ...(startStep !== undefined ? { start: startStep } : {}) } };
+    }
     case 'diff':
     case 'show':
     case 'status': {

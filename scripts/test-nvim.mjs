@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -39,6 +39,23 @@ await writeFile(
   }),
 );
 
+// Stand-ins for d2 and its converter, so the suite sees a picture on machines that have neither.
+const bin = path.join(directory, 'bin');
+await mkdir(bin);
+if (process.platform !== 'win32') {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const programs = {
+    d2: `const text = require('node:fs').readFileSync(0, 'utf8');
+if (text.includes('D2_FAILS')) { console.error('err: failed to compile -: -:2:1: unexpected text'); process.exit(1); }
+process.stdout.write('<svg></svg>');`,
+    'rsvg-convert': `require('node:fs').readFileSync(0); process.stdout.write(Buffer.from('${png}', 'base64'));`,
+  };
+  for (const [name, source] of Object.entries(programs)) {
+    await writeFile(path.join(bin, name), `#!${process.execPath}\n${source}\n`);
+    await chmod(path.join(bin, name), 0o755);
+  }
+}
+
 await writeFile(
   fixturePath,
   JSON.stringify({
@@ -61,6 +78,7 @@ try {
       stdio: 'inherit',
       env: {
         ...process.env,
+        ...(process.platform === 'win32' ? {} : { PATH: `${bin}:${process.env.PATH}` }),
         XDG_DATA_HOME: dataDir,
         WARDEN_NVIM_FIXTURE: fixturePath,
         WARDEN_NVIM_SUITE: path.resolve('test/nvim/suite.lua'),

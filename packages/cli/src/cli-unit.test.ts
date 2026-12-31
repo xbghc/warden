@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseCliArgs } from './args.js';
 import { loadCliConfig, parseJsonc, resolveAcpProfile } from './config.js';
 import { countChangedLines, formatSubmissionDiffs, formatSubmissionOverview, formatSubmissionReview, formatUnifiedDiff } from './diff.js';
-import { findDelta, resolvePager, trustedSearchPath, writeThroughPager } from './pager.js';
+import { findExecutable, trustedSearchPath } from '@warden/engine';
+import { resolvePager, writeThroughPager } from './pager.js';
 
 const tempDirs: string[] = [];
 afterEach(async () => {
@@ -407,10 +408,10 @@ describe('CLI pager lookup', () => {
     const entries = ['', '.', relative, first, projectBin, second];
     expect(trustedSearchPath({ PATH: entries.join(delimiter) }, platform, folders)).toEqual([first, second]);
     expect(trustedSearchPath({}, platform, folders)).toEqual([]);
-    expect(findDelta([first, second], platform, folders)).toBe(path.join(second, exe));
-    expect(findDelta([first], platform, folders)).toBeUndefined();
+    expect(findExecutable('delta', [first, second], platform, folders)).toBe(path.join(second, exe));
+    expect(findExecutable('delta', [first], platform, folders)).toBeUndefined();
     // Were the folder's directory searched, its file would be the one found.
-    expect(findDelta([projectBin], platform, [])).toBe(path.join(projectBin, exe));
+    expect(findExecutable('delta', [projectBin], platform, [])).toBe(path.join(projectBin, exe));
 
     if (platform !== 'win32') {
       // A directory elsewhere that is a link into the folder, and a file elsewhere that is one.
@@ -420,8 +421,8 @@ describe('CLI pager lookup', () => {
       const links = path.join(root, 'links');
       await mkdir(links);
       await symlink(path.join(projectBin, 'delta'), path.join(links, 'delta'));
-      expect(findDelta([links, second], platform, folders)).toBe(path.join(second, 'delta'));
-      expect(findDelta([links], platform, folders)).toBeUndefined();
+      expect(findExecutable('delta', [links, second], platform, folders)).toBe(path.join(second, 'delta'));
+      expect(findExecutable('delta', [links], platform, folders)).toBeUndefined();
     }
   });
 
@@ -536,13 +537,13 @@ describe('CLI pager lookup', () => {
     const trusted = trustedSearchPath({ Path: searchPath }, 'win32', folders);
     expect(trusted).toEqual(['C:\\Shims', 'C:\\Tools', 'C:\\Program Files\\delta', 'D:\\bin']);
     // The shim resolves into the folder, so the next one is taken.
-    expect(findDelta(trusted, 'win32', folders, probe)).toBe('C:\\Program Files\\delta\\delta.exe');
+    expect(findExecutable('delta', trusted, 'win32', folders, probe)).toBe('C:\\Program Files\\delta\\delta.exe');
     // `Path` is the name Windows gives the variable; `PATH` is read when it is the only one.
     expect(trustedSearchPath({ Path: 'D:\\bin', PATH: searchPath }, 'win32', folders)).toEqual(['D:\\bin']);
     expect(trustedSearchPath({ PATH: 'D:\\bin' }, 'win32', folders)).toEqual(['D:\\bin']);
     expect(trustedSearchPath({ PATH: '' }, 'win32', folders)).toEqual([]);
     // Nothing exists at these paths on the real file system: the lookup must not throw.
-    expect(findDelta(['C:\\Tools', 'C:\\Program Files\\delta'], 'win32', [])).toBeUndefined();
+    expect(findExecutable('delta', ['C:\\Tools', 'C:\\Program Files\\delta'], 'win32', [])).toBeUndefined();
 
     const launch = resolvePager({
       env: { Path: searchPath, PATH: 'C:\\Repo\\node_modules\\.bin', SystemRoot: 'C:\\Windows' },

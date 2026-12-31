@@ -1,0 +1,27 @@
+body {
+  padding: 16px;
+}
+#problem {
+  margin: 0 0 16px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--vscode-editorWarning-foreground);
+  background: var(--vscode-textBlockQuote-background);
+  white-space: pre-wrap;
+}
+#picture > svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+.warden-step {
+  cursor: pointer;
+  outline: none;
+}
+.warden-step:hover > .shape > *,
+.warden-step:focus-visible > .shape > * {
+  stroke-width: 3px !important;
+}
+.warden-step.warden-selected > .shape > * {
+  stroke-width: 5px !important;
+}

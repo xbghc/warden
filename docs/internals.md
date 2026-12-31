@@ -12,7 +12,7 @@ hex digits of the SHA-1 of the folder path.
 | Path | Content | Written by |
 | --- | --- | --- |
 | `tasks.json` | `{ schemaVersion: 3, tasks: Task[] }` in the user's order | `TaskStore` in `packages/engine/src/tasks.ts` |
-| `runs/<taskId>.json` | Stateless task prompt, candidate slots, phase (`running`, `review`, `stopped`, `rejected`, `no_submission`, `failed`), worker PID/token, persisted submission summary and queued comments | `RunStore` in `packages/engine/src/runs.ts` |
+| `runs/<taskId>.json` | Stateless task prompt, the plan file the task was started from (`planFile`, if any), candidate slots, phase (`running`, `review`, `stopped`, `rejected`, `no_submission`, `failed`), worker PID/token, persisted submission summary and queued comments | `RunStore` in `packages/engine/src/runs.ts` |
 | `edits/<taskId>.json` (or `edits/<taskId>.run-<N>.json` in Multi-Run) | A task or candidate run's edit list, `{ schemaVersion: 1, nextId, records }` | `fileEditStore` in `packages/engine/src/edits/session.ts` |
 
 A task is `{ id, title, createdAt, agent, status, branch }`. `agent` is `{ kind: 'acp' }` or
@@ -87,6 +87,22 @@ none. The branch name decides only which tasks offer decisions; it is not a secu
 already opened, in the extension host, to find `TODO` and `FIXME` comments. Running it pre-fills the
 composer with a prompt carrying the file path, line number and that comment line; nothing is saved
 or started until the user sends it. No file is written until a submission is accepted.
+
+**Plans.** Warden reads a `.d2` file of the user's folder when the user opens it as a plan or names
+it to `warden plan`, and passes the text of a started step, its groups, the notes that concern it
+and the labels of the other steps to the agent. It never writes the file and saves nothing about the
+steps. The run record of a task started there keeps the plan's path, so that `EditSession` refuses
+edits to it in the first turn and in every revision.
+
+**The plan's picture.** The VS Code extension and `warden rpc` draw an open plan by running the
+user's own `d2`, and `warden rpc` also `rsvg-convert` or ImageMagick
+(`packages/engine/src/plan-picture.ts`). Each is looked up and started with the reduced `PATH`
+described under [the diff renderer](#security-model), so nothing the folder supplies is run. The
+plan goes in through a pipe, behind one class that colors done steps, and the picture comes out
+through one; Warden writes no temporary file. D2 runs in the plan's directory, because imports are
+relative to it, and does what the plan asks: it reads imported files and fetches icons given as
+URLs. The webview's content security policy lets the picture run no script and load nothing. Each
+program is stopped after 20 seconds.
 
 **The MCP endpoint.** The edit tools reach an ACP agent through a Unix socket in a directory only
 the user can enter, or a randomly named pipe on Windows. The agent starts a relay that copies bytes

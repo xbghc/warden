@@ -56,6 +56,8 @@ export interface PersistedTaskRun {
   schemaVersion: 1;
   taskId: string;
   prompt: string;
+  /** The plan the task was started from. It is the user's alone, so the task's edits may not touch it. */
+  planFile?: string;
   multi: boolean;
   named?: boolean;
   namedByRunId?: string;
@@ -161,6 +163,7 @@ export function parsePersistedTaskRun(value: unknown): PersistedTaskRun {
     typeof raw.taskId !== 'string' ||
     !isSafeTaskId(raw.taskId) ||
     typeof raw.prompt !== 'string' ||
+    (raw.planFile !== undefined && typeof raw.planFile !== 'string') ||
     (raw.kind !== undefined && raw.kind !== 'task' && raw.kind !== 'plan') ||
     (raw.stepKey !== undefined && typeof raw.stepKey !== 'string') ||
     typeof raw.multi !== 'boolean' ||

@@ -135,6 +135,24 @@ comment opener (`//`, `#`, `/*`, `*`, `<!--`, `--`, `;`, `%`) and be upper case.
 characters get no CodeLens. **Warden: Implement TODO with Warden** does the same for the line under
 the cursor.
 
+## Plans
+
+**Warden: Open Plan**, in the Command Palette and the title bar of a `.d2` editor, opens a
+[plan](workflow.md#plans) with its picture beside the source. The sidebar shows nothing about plans
+beyond the tasks started from them.
+
+- **The source** carries a **Start** CodeLens above each step that is not done. It begins the run at
+  once, because the step already says what to do, and follows the Multi-Run toggle. The step comes
+  from the saved file, so unsaved changes have to be saved first. Other D2 files get no CodeLens
+  until they are opened as a plan.
+- **The picture** is drawn from the saved file, in the editor's light or dark theme, with done steps
+  in green, and again on every save. Clicking a box moves the cursor to its step, hovering shows its
+  tooltip, and the step under the cursor has a thick border.
+
+**Warden: Start Plan Step** starts the step under the cursor. Mistakes in the plan appear in the
+Problems panel while it is open. If `d2` is not on `PATH` or cannot read the file, a line above the
+picture says why, and the last good picture stays.
+
 ## Review
 
 A **Ready for Review** card shows the agent's summary, any unmatched-edit notices, and the files

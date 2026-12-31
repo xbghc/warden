@@ -46,6 +46,7 @@ COMMANDS                                                     *warden-commands*
 `:WardenTodo`              Implement the `TODO` / `FIXME` on the cursor line.
 `:WardenTodo!`             Implement the cursor-line `TODO` in Multi-Run mode.
 `:WardenTodos`             Pick a workspace `TODO` / `FIXME` via `vim.ui.select`.
+`:WardenPlan [file]`       Open a `.d2` plan beside its picture (|warden-plans|).
 `:WardenToggleMulti`       Toggle Multi-Run (`multiRunAgents`) on or off.
 
 ==============================================================================
@@ -58,6 +59,7 @@ Global defaults (disable with `keymaps = false`):
   `<leader>wt`   Implement `TODO` / `FIXME` under cursor
   `<leader>wT`   Pick workspace `TODO` / `FIXME`
   `<leader>wm`   Toggle Multi-Run mode
+  `<leader>wp`   Open the current `.d2` file as a plan
 
 Inside the Floating Cockpit:
   `j` / `k`      Select task or candidate row
@@ -99,4 +101,24 @@ hidden; `<leader>b` and `<leader>e` show it regardless:
   `gr` and `q` work as in the diff panes. No key acts on a single file: a
   decision covers the whole submission.
 
+==============================================================================
+PLANS                                                           *warden-plans*
+
+A plan is a D2 file you write yourself: a box is a step, an arrow is an order, a
+Markdown block is a note for the agent, a `tooltip` holds a step's details,
+and `class: done` marks what you have finished. Warden never changes the file. `:WardenPlan` shows its
+picture in a window on the right, with done steps in green.
+
+In the source of an open plan, `<leader>wt` (`:WardenTodo`) starts a task for
+the step under the cursor. The arrows hold nothing back.
+
+`q` in the picture closes it.
+
+The picture needs `d2`, `rsvg-convert` or ImageMagick, and a terminal that
+shows pictures (kitty, Ghostty, Rex); in tmux also
+`set -g allow-passthrough on`. Otherwise the window lists the steps. >lua
+  require("warden").setup({
+    plan_picture = "auto", -- true: any terminal, false: always the list
+  })
+<
 vim:tw=78:ts=8:ft=help:norl:

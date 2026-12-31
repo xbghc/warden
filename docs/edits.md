@@ -61,7 +61,8 @@ to write without asking, so the agent's read-only or ask-first mode still has to
 reviews.
 
 Paths are relative to the user's folder. Virtual `warden:*` scheme URIs and paths that leave the
-user's folder, pass through a symlink that leaves it, or name Git metadata are refused. The list is
+user's folder, pass through a symlink that leaves it, or name Git metadata are refused. A task
+started from a [plan](workflow.md#plans) is also refused edits to that plan file. The list is
 saved after every change and validated when loaded. Accepted edits are written directly to the
 target files on disk.
 

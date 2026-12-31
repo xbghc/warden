@@ -1,5 +1,5 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "types": [], "lib": ["ES2022", "DOM", "DOM.Iterable"], "noEmit": true },
-  "include": ["src/webview/client.ts", "src/webview/protocol.ts"]
+  "include": ["src/webview/client.ts", "src/webview/protocol.ts", "src/webview/plan.ts", "src/webview/plan-protocol.ts"]
 }

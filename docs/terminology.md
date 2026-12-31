@@ -21,6 +21,10 @@ paths, agent-provided text and file content keep their original language and spe
 | Apply | Matching every edit again in the current files and writing all of them, or none. Only an accepted submission is applied. |
 | Applied | The status of a task whose submission was applied. The task is finished. |
 | Multi-Run / Candidate | Multi-Run starts every slot of `warden.multiRunAgents` in parallel for one task. Each is a candidate with its own agent session and edit list; accepting one discards the others. |
+| Plan | A D2 file the user writes, whose boxes are steps and whose arrows are their order. Warden and the agent only read it. |
+| Step | One shape with a box in a plan. The user can start a task for it. It has no status of its own beyond **done**. |
+| Note | Words in a plan that D2 draws without a box. The agent reads them with the steps they concern; they are not work. |
+| Done | The class `done`, which the user alone gives a step they consider finished. Not a task status: a task is applied, a step is done. |
 | Profile | A named ACP agent entry in `warden.acpAgents`. |
 | Workbench connection | The ACP connection Warden opens at startup to verify the agent and its configured session options. It carries no task. |
 

@@ -673,4 +673,82 @@ exports.run = async () => {
     async () => !workbench.state().running.includes(vsHoldId) && (await model()).cards.some((c) => c.id === vsHoldId && c.status === 'stopped'),
     'CLI stop to cooperatively transition the VS Code task to Stopped without terminating the VS Code Extension Host',
   );
+
+  console.log('Checking a d2 plan: buttons above each step, the picture beside the source, starting a step and marking it done');
+  const planFile = path.join(fixture.root, 'login.d2');
+  const calls = (...list) => `fixture-tools ${JSON.stringify(list)}`;
+  const planText = `token: 抽出 token 校验 {
+  tooltip: ||md
+    ${calls(['add_file', { path: 'token.js', content: 'ok\n' }], ['submit', { summary: 'Extract the check' }])}
+  ||
+}
+refresh: 自动刷新
+token -> refresh
+说明: |md
+  只改登录
+|
+`;
+  await fs.writeFile(planFile, planText);
+  const planUri = vscode.Uri.file(planFile);
+  const planAlerts = [];
+  workbench.notify = async (message) => void planAlerts.push(message);
+  const posted = [];
+  const post = workbench.plans.post.bind(workbench.plans);
+  workbench.plans.post = (panel, message) => {
+    posted.push(message);
+    post(panel, message);
+  };
+  const planLenses = async () =>
+    (await vscode.commands.executeCommand('vscode.executeCodeLensProvider', planUri)).map((lens) => [lens.range.start.line, lens.command.title]);
+  await vscode.window.showTextDocument(planUri);
+  assert.deepEqual(await planLenses(), [], 'a D2 file that was never opened as a plan gets no buttons');
+
+  await vscode.commands.executeCommand('warden.openPlan', planUri);
+  await eventually(() => posted.length > 0, 'the plan view to load and ask for its picture');
+  const [first] = posted;
+  // The machine that runs this suite may not have d2; the plan then works without its picture.
+  if (first.type === 'draw') assert.match(first.svg, /<svg[\s\S]*抽出 token 校验/);
+  else assert.match(first.message, /The picture needs D2/);
+  const bothLenses = [
+    [0, '$(play) Start'],
+    [5, '$(play) Start'],
+  ];
+  assert.deepEqual(await planLenses(), bothLenses, 'steps get a button and the note does not');
+
+  const planEditor = await vscode.window.showTextDocument(planUri, { viewColumn: vscode.ViewColumn.One });
+  planEditor.selection = new vscode.Selection(2, 0, 2, 0);
+  await eventually(() => posted.at(-1).type === 'select' && posted.at(-1).step === 'dG9rZW4=', 'the step under the cursor to be marked in the picture');
+  await workbench.plans.receive([...workbench.plans.panels.values()][0], { type: 'open', step: 'cmVmcmVzaA==' });
+  assert.equal(vscode.window.activeTextEditor.selection.active.line, 5, 'clicking a step in the picture moves the cursor to its source');
+
+  await planEditor.edit((edit) => edit.insert(new vscode.Position(0, 0), '# unsaved\n'));
+  await vscode.commands.executeCommand('warden.startPlanStep', planUri, 'token');
+  assert.match(planAlerts.at(-1), /Save login\.d2 first/);
+  await vscode.commands.executeCommand('workbench.action.files.revert');
+
+  // Two quick clicks start one task.
+  await Promise.all([1, 2].map(() => vscode.commands.executeCommand('warden.startPlanStep', planUri, 'token')));
+  const planTasks = () => workbench.tasks.filter((row) => row.title === '抽出 token 校验');
+  assert.equal(planTasks().length, 1, 'a double click on Start creates one task');
+  await eventually(() => workbench.state().reviewing.includes(planTasks()[0].id), 'the step to be submitted as an ordinary task');
+  assert.equal(
+    (await model()).cards.some((card) => card.id === planTasks()[0].id && card.status === 'review'),
+    true,
+    'the task is an ordinary card of the sidebar',
+  );
+  await sendViewAction({ type: 'accept-edits', taskId: planTasks()[0].id });
+  await eventually(() => planTasks()[0].status === 'applied', 'the submission of the step to be applied');
+  assert.deepEqual(await planLenses(), bothLenses, 'accepting a submission does not make a step done');
+  assert.equal(await read(planFile), planText, 'Warden never writes the plan');
+
+  // The user marks the step: its button goes, and the saved file is drawn again.
+  const drawn = posted.length;
+  await planEditor.edit((edit) => edit.insert(new vscode.Position(6, planEditor.document.lineAt(6).text.length), '\ntoken.class: done'));
+  assert.deepEqual(await planLenses(), [[5, '$(play) Start']]);
+  await planEditor.document.save();
+  await eventually(() => posted.slice(drawn).some((message) => message.type !== 'select'), 'the saved plan to be drawn again');
+  await vscode.commands.executeCommand('warden.startPlanStep', planUri, 'token');
+  assert.match(planAlerts.at(-1), /"token" is marked done/);
+  assert.equal(planTasks().length, 1);
+  assert(!(await model()).inputHistory.some((entry) => entry.includes('one step of the plan')), 'the composer recalls no prompt the user did not write');
 };

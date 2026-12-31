@@ -95,6 +95,14 @@ code --install-extension packages/vscode/warden-1.18.0.vsix
    Accepting any candidate automatically stops all sibling candidate runs and moves the task to the
    **Applied** tab.
 
+## Plans
+
+For work that takes several tasks, write a [D2](https://d2lang.com) file whose boxes are steps and
+whose arrows are their order. Open it with **Warden: Open Plan** in VS Code, `:WardenPlan` in Neovim
+or `warden plan <file.d2>`, and start a task for the step you pick. Mark a step `class: done` when
+you consider it finished. The file is yours alone; neither Warden nor an agent writes to it. See
+[Plans](docs/workflow.md#plans).
+
 ## Keyboard
 
 Use the Command Palette for `Warden` actions. In the sidebar composer, **Enter** starts a task,
@@ -106,7 +114,7 @@ selected line range. With a task card focused, **Alt+Up** and **Alt+Down** reord
 
 | Guide | Contents |
 | --- | --- |
-| [Workflow](docs/workflow.md) | Responsibilities, the task loop and its boundaries |
+| [Workflow](docs/workflow.md) | Responsibilities, the task loop, plans and boundaries |
 | [Edit lists](docs/edits.md) | Edits, the agent tools, matching and applying |
 | [VS Code](docs/vscode.md) | Workbench, review, settings and agent configuration |
 | [Neovim](docs/nvim.md) | Floating Cockpit, native `:diffthis` review tabpage, commands and keymaps |

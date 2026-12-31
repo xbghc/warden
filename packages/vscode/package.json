@@ -157,6 +157,17 @@
         "category": "Warden"
       },
       {
+        "command": "warden.openPlan",
+        "title": "Open Plan",
+        "category": "Warden",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "warden.startPlanStep",
+        "title": "Start Plan Step",
+        "category": "Warden"
+      },
+      {
         "command": "warden.moveTaskToBranch",
         "title": "Move Task to Current Branch",
         "category": "Warden",
@@ -193,7 +204,22 @@
           "group": "5_settings@2"
         }
       ],
+      "editor/title": [
+        {
+          "command": "warden.openPlan",
+          "when": "resourceScheme == file && resourceExtname == .d2",
+          "group": "navigation"
+        }
+      ],
       "commandPalette": [
+        {
+          "command": "warden.openPlan",
+          "when": "resourceExtname == .d2"
+        },
+        {
+          "command": "warden.startPlanStep",
+          "when": "resourceExtname == .d2"
+        },
         {
           "command": "warden.openDiff",
           "when": "false"

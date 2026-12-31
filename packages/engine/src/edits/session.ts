@@ -29,6 +29,8 @@ export interface EditSessionOptions {
   /** Reports live edit-list mutations so the host can display the active target file and edit count. */
   editActivity?(event: { action: 'editing'; path: string; count: number } | { action: 'removed'; count: number }): void;
   changed?(): void;
+  /** The plan this task comes from. The user writes it alone, so no edit may touch it. */
+  planFile?: string;
   signal?: AbortSignal;
   log?: DiagnosticLog;
   maxFailures?: number;
@@ -362,6 +364,8 @@ export class EditSession {
       throw new EditError('retry_limit', `${this.maxFailures} edits in a row were rejected. Stop adding edits and tell the user what went wrong.`);
     try {
       const file = await resolveInRoot(this.options.root, args.path);
+      if (file.relative.toLowerCase() === this.options.planFile?.toLowerCase())
+        throw new EditError('invalid_input', `${file.relative} is the user's plan. Only the user changes it.`);
       if (name === 'add_file') {
         if (typeof args.content !== 'string') throw new EditError('invalid_input', 'content must be a string.');
         const info = await lstat(file.absolute).catch(async (error: NodeJS.ErrnoException) => {

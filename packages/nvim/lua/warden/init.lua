@@ -1,6 +1,7 @@
 local cockpit = require("warden.cockpit")
 local config = require("warden.config")
 local diff = require("warden.diff")
+local plan = require("warden.plan")
 local rpc = require("warden.rpc")
 local statusline = require("warden.statusline")
 
@@ -169,6 +170,11 @@ function M.reject(task_id, run_id)
 end
 
 function M.implement_todo(opts)
+  -- In an open plan the same key starts the step under the cursor.
+  if plan.is_plan(0) then
+    plan.start(opts)
+    return
+  end
   local buf_name = vim.api.nvim_buf_get_name(0)
   if buf_name == "" then
     vim.notify("Warden: open a saved file containing a TODO or FIXME comment first.", vim.log.levels.WARN)
@@ -180,15 +186,7 @@ function M.implement_todo(opts)
       vim.notify("Warden: " .. start_err, vim.log.levels.ERROR)
       return
     end
-    local cwd = (rpc.state and rpc.state.cwd) or config.options.cwd or vim.fn.getcwd()
-    local norm_buf = vim.fs.normalize(vim.fn.fnamemodify(buf_name, ":p"))
-    local norm_cwd = vim.fs.normalize(vim.fn.fnamemodify(cwd, ":p")):gsub("/+$", "")
-    local rel = norm_buf
-    local cmp_buf = vim.fn.has("win32") == 1 and norm_buf:lower() or norm_buf
-    local cmp_cwd = vim.fn.has("win32") == 1 and norm_cwd:lower() or norm_cwd
-    if cmp_buf:sub(1, #cmp_cwd + 1) == cmp_cwd .. "/" then
-      rel = norm_buf:sub(#norm_cwd + 2)
-    end
+    local rel = config.relative_path(buf_name, rpc.state and rpc.state.cwd)
     rpc.request("implementTodo", {
       file = rel,
       line = line,
@@ -293,6 +291,10 @@ function M.register_commands()
     M.list_todos()
   end, { desc = "Pick a workspace TODO/FIXME comment to implement with Warden" })
 
+  vim.api.nvim_create_user_command("WardenPlan", function(cmd)
+    plan.open(vim.trim(cmd.args or ""))
+  end, { nargs = "?", complete = "file", desc = "Open a .d2 plan beside its picture" })
+
   vim.api.nvim_create_user_command("WardenToggleMulti", function()
     M.toggle_multi()
   end, { desc = "Toggle Warden Multi-Run candidate mode" })
@@ -337,6 +339,11 @@ function M.setup(opts)
     if km.list_todos and km.list_todos ~= "" then
       vim.keymap.set("n", km.list_todos, M.list_todos, { silent = true, desc = "Warden: List TODOs" })
     end
+    if km.plan and km.plan ~= "" then
+      vim.keymap.set("n", km.plan, function()
+        plan.open()
+      end, { silent = true, desc = "Warden: Open Plan" })
+    end
     if km.toggle_multi and km.toggle_multi ~= "" then
       vim.keymap.set("n", km.toggle_multi, function()
         M.toggle_multi()
@@ -349,5 +356,6 @@ end
 M.rpc = rpc
 M.cockpit = cockpit
 M.diff = diff
+M.plan = plan
 
 return M

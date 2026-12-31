@@ -302,7 +302,7 @@ export class AcpConversations {
   }
 
   /** Persists a newly created task's candidate slots in `RunStore` and starts their stateless turns. */
-  async start(folder: string, taskId: string, prompt: string, candidateSpecs?: readonly TaskCandidateSpec[]): Promise<void> {
+  async start(folder: string, taskId: string, prompt: string, candidateSpecs?: readonly TaskCandidateSpec[], planFile?: string): Promise<void> {
     if (this.closed || !vscode.workspace.isTrusted) throw new Error('Open and trust a workspace first.');
     const tKey = this.taskKey(folder, taskId);
     if (this.deleting.has(tKey)) throw new Error('This task is being deleted.');
@@ -349,9 +349,11 @@ export class AcpConversations {
       schemaVersion: 1,
       taskId,
       prompt,
+      ...(planFile ? { planFile } : {}),
       multi,
-      named: false,
-      userRenamed: false,
+      // A step of a plan keeps the user's own words for it.
+      named: !!planFile,
+      userRenamed: !!planFile,
       candidates,
     };
 

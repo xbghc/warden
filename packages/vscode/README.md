@@ -50,6 +50,14 @@ is in [Configuring an ACP agent](https://github.com/xbghc/warden/blob/main/docs/
    the agent to repair them if one no longer matches. Accepting any candidate automatically stops
    all sibling runs and moves the task to the **Applied** tab.
 
+## Plans
+
+For work that takes several tasks, write a [D2](https://d2lang.com) file whose boxes are steps and
+whose arrows are their order, and run **Warden: Open Plan**. The picture appears beside the source,
+and **Start** above a step starts a task for it. Give a step `class: done` when you consider it
+finished, and it turns green. Warden and the agent never change the file. The picture needs `d2` on
+`PATH`. See [Plans](https://github.com/xbghc/warden/blob/main/docs/workflow.md#plans).
+
 ## Guides
 
 - [VS Code guide](https://github.com/xbghc/warden/blob/main/docs/vscode.md): workbench, review,

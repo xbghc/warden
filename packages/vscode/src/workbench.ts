@@ -21,9 +21,10 @@ import {
   previewSignature,
   readEditList,
   resolveMultiRunLabels,
+  planTask,
 } from '@warden/engine';
-import type { EditPreview, MultiRunSlot, PerformanceSpan, PersistedTaskRun } from '@warden/engine';
-import { DiagnosticLog, deriveTaskTitle, findTodos, formatTodoPrompt } from '@warden/shared';
+import type { EditPreview, MultiRunSlot, PerformanceSpan, PersistedTaskRun, PlanTask } from '@warden/engine';
+import { DiagnosticLog, deriveTaskTitle, findTodos, formatTodoPrompt, parsePlan, planStepAt, samePlanStep } from '@warden/shared';
 import type { Task } from '@warden/shared';
 import { AcpConversations } from './acp/conversations.js';
 import type { CandidateRunSnapshot, TaskCandidateSpec } from './acp/conversations.js';
@@ -32,6 +33,7 @@ import { Documents } from './documents.js';
 import type { AgentChannel, AgentProcess, WorkbenchError, WorkbenchState } from './model.js';
 import { agentMenu, agentProblem, agentRemedy, processRow } from './agent-menu.js';
 import type { AgentMenuAction } from './agent-menu.js';
+import { Plans } from './plans.js';
 import { ReviewComments } from './review-comments.js';
 import { Sidebar, onBranch } from './sidebar.js';
 import { appendInputHistory, sanitizeInputHistory, type TaskPreviewSummary, type WorkbenchClientMessage } from './webview/protocol.js';
@@ -72,6 +74,8 @@ export class Workbench {
   private readonly agentSetup: AcpAgentSetup;
   private readonly sidebar: Sidebar;
   private readonly todos = new TodoLens(() => this.ready && !!this.store);
+  private readonly plans: Plans;
+  private startingStep = false;
   private readonly extensionUri: vscode.Uri;
   private readonly workspaceState: vscode.Memento;
   private readonly errors = new Map<string, WorkbenchError>();
@@ -167,6 +171,10 @@ export class Workbench {
       (action) => this.handleSidebarAction(action),
       (error) => this.log.write('warn', 'workbench.webview.invalid_message', { diagnostic: acpErrorDiagnostic(error) }),
     );
+    this.plans = new Plans(this.extensionUri, {
+      folder: () => this.store?.folder,
+      file: (uri) => this.relativePath(uri),
+    });
     this.status.command = 'warden.task.focus';
     context.subscriptions.push(
       this.agentSetup,
@@ -174,6 +182,7 @@ export class Workbench {
       this.reviewComments,
       this.sidebar,
       this.todos,
+      this.plans,
       // Only the user's own saved files: a review snapshot is not theirs to implement against.
       vscode.languages.registerCodeLensProvider({ scheme: 'file' }, this.todos),
       this.output,
@@ -219,6 +228,8 @@ export class Workbench {
       cancelAgentCheck: () => this.agentSetup.disconnect(),
     };
     context.subscriptions.push(
+      vscode.commands.registerCommand('warden.openPlan', (uri?: vscode.Uri) => this.runPlanAction(() => this.plans.open(uri))),
+      vscode.commands.registerCommand('warden.startPlanStep', (uri?: vscode.Uri, step?: string) => this.runPlanAction(() => this.startPlanStep(uri, step))),
       vscode.commands.registerCommand('warden.implementTodo', (uri?: vscode.Uri, line?: number) => this.run('tasks', () => this.implementTodo(uri, line))),
       vscode.commands.registerCommand('warden.submitDiffComment', (reply?: vscode.CommentReply) =>
         this.run('tasks', async () => {
@@ -749,9 +760,14 @@ export class Workbench {
   private async startTaskFromPrompt(rawPrompt: string): Promise<Task | undefined> {
     const prompt = rawPrompt.trim();
     if (!prompt) return undefined;
+    return this.startTask(prompt);
+  }
+
+  /** A plan step brings the user's own title; otherwise the agent names the task. */
+  private async startTask(prompt: string, step?: PlanTask): Promise<Task> {
     const store = this.requireStore();
     const specs = this.buildMultiRunSpecs();
-    const title = deriveTaskTitle(prompt);
+    const title = step?.title ?? deriveTaskTitle(prompt);
     const allAnthropic = specs?.length && specs.every((spec) => spec.target.kind === 'anthropic');
     const agent = allAnthropic
       ? { kind: 'anthropic' as const, model: (specs![0]!.target as { kind: 'anthropic'; model: string }).model }
@@ -763,9 +779,12 @@ export class Workbench {
       agent,
       branch: (await checkedOut(store.folder)).branch,
     });
-    this.inputHistory = appendInputHistory(this.inputHistory, prompt);
-    void this.workspaceState.update('warden.inputHistory', this.inputHistory);
-    await this.conversations.start(store.folder, task.id, prompt, specs);
+    // The composer recalls what the user typed, not the prompt Warden wrote for a step.
+    if (!step) {
+      this.inputHistory = appendInputHistory(this.inputHistory, prompt);
+      void this.workspaceState.update('warden.inputHistory', this.inputHistory);
+    }
+    await this.conversations.start(store.folder, task.id, prompt, specs, step?.planFile);
     await this.refresh();
     return task;
   }
@@ -800,6 +819,52 @@ export class Workbench {
     });
     this.log.write('info', 'todo.composer.prefilled', { path: relative, line: todo.line + 1, unsaved: document.isDirty });
     await this.sidebar.prefillComposer(prompt);
+  }
+
+  /** The path of a file in the user's folder, with forward slashes; undefined outside it. */
+  private relativePath(uri: vscode.Uri): string | undefined {
+    if (!this.store || uri.scheme !== 'file') return undefined;
+    const relative = path.relative(this.store.folder, uri.fsPath).split(path.sep).join('/');
+    return !relative || relative.startsWith('..') || path.isAbsolute(relative) ? undefined : relative;
+  }
+
+  /** The user acts on a plan in the editor, so what goes wrong is said there and not in the sidebar. */
+  private runPlanAction(action: () => Promise<void>) {
+    return this.run('plan', async () => {
+      try {
+        await action();
+      } catch (error) {
+        this.log.write('warn', 'plan.action.failed', { diagnostic: acpErrorDiagnostic(error) });
+        void this.notify(`Warden: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+  }
+
+  /** Starts the named step, or the one under the cursor when the command came from the keyboard. */
+  private async startPlanStep(uri?: vscode.Uri, id?: string) {
+    this.requireStore();
+    if (!this.ready) return this.configureAgents();
+    const editor = vscode.window.activeTextEditor;
+    const target = uri ?? editor?.document.uri;
+    const file = target && this.relativePath(target);
+    if (!file?.toLowerCase().endsWith('.d2')) throw new Error('Open a plan in the folder Warden works in first.');
+    const document = await vscode.workspace.openTextDocument(target!);
+    if (document.isDirty) throw new Error(`Save ${path.basename(file)} first. Warden starts steps from the saved plan.`);
+    const plan = parsePlan(document.getText());
+    const step = id ? plan.steps.find((row) => samePlanStep(row.id, id)) : editor && planStepAt(plan.steps, editor.selection.active.line);
+    if (!step) throw new Error(id ? `${file} has no step "${id}" any more.` : 'Put the cursor on a step of the plan first.');
+    const task = planTask({ file, ...plan }, step.id);
+    // The second click of a double click is not a second task.
+    if (this.startingStep) return;
+    this.startingStep = true;
+    try {
+      await this.startTask(task.prompt, task);
+    } finally {
+      this.startingStep = false;
+    }
+    this.log.write('info', 'plan.step.started', { file });
+    // Nothing in the plan changes when a task starts, so the window says it once, quietly.
+    vscode.window.setStatusBarMessage(`$(play) Warden started "${task.title}"`, 5_000);
   }
 
   private async stopTask(target?: TaskTarget, runId?: string) {

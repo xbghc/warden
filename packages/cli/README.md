@@ -70,6 +70,10 @@ warden stop [<task-id>] [--run <id|label>]
 warden todo src/client.ts:42
 warden todos
 
+# List the steps of a D2 plan, or start a task for one of them
+warden plan login.d2
+warden plan login.d2 --start refresh
+
 # Verify configuration and test connecting to the configured ACP agent
 warden check
 
@@ -95,6 +99,24 @@ with your configuration alone, and other diff tools work too.
 
 For a review with a file panel, inline comments and accept or reject, open the waiting submission in
 Neovim with [warden.nvim](../nvim/README.md): `nvim +WardenReview`.
+
+### Plans
+
+A plan is a D2 file you write yourself: a box is a step, an arrow is an order, a Markdown block is a
+note, a `tooltip` holds the details for the agent, and `class: done` marks what you have finished.
+Warden never changes the file. `warden plan` lists the steps in their order, with a `+` before the
+done ones:
+
+```text
++ token    Extract the token check
+  refresh  Refresh automatically      after token
+  migrate  Migrate the old endpoints  after token
+  test     Cover both paths           after refresh, migrate
+```
+
+`--start <step>` starts a task for a step in the background, like any other task (`--wait` and
+`--multi` work too). The order holds nothing back: any step that is not done can start. The list
+does not need `d2`. See [Plans](https://github.com/xbghc/warden/blob/main/docs/workflow.md#plans).
 
 Pass `--json` to any command for structured machine-readable output.
 

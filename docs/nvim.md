@@ -59,6 +59,25 @@ unsaved draft, `<M-m>` or `M` in Normal mode toggles Multi-Run `N×`, `<Esc>` ca
 - `<leader>wT` (`:WardenTodos`) scans the folder for `TODO` and `FIXME` comments and opens them in
   `vim.ui.select` (compatible with Telescope, `fzf-lua` and `snacks.picker`).
 
+### Plans (`<leader>wp` / `:WardenPlan`)
+
+Opens the current `.d2` file, or the one named after `:WardenPlan`, as a [plan](workflow.md#plans):
+the source stays on the left and its picture appears in a window on the right. Done steps are
+green, and the step under the cursor has a thick border. The picture is redrawn on save.
+
+| Key | Action in the plan's source |
+| --- | --- |
+| `<leader>wt` (`:WardenTodo`) | Start the step under the cursor (`:WardenTodo!` forces Multi-Run); the file must be saved |
+| `q` (in the picture) | Close the picture; closing either window does the same |
+
+Drawing needs `d2` and either `rsvg-convert` (librsvg) or ImageMagick on the `PATH` of `warden rpc`,
+and a terminal with the kitty graphics protocol's Unicode placeholders. In tmux it also needs
+`set -g allow-passthrough on`. Otherwise the window lists the steps as `warden plan` does and says
+what is missing. `plan_picture = "auto"` draws in kitty, Ghostty and Rex; set it to `true` for another
+terminal that shows pictures, or to `false` for the list. Arrows in a circle and other mistakes are
+shown as diagnostics in the source. Plans need a `warden` CLI of the plugin's own release or a later
+one.
+
 ### Floating Cockpit (`<leader>ww` / `:Warden`)
 
 Opens a centered dual-pane floating panel:

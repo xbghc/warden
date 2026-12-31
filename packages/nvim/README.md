@@ -42,6 +42,7 @@ table.insert(opts.sections.lualine_x, require("warden").lualine_component())
 | `<leader>wn` / `:WardenNew` | Open centered mini prompt float (`<CR>` starts immediately, `<Up>` / `<Down>` switches between previous inputs, `<M-m>` toggles Multi-Run `N×`) |
 | `<leader>wt` / `:WardenTodo` | Implement the `TODO` or `FIXME` comment on the cursor line |
 | `<leader>wT` / `:WardenTodos` | Pick any workspace `TODO` / `FIXME` via `vim.ui.select` (Telescope / fzf-lua / Snacks compatible) |
+| `<leader>wp` / `:WardenPlan [file]` | Open a `.d2` [plan](../../docs/workflow.md#plans) beside its picture; there `<leader>wt` starts a task for the step under the cursor |
 | `<leader>ww` / `:Warden` | Toggle the centered dual-pane **Floating Cockpit** (tasks & Multi-Run candidates on the left, live unified diff preview on the right) |
 | `a` / `r` / `<Tab>` (in Cockpit) | Accept selected candidate, reject/discard selected result, or cycle Multi-Run candidate tabs without leaving the float |
 | `<CR>` (in Cockpit) / `:WardenReview` | Open **Fullscreen Native Dual-Pane `:diffthis` Tabpage** (changed-files panel, working tree on the left, read-only proposed snapshot with full Treesitter highlighting on the right); from a shell, `nvim +WardenReview` |

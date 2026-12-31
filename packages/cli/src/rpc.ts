@@ -15,13 +15,18 @@ import {
   checkedOut,
   commentOnPersistedCandidate,
   dataDirectory,
+  drawPlan,
   editsFilePath,
   executeCandidateTurn,
   extractCommentSnippet,
   flushPersistedQueuedComments,
+  highlightStep,
+  loadPlan,
+  planTask,
   previewEdits,
   previewEditsSettled,
   previewSignature,
+  rasterize,
   readEditList,
   rejectPersistedCandidate,
   removePersistedQueuedComment,
@@ -34,7 +39,7 @@ import {
 } from '@warden/engine';
 import type { AcpProfile, AcpSession, ApiSession, PersistedCandidateState, PersistedTaskRun, ReviewCommentInput } from '@warden/engine';
 import { DiagnosticLog, findTodos } from '@warden/shared';
-import type { Task } from '@warden/shared';
+import type { PlanProblem, PlanStep, Task } from '@warden/shared';
 import type { ParsedCliArgs } from './args.js';
 import { loadCliConfig, resolveAcpProfile, type CliConfig, type LoadCliConfigOptions } from './config.js';
 import { formatUnifiedDiff } from './diff.js';
@@ -91,6 +96,13 @@ export interface RpcTaskCard {
   queuedComments: number;
   multi: boolean;
   candidates: RpcCandidateSnapshot[];
+}
+
+/** Lines count from 1. */
+export interface RpcPlan {
+  file: string;
+  steps: Pick<PlanStep, 'id' | 'label' | 'done' | 'after' | 'ranges'>[];
+  problems: PlanProblem[];
 }
 
 export interface RpcWorkbenchSnapshot {
@@ -276,6 +288,9 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     localTurns.set(key, entry);
     scheduleBroadcast();
   };
+
+  /** The last picture. Moving the cursor marks another step in it without running D2 again. */
+  let planPicture: { key: string; svg: string } | undefined;
 
   let profileResolutionError: string | undefined;
 
@@ -809,7 +824,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
     await Promise.allSettled(active.map((item) => item.promise));
   };
 
-  const handleMethod = async (method: string, rawParams: unknown): Promise<unknown> => {
+  const handleMethod = async (method: string, rawParams: unknown, planFile?: string): Promise<unknown> => {
     if (closed && method !== 'shutdown') {
       throw new Error('RPC server is shutting down.');
     }
@@ -952,6 +967,7 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           schemaVersion: 1,
           taskId: task.id,
           prompt,
+          ...(planFile ? { planFile } : {}),
           multi: useMulti,
           ...(explicitTitle !== undefined ? { named: true, userRenamed: true } : {}),
           candidates,
@@ -983,6 +999,46 @@ export async function runRpcCommand(args: ParsedCliArgs, configOpts: LoadCliConf
           ...(typeof params.title === 'string' ? { title: params.title } : {}),
           ...(typeof params.multi === 'boolean' ? { multi: params.multi } : {}),
         });
+      }
+      case 'readPlan': {
+        const plan = await loadPlan(args.cwd, str('file', 4_000));
+        return {
+          file: plan.file,
+          steps: plan.steps.map(({ id, label, done, after, ranges }) => ({
+            id,
+            label,
+            done,
+            after,
+            ranges: ranges.map(([first, last]): [number, number] => [first + 1, last + 1]),
+          })),
+          problems: plan.problems.map((problem) => ({ ...problem, line: problem.line + 1 })),
+        } satisfies RpcPlan;
+      }
+      case 'drawPlan': {
+        const pixels = (key: string) => {
+          const value = params[key];
+          if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 10_000) throw new Error(`Invalid parameter "${key}".`);
+          return value;
+        };
+        const size = { width: pixels('width'), height: pixels('height') };
+        const step = optStr('step', 4_000);
+        const dark = params.dark === true;
+        const env = io.env ?? process.env;
+        const plan = await loadPlan(args.cwd, str('file', 4_000));
+        const key = JSON.stringify([plan.file, dark, plan.text]);
+        if (planPicture?.key !== key) planPicture = { key, svg: await drawPlan(plan, { folder: args.cwd, env, dark }) };
+        const svg = step ? highlightStep(planPicture.svg, step) : planPicture.svg;
+        const png = await rasterize(svg, size, { folder: args.cwd, env });
+        // The first chunk of a PNG holds its size; the picture keeps its shape inside the size asked for.
+        return { png: png.toString('base64'), width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+      }
+      case 'startPlanStep': {
+        const task = planTask(await loadPlan(args.cwd, str('file', 4_000)), str('step', 4_000));
+        return handleMethod(
+          'createTask',
+          { prompt: task.prompt, title: task.title, ...(typeof params.multi === 'boolean' ? { multi: params.multi } : {}) },
+          task.planFile,
+        );
       }
       case 'listTodos': {
         const subpath = optStr('subpath', 4_000);

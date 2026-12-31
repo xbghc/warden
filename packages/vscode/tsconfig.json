@@ -2,5 +2,5 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "types": ["node", "vscode"], "lib": ["ES2022"], "noEmit": true },
   "include": ["src/**/*.ts"],
-  "exclude": ["src/webview/client.ts"]
+  "exclude": ["src/webview/client.ts", "src/webview/plan.ts"]
 }

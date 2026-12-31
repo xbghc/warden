@@ -16,6 +16,8 @@ assert(files[`extension/${manifest.main.replace(/^\.\//, '')}`]?.length, 'The VS
 assert(files['extension/LICENSE.txt']?.length, 'The VSIX must contain its license.');
 assert(files['extension/dist/webview.js']?.length, 'The VSIX must contain the workbench webview script.');
 assert(files['extension/dist/webview.css']?.length, 'The VSIX must contain the workbench webview styles.');
+assert(files['extension/dist/plan.js']?.length, 'The VSIX must contain the plan webview script.');
+assert(files['extension/dist/plan.css']?.length, 'The VSIX must contain the plan webview styles.');
 assert(files['extension/examples/acp-agents.jsonc']?.length, 'The VSIX must contain the custom ACP configuration example.');
 assert(!strFromU8(files['extension/dist/webview.js']).includes('process.env'), 'Webviews must run without Node globals.');
 assert(!Object.keys(files).some((name) => name.endsWith('.node')), 'The VSIX must run without native addons.');

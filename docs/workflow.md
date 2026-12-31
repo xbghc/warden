@@ -13,7 +13,7 @@ an autonomous coding agent: it runs no command and writes nothing on its own.
 
 | Party | Does | Does not |
 | --- | --- | --- |
-| User | Creates tasks, stops unwanted runs, reviews submissions, leaves inline diff comments to request changes, accepts or rejects results, runs tests and commits with their own tools | Hand over file writes or commands |
+| User | Creates tasks, writes plans, stops unwanted runs, reviews submissions, leaves inline diff comments to request changes, accepts or rejects results, runs tests and commits with their own tools | Hand over file writes or commands |
 | Agent | Reads the user's files, builds an edit list, calls `submit` to persist it and exits; revises pre-loaded edits in a fresh stateless turn when asked | Write files, run tests or commands, decide when edits apply |
 | Warden | Starts each proposal or revision turn, validates and persists each edit list and submission on disk, shows native diffs across front ends, applies an accepted submission directly from disk | Merge, resolve conflicts, run commands, use Git |
 
@@ -65,6 +65,82 @@ tasks may propose changes to the same file. Whichever is accepted second is matc
 as the first left it, and is not applied if its text is gone. Matching compares text, not meaning:
 an edit whose text is still there is applied even when an earlier acceptance changed what it means,
 so the user's review is the only check on that.
+
+## Plans
+
+Work that takes several tasks can be written down as a plan: an ordinary [D2](https://d2lang.com)
+file in the user's folder. The user writes all of it. Neither Warden nor an agent changes the file;
+an agent carrying out a step is refused an edit to it.
+
+```d2
+token: Extract the token check {class: done}
+refresh: Refresh automatically {
+  tooltip: Renew the token five minutes before it expires. Fall back to the login page.
+}
+migrate: Migrate the old endpoints
+test: Cover both paths
+
+token -> refresh -> test
+token -> migrate -> test
+```
+
+- **A shape with a box is a step.** Its label is the sentence in the box, and its `tooltip` holds
+  what is too long for the box and is given to the agent.
+- **Words without a box are a note.** A Markdown block, or a shape with `shape: text`, explains the
+  plan and cannot be started. See [Notes](#notes).
+- **An arrow is an order.** It tells the reader and the agent what comes first. It holds nothing
+  back: the user may start any step that is not done.
+- **The class `done` marks a finished step.** The user writes it when they consider the step
+  finished, as `class: done` in the shape, `token.class: done` on a line of its own, or in a list
+  with other classes, `class: [ui; done]`. On a container it marks every step inside.
+- **A container groups steps.** An arrow to or from a container counts for every step in it, and its
+  label and `tooltip` are given to the agent with each of its steps.
+
+Warden does one thing with a plan: it starts a task for the step the user picks. The task is titled
+with the step's label and is an ordinary task in every other way: it is listed, reviewed and decided
+on like any other, and may also be started twice. Its prompt carries the step and its `tooltip`, the
+groups around it, the notes that concern it, the steps that are done, and the other open steps with
+their place in the order, so that the agent leaves their work out. Warden keeps no link from the
+task back to the step, so the user can rename, reword and reorder steps at any time, and accepting a
+submission marks nothing.
+
+A done step is green in the picture and carries a `+` in lists. Any other look is the user's. Warden
+puts its green before the plan's text when it draws the picture, never in the file, so a
+`classes.done` in the plan overrides it.
+
+Warden reads shapes, labels, tooltips, arrows and the class `done`. Steps that come from an import,
+a glob or another board are not read, nor is a `done` set by a glob; the plan says so, as it does
+when arrows form a circle.
+
+The step list needs nothing installed. The picture is drawn by the user's own `d2`, and in Neovim
+converted by `rsvg-convert` or ImageMagick; without them everything but the picture works. See
+[VS Code](vscode.md#plans), [Neovim](nvim.md#plans-leaderwp--wardenplan) and the
+[CLI](../packages/cli/README.md#plans).
+
+### Notes
+
+```d2
+scope: |md
+  Change the login only. Leave the sign-up as it is.
+|
+expiry: |md
+  Read the expiry from the configuration.
+|
+expiry -> refresh
+```
+
+D2 draws text, Markdown, code, formulas and images without the box of a step, and Warden treats them
+as notes, unless they are given another shape such as `shape: rectangle`. The agent receives the
+words of a note, not the note as work:
+
+- a note with no arrow goes with every step;
+- a note with an arrow to or from a step goes with that step only, and at a container with every
+  step inside;
+- a note inside a container, with no arrow, goes with the steps of that container.
+
+Notes never change the order of the steps: in `a -> note -> b`, `b` still comes after `a`. An image
+without a label is not passed on. Comments that start with `#` are neither drawn nor put in the
+prompt, though an agent can open the plan like any other file in the folder.
 
 ## Boundaries
 

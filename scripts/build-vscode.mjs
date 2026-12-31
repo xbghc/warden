@@ -19,7 +19,7 @@ await build({
 });
 await build({
   config: false,
-  entry: { webview: 'packages/vscode/src/webview/client.ts' },
+  entry: { webview: 'packages/vscode/src/webview/client.ts', plan: 'packages/vscode/src/webview/plan.ts' },
   format: ['iife'],
   platform: 'browser',
   target: 'es2022',
@@ -31,4 +31,5 @@ await build({
   outExtension: () => ({ js: '.js' }),
 });
 await cp('packages/vscode/src/webview/styles.css', 'packages/vscode/dist/webview.css');
+await cp('packages/vscode/src/webview/plan.css', 'packages/vscode/dist/plan.css');
 await cp('LICENSE', 'packages/vscode/LICENSE');
