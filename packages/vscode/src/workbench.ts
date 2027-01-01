@@ -4,7 +4,6 @@ import { watch } from 'node:fs';
 import type { FSWatcher } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import Anthropic from '@anthropic-ai/sdk';
 import {
   DataDirectoryWatcher,
   PerformanceLog,
@@ -12,7 +11,6 @@ import {
   RunStore,
   TaskStore,
   WardenError,
-  acpDiagnosticSecrets,
   acpErrorDiagnostic,
   checkedOut,
   editsFilePath,
@@ -20,7 +18,8 @@ import {
   previewEditsSettled,
   previewSignature,
   readEditList,
-  resolveMultiRunLabels,
+  resolveApiTargetFromConfig,
+  resolveMultiRunCandidateSpecs,
   planTask,
 } from '@warden/engine';
 import type { EditPreview, MultiRunSlot, PerformanceSpan, PersistedTaskRun, PlanTask } from '@warden/engine';
@@ -32,9 +31,11 @@ import {
   AcpAgentSetup,
   UserConfigWatcher,
   openUserConfigInEditor,
-  readAcpProfiles,
+  readActiveModelProvider,
   readAgentChannel,
   readAnthropicModel,
+  readConfiguredDiagnosticSecrets,
+  readEffectiveUserConfig,
   readMultiRunAgents,
 } from './acp/setup.js';
 import { Documents } from './documents.js';
@@ -72,7 +73,11 @@ function normalizeFsPath(filePath: string): string {
  */
 export class Workbench {
   private readonly output = vscode.window.createOutputChannel('Warden', { log: true });
-  private readonly log = new DiagnosticLog((level, line) => this.output[level](line), { run: randomUUID() }, acpDiagnosticSecrets());
+  private readonly log = new DiagnosticLog(
+    (level, line) => this.output[level](line),
+    { run: randomUUID() },
+    () => readConfiguredDiagnosticSecrets(),
+  );
   private readonly performance: PerformanceLog;
   private activation?: PerformanceSpan;
   private readonly status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 20);
@@ -161,8 +166,7 @@ export class Workbench {
         return readiness.status === 'ready' ? readiness.profile?.id : undefined;
       },
       this.log.child({ component: 'acp.task' }),
-      // The zero-argument client reads the user's own Anthropic credentials from the environment.
-      () => new Anthropic(),
+      undefined,
       () => void this.refresh(),
     );
     this.conversations.onReviewLifecycle({
@@ -365,6 +369,7 @@ export class Workbench {
     }
     const multiRunCount = this.configuredMultiRunSlots().length;
     const multiRunEnabled = this.multiRunPreference && multiRunCount > 0;
+    const activeProvider = readActiveModelProvider();
     return {
       folder,
       branch: this.branch,
@@ -372,6 +377,8 @@ export class Workbench {
       tasks: this.tasks,
       channel: this.channel,
       model: this.model,
+      providerId: activeProvider.id,
+      providerLabel: activeProvider.name,
       agentConfiguration: this.conversations.configuration(),
       agentReadiness: this.agentSetup.readiness.snapshot(),
       ready: this.ready,
@@ -749,36 +756,22 @@ export class Workbench {
 
   private buildMultiRunSpecs(): TaskCandidateSpec[] | undefined {
     if (!this.multiRunPreference) return undefined;
-    const slots = readMultiRunAgents();
-    if (slots.length === 0) return undefined;
-    const profiles = slots.some((slot) => slot.agent !== 'anthropic') ? readAcpProfiles() : [];
-    const profileMap = new Map(profiles.map((profile) => [profile.id, profile]));
-    const labels = resolveMultiRunLabels(slots);
-    return slots.map((slot, index) => {
-      const runId = `run-${index + 1}`;
-      const label = labels[index]!;
-      if (slot.agent === 'anthropic') {
-        const model = slot.model ?? this.model;
-        return {
-          runId,
-          label,
-          agentLabel: `Anthropic · ${model}`,
-          ...(slot.prompt ? { promptNote: slot.prompt } : {}),
-          target: { kind: 'anthropic', model },
-        };
-      }
-      const profile = profileMap.get(slot.agent);
-      if (!profile) {
-        throw new Error(`Multi-Run entry #${index + 1} references unknown ACP profile "${slot.agent}". Configure it in warden.acpAgents.`);
-      }
-      return {
-        runId,
-        label,
-        agentLabel: profile.label,
-        ...(slot.prompt ? { promptNote: slot.prompt } : {}),
-        target: { kind: 'acp', profileId: profile.id },
-      };
-    });
+    const config = readEffectiveUserConfig();
+    if (config.multiRunAgents.length === 0) return undefined;
+    return resolveMultiRunCandidateSpecs(config).map((spec) => ({
+      runId: spec.runId,
+      label: spec.label,
+      agentLabel: spec.agentLabel,
+      ...(spec.promptNote ? { promptNote: spec.promptNote } : {}),
+      target:
+        spec.target.kind === 'acp'
+          ? { kind: 'acp', profileId: spec.target.profileId ?? '' }
+          : {
+              kind: 'anthropic',
+              model: spec.target.model,
+              ...(spec.target.providerId ? { providerId: spec.target.providerId } : {}),
+            },
+    }));
   }
 
   private async startTaskFromPrompt(rawPrompt: string): Promise<Task | undefined> {
@@ -792,12 +785,26 @@ export class Workbench {
     const store = this.requireStore();
     const specs = this.buildMultiRunSpecs();
     const title = step?.title ?? deriveTaskTitle(prompt);
-    const allAnthropic = specs?.length && specs.every((spec) => spec.target.kind === 'anthropic');
-    const agent = allAnthropic
-      ? { kind: 'anthropic' as const, model: (specs![0]!.target as { kind: 'anthropic'; model: string }).model }
-      : !specs && this.channel === 'anthropic'
-        ? { kind: 'anthropic' as const, model: this.model }
-        : { kind: 'acp' as const };
+    const config = readEffectiveUserConfig();
+    const allApi = specs?.length && specs.every((spec) => spec.target.kind === 'anthropic');
+    let agent: Task['agent'];
+    if (allApi) {
+      const first = specs![0]!.target as { kind: 'anthropic'; model: string; providerId?: string };
+      agent = {
+        kind: 'anthropic',
+        model: first.model,
+        ...(first.providerId ? { providerId: first.providerId, providerLabel: config.modelProviders[first.providerId]?.name } : {}),
+      };
+    } else if (!specs && this.channel === 'anthropic') {
+      const apiTarget = resolveApiTargetFromConfig(config);
+      agent = {
+        kind: 'anthropic',
+        model: apiTarget.model,
+        ...(apiTarget.provider.id !== 'anthropic' ? { providerId: apiTarget.provider.id, providerLabel: apiTarget.provider.name } : {}),
+      };
+    } else {
+      agent = { kind: 'acp' };
+    }
     const task = await store.create({
       title,
       agent,

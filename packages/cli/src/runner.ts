@@ -4,7 +4,7 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import Anthropic from '@anthropic-ai/sdk';
+import type Anthropic from '@anthropic-ai/sdk';
 import {
   AcpReadinessCheck,
   DataDirectoryWatcher,
@@ -26,14 +26,21 @@ import {
   rejectPersistedCandidate,
   resolveCandidateSelector,
   resolveInRoot,
-  resolveMultiRunLabels,
   stopPersistedTask,
 } from '@warden/engine';
 import type { CandidatePhase, EditPreview, PersistedCandidateState, PersistedTaskRun, ReviewCommentInput } from '@warden/engine';
 import { findTodos } from '@warden/shared';
 import type { Task, TodoComment } from '@warden/shared';
 import { formatUsage, parseCliArgs, type ParsedCliArgs } from './args.js';
-import { loadCliConfig, resolveAcpProfile, type CliConfig, type LoadCliConfigOptions } from './config.js';
+import {
+  loadCliConfig,
+  resolveAcpProfile,
+  resolveApiTargetFromConfig,
+  resolveModelProviderFromConfig,
+  resolveMultiRunCandidateSpecs,
+  type CliConfig,
+  type LoadCliConfigOptions,
+} from './config.js';
 import { formatSubmissionDiffs, formatSubmissionOverview, formatSubmissionReview } from './diff.js';
 import { padToWidth, textWidth } from './width.js';
 import { resolvePager, writeThroughPager } from './pager.js';
@@ -341,8 +348,10 @@ async function dispatchCandidateWorkers(
           tasks: stores.tasks,
           runs: stores.runs,
           resolveProfile: (profileId) => resolveAcpProfile(config, profileId),
+          resolveModelProvider: (providerId) => resolveModelProviderFromConfig(config, providerId),
+          env: io.env ?? process.env,
           allowedTools: () => config.allowedTools,
-          client: io.client ?? (() => new Anthropic()),
+          ...(io.client ? { client: io.client } : {}),
           signal: abort.signal,
         }).finally(() => {
           inProcessWorkers.delete(key);
@@ -374,8 +383,10 @@ async function dispatchCandidateWorkers(
           tasks: stores.tasks,
           runs: stores.runs,
           resolveProfile: (profileId) => resolveAcpProfile(config, profileId),
+          resolveModelProvider: (providerId) => resolveModelProviderFromConfig(config, providerId),
+          env: io.env ?? process.env,
           allowedTools: () => config.allowedTools,
-          client: io.client ?? (() => new Anthropic()),
+          ...(io.client ? { client: io.client } : {}),
           signal: ctrl.signal,
           onMcpUnconnected: (_binding, label) => {
             io.stderr.write(`Warning: agent "${label}" has not connected to Warden's MCP edit tools, so it may be unable to propose edits.\n`);
@@ -421,8 +432,10 @@ async function runWorkerCommand(
       tasks: stores.tasks,
       runs: stores.runs,
       resolveProfile: (profileId) => resolveAcpProfile(config, profileId),
+      resolveModelProvider: (providerId) => resolveModelProviderFromConfig(config, providerId),
+      env: io.env ?? process.env,
       allowedTools: () => config.allowedTools,
-      client: io.client ?? (() => new Anthropic()),
+      ...(io.client ? { client: io.client } : {}),
       signal: abort.signal,
     });
     return outcome.outcome === 'review' ? 0 : 1;
@@ -438,13 +451,31 @@ async function runCheckCommand(args: ParsedCliArgs, configOpts: LoadCliConfigOpt
   const channel = args.channel ?? config.channel;
 
   if (channel === 'anthropic') {
-    const model = args.model ?? config.anthropicModel;
-    const hasApiKey = Boolean((io.env ?? process.env).ANTHROPIC_API_KEY?.trim());
+    const { provider, model } = resolveApiTargetFromConfig(config, { providerId: args.providerId, model: args.model });
+    const env = io.env ?? process.env;
+    const hasApiKey = Boolean(provider.apiKey?.trim() || (provider.envKey && env[provider.envKey]?.trim()));
     if (args.json) {
-      io.stdout.write(`${JSON.stringify({ status: 'ready', channel: 'anthropic', model, source: config.source, hasApiKey }, null, 2)}\n`);
-    } else {
       io.stdout.write(
-        `Channel: anthropic\nModel: ${model}\nConfig: ${config.source}\nANTHROPIC_API_KEY: ${hasApiKey ? 'set' : 'not set (using SDK login if configured)'}\n`,
+        `${JSON.stringify(
+          {
+            status: 'ready',
+            channel: 'anthropic',
+            provider: provider.id,
+            providerName: provider.name,
+            wireApi: provider.wireApi,
+            ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+            model,
+            source: config.source,
+            hasApiKey,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } else {
+      const credDesc = provider.apiKey ? 'configured via apiKey' : provider.envKey ? `${provider.envKey} (${hasApiKey ? 'set' : 'not set'})` : 'none';
+      io.stdout.write(
+        `Channel: api (${provider.name} · ${provider.wireApi})\nModel: ${model}\n${provider.baseUrl ? `Base URL: ${provider.baseUrl}\n` : ''}Config: ${config.source}\nCredentials: ${credDesc}\n`,
       );
     }
     return 0;
@@ -510,7 +541,11 @@ async function runListCommand(args: ParsedCliArgs, io: CliIo): Promise<number> {
     const run = runsById.get(task.id);
     const { label } = summarizeRunPhase(task, run);
     const branchLabel = task.branch ? `[${task.branch}]` : '[no-branch]';
-    const agentLabel = run?.multi ? `${run.candidates.length}x multi` : task.agent.kind === 'anthropic' ? `anthropic:${task.agent.model}` : 'acp';
+    const agentLabel = run?.multi
+      ? `${run.candidates.length}x multi`
+      : task.agent.kind === 'anthropic'
+        ? `${task.agent.providerId ?? 'anthropic'}:${task.agent.model}`
+        : 'acp';
     io.stdout.write(`${shortId}  ${label.padEnd(13)}  ${branchLabel}  (${agentLabel})  ${task.title}\n`);
   }
   return 0;
@@ -574,7 +609,7 @@ async function runDiffCommand(args: ParsedCliArgs, taskIdQuery: string | undefin
               {
                 runId: 'run-1',
                 label: '#1',
-                agentLabel: task.agent.kind === 'anthropic' ? `Anthropic · ${task.agent.model}` : 'ACP',
+                agentLabel: task.agent.kind === 'anthropic' ? `${task.agent.providerLabel ?? 'Anthropic'} · ${task.agent.model}` : 'ACP',
                 phase: 'idle',
                 queuedComments: 0,
                 failures: preview.failures,
@@ -868,6 +903,8 @@ async function runCommentCommand(
     validateRevisionTarget: (cand) => {
       if (cand.target.kind === 'acp') {
         resolveAcpProfile(config, cand.target.profileId ?? args.profileId);
+      } else {
+        resolveModelProviderFromConfig(config, cand.target.providerId ?? 'anthropic');
       }
     },
     tasks: stores.tasks,
@@ -1148,57 +1185,55 @@ async function startStatelessTask(
 
   if (args.multi) {
     if (config.multiRunAgents.length === 0) {
-      const hint = config.source === 'defaults' ? '~/.config/warden/config.json (or warden.multiRunAgents in VS Code User settings)' : config.source;
+      const hint = config.source === 'defaults' ? '~/.config/warden/config.jsonc' : config.source;
       throw new Error(`No Multi-Run agents are configured. Add a "multiRunAgents" array to ${hint}.`);
     }
-    const labels = resolveMultiRunLabels(config.multiRunAgents);
-    candidates = config.multiRunAgents.map((slot, index) => {
-      const runId = `run-${index + 1}`;
-      const label = labels[index]!;
+    const specs = resolveMultiRunCandidateSpecs(config, { model: args.model });
+    candidates = specs.map((spec) => {
       const token = randomUUID();
-      if (slot.agent === 'anthropic') {
-        const model = slot.model ?? args.model ?? config.anthropicModel;
-        return {
-          runId,
-          label,
-          agentLabel: `Anthropic · ${model}`,
-          ...(slot.prompt ? { promptNote: slot.prompt } : {}),
-          target: { kind: 'anthropic', model },
-          phase: 'running',
-          updatedAt: nowIso,
-          worker: { pid: process.pid, startedAt: nowIso, token, ...(spawning ? { spawning: true } : {}) },
-          queuedComments: [],
-        };
-      }
-      const profile = resolveAcpProfile(config, slot.agent);
       return {
-        runId,
-        label,
-        agentLabel: profile.label,
-        ...(slot.prompt ? { promptNote: slot.prompt } : {}),
-        target: { kind: 'acp', profileId: profile.id },
+        runId: spec.runId,
+        label: spec.label,
+        agentLabel: spec.agentLabel,
+        ...(spec.promptNote ? { promptNote: spec.promptNote } : {}),
+        target: spec.target,
         phase: 'running',
         updatedAt: nowIso,
         worker: { pid: process.pid, startedAt: nowIso, token, ...(spawning ? { spawning: true } : {}) },
         queuedComments: [],
       };
     });
-    const allAnthropic = candidates.every((cand) => cand.target.kind === 'anthropic');
-    taskAgent = allAnthropic ? { kind: 'anthropic', model: (candidates[0]!.target as { kind: 'anthropic'; model: string }).model } : { kind: 'acp' };
+    const allApi = candidates.every((cand) => cand.target.kind === 'anthropic');
+    const firstApi = allApi ? (candidates[0]!.target as Extract<PersistedCandidateState['target'], { kind: 'anthropic' }>) : undefined;
+    taskAgent = firstApi
+      ? {
+          kind: 'anthropic',
+          model: firstApi.model,
+          ...(firstApi.providerId ? { providerId: firstApi.providerId, providerLabel: config.modelProviders[firstApi.providerId]?.name } : {}),
+        }
+      : { kind: 'acp' };
     displayAgent = `${candidates.length}× Multi-Run`;
   } else {
     const channel = args.channel ?? config.channel;
-    const model = args.model ?? config.anthropicModel;
     const token = randomUUID();
     if (channel === 'anthropic') {
-      taskAgent = { kind: 'anthropic', model };
-      displayAgent = `anthropic:${model}`;
+      const apiTarget = resolveApiTargetFromConfig(config, { providerId: args.providerId, model: args.model });
+      taskAgent = {
+        kind: 'anthropic',
+        model: apiTarget.model,
+        ...(apiTarget.provider.id !== 'anthropic' ? { providerId: apiTarget.provider.id, providerLabel: apiTarget.provider.name } : {}),
+      };
+      displayAgent = `${apiTarget.provider.id}:${apiTarget.model}`;
       candidates = [
         {
           runId: 'run-1',
           label: '#1',
-          agentLabel: `Anthropic · ${model}`,
-          target: { kind: 'anthropic', model },
+          agentLabel: apiTarget.agentLabel,
+          target: {
+            kind: 'anthropic',
+            model: apiTarget.model,
+            ...(apiTarget.provider.id !== 'anthropic' ? { providerId: apiTarget.provider.id } : {}),
+          },
           phase: 'running',
           updatedAt: nowIso,
           worker: { pid: process.pid, startedAt: nowIso, token, ...(spawning ? { spawning: true } : {}) },
@@ -1287,6 +1322,7 @@ async function startStatelessTask(
             candidates: allOutcomes.map((entry) => ({
               runId: entry.cand.runId,
               label: entry.cand.label,
+              agentLabel: entry.cand.agentLabel,
               phase: entry.outcome.outcome,
               ...(entry.outcome.outcome === 'review'
                 ? {

@@ -1,15 +1,20 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { AcpBinding, AcpStatus, DiagnosticLog } from '@warden/shared';
+import type { ModelProviderConfig } from '../acp/contracts.js';
 import { EditAgent } from './agent.js';
+import { ProviderApiError } from './openai-transport.js';
 import type { EditSession } from './session.js';
 
 export interface ApiSessionOptions {
   binding: AcpBinding;
   model: string;
+  provider?: ModelProviderConfig;
+  env?: NodeJS.ProcessEnv;
+  fetch?: typeof fetch;
   edits: EditSession;
   instructions?: string;
-  /** Created on first use, so a missing credential is reported on the task that needs it. */
-  client(): Anthropic;
+  /** Optional custom Anthropic client factory (used when `provider` is omitted or in tests). */
+  client?(): Anthropic;
   validate(): Promise<void>;
   changed(): void;
   fileActivity?(relativePath: string): void;
@@ -18,7 +23,7 @@ export interface ApiSessionOptions {
 
 const MAX_REPLY = 256_000;
 
-/** A task's one-turn run over the Anthropic Messages API. There is no agent process and no permission request. */
+/** A task's one-turn run over a configured model provider API. There is no agent process and no permission request. */
 export class ApiSession {
   private status: AcpStatus = 'disconnected';
   private error?: string;
@@ -55,8 +60,15 @@ export class ApiSession {
   async connect(): Promise<void> {
     if (this.disposed) throw new Error('This task session is closed.');
     if (this.turn) return;
+    const provider = this.options.provider;
+    const useCustomClient = Boolean(
+      this.options.client && (!provider || (provider.wireApi === 'anthropic' && !provider.apiKey && !provider.baseUrl && !provider.headers)),
+    );
     this.agent ??= new EditAgent({
-      client: this.options.client(),
+      ...(useCustomClient ? { client: this.options.client!() } : {}),
+      ...(provider ? { provider } : {}),
+      ...(this.options.env ? { env: this.options.env } : {}),
+      ...(this.options.fetch ? { fetch: this.options.fetch } : {}),
       model: this.options.model,
       root: this.options.binding.folder,
       session: this.options.edits,
@@ -103,10 +115,22 @@ export class ApiSession {
   }
 
   private describe(error: unknown): string {
-    if (error instanceof Anthropic.AuthenticationError)
-      return 'The Anthropic API rejected the credentials. Set ANTHROPIC_API_KEY or run `ant auth login`, then reload.';
-    if (error instanceof Anthropic.RateLimitError) return 'The Anthropic API rate limit was reached. Try again shortly.';
-    if (error instanceof Anthropic.APIError) return `The Anthropic API returned an error (${error.status ?? 'no status'}): ${error.message}`;
+    const providerName = this.options.provider?.name ?? 'The Anthropic API';
+    const providerId = this.options.provider?.id ?? 'anthropic';
+    const envKey = this.options.provider?.envKey ?? 'ANTHROPIC_API_KEY';
+    if (error instanceof ProviderApiError) {
+      if (error.status === 401 || error.status === 403) {
+        return `${error.providerName} rejected the credentials (${error.status}). Check ${error.envKey ? `${error.envKey} or ` : ''}"apiKey" for modelProviders.${error.providerId} in config.jsonc.`;
+      }
+      if (error.status === 429) return `${error.providerName} rate limit was reached. Try again shortly.`;
+      if (error.status !== undefined) return `${error.providerName} returned an error (${error.status}): ${error.message}`;
+      return error.message;
+    }
+    if (error instanceof Anthropic.AuthenticationError) {
+      return `${providerName} rejected the credentials. Set ${envKey} or configure "apiKey" on modelProviders.${providerId} in config.jsonc.`;
+    }
+    if (error instanceof Anthropic.RateLimitError) return `${providerName} rate limit was reached. Try again shortly.`;
+    if (error instanceof Anthropic.APIError) return `${providerName} returned an error (${error.status ?? 'no status'}): ${error.message}`;
     return error instanceof Error ? error.message : String(error);
   }
 

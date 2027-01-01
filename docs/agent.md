@@ -7,17 +7,17 @@ enforces as much of it as it can.
 
 ## Channels
 
-| | `acp` | `anthropic` |
+| | `acp` | `api` (`modelProviders`) |
 | --- | --- | --- |
-| Model reached through | An ACP agent process configured in `acpAgents` | The Anthropic Messages API, called by Warden |
-| Model and session options | `model`, `mode`, `thoughtLevel` and `configOptions` in the `acpAgents` profile | `anthropicModel` |
+| Model reached through | An ACP agent process configured in `acpAgents` | A named provider in `modelProviders` (`anthropic`, `openai-chat` or `openai-responses` wire API), called directly by Warden |
+| Model and session options | `model`, `mode`, `thoughtLevel` and `configOptions` in the `acpAgents` profile | `modelProvider`, `model` and per-provider `baseUrl`, `headers` and `model` |
 | Tools the model has | The agent's own, plus Warden's MCP tools (`add_edit`, `add_file`, `remove_edit`, `submit`, `set_title`) | Eight supplied by Warden: read, list, search and the five task/edit tools |
 | Can the model write or run commands | Only if the agent does so without asking; requests are declined | No such tool exists |
 | Permission prompts | None: configured tools are approved once and all others declined | None |
 | How long `submit` waits | Returns immediately after saving the submission to disk | Returns immediately after saving the submission to disk |
-| Credentials | The agent's own | The SDK's default lookup in the extension host environment |
+| Credentials | The agent's own | Per-provider `envKey` (environment variable name) or `apiKey` (redacted from logs) |
 
-Choose the channel in `"agent"` inside `~/.config/warden/config.jsonc` (or `warden.agent` in User settings). A task keeps the channel it was created with.
+Choose the channel in `"agent"` (`"acp"` or `"api"`, or a provider ID from `"modelProviders"`) inside `~/.config/warden/config.jsonc`. Built-in `"anthropic"` (`wireApi: "anthropic"`, `envKey: "ANTHROPIC_API_KEY"`) and `"openai"` (`wireApi: "openai-responses"`, `baseUrl: "https://api.openai.com/v1"`, `envKey: "OPENAI_API_KEY"`) are available out of the box and can be overridden in `"modelProviders"` alongside custom gateways or local servers. A task keeps the channel, provider and model it was created with.
 
 ## Configuring an ACP agent
 

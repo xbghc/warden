@@ -48,7 +48,11 @@ function parse(value: unknown): WardenState {
         typeof task.createdAt === 'string' &&
         (task.status === 'open' || task.status === 'applied') &&
         (task.branch === null || (typeof task.branch === 'string' && !!task.branch)) &&
-        (task.agent?.kind === 'acp' || (task.agent?.kind === 'anthropic' && typeof task.agent.model === 'string')),
+        (task.agent?.kind === 'acp' ||
+          (task.agent?.kind === 'anthropic' &&
+            typeof task.agent.model === 'string' &&
+            (task.agent.providerId === undefined || typeof task.agent.providerId === 'string') &&
+            (task.agent.providerLabel === undefined || typeof task.agent.providerLabel === 'string'))),
     );
   if (!valid) throw new WardenError(409, 'The saved task list is invalid. Inspect it before changing tasks.', 'state_invalid');
   return state;

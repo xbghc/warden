@@ -282,21 +282,75 @@
           "type": "string",
           "enum": [
             "acp",
+            "api",
             "anthropic"
           ],
           "enumItemLabels": [
             "ACP agent",
-            "Anthropic API"
+            "Model provider API",
+            "Anthropic API (alias)"
           ],
           "default": "acp",
           "scope": "machine",
-          "markdownDescription": "How new tasks reach their model. `acp` starts the configured ACP agent and offers it Warden's edit tools over MCP. `anthropic` calls the Anthropic Messages API directly with your own credentials; Warden then supplies the only tools the model has. A task keeps the channel it was created with."
+          "markdownDescription": "How new tasks reach their model. `acp` starts the configured ACP agent and offers it Warden's edit tools over MCP. `api` calls the selected `modelProvider` directly (`anthropic`, `openai` or a custom entry in `modelProviders`); Warden then supplies the only tools the model has. Configure in `~/.config/warden/config.jsonc` (**Warden: Open Config**) or User settings."
+        },
+        "warden.modelProvider": {
+          "type": "string",
+          "default": "anthropic",
+          "scope": "machine",
+          "markdownDescription": "Default API provider key from `modelProviders` (`\"anthropic\"` and `\"openai\"` exist out of the box) when `agent` is `\"api\"`."
+        },
+        "warden.model": {
+          "type": "string",
+          "scope": "machine",
+          "markdownDescription": "Default model ID for tasks created on an API `modelProvider`."
         },
         "warden.anthropicModel": {
           "type": "string",
           "default": "claude-haiku-5-5",
           "scope": "machine",
-          "markdownDescription": "Model ID for tasks created on the `anthropic` channel."
+          "markdownDescription": "Legacy alias for `model` on the `anthropic` provider."
+        },
+        "warden.modelProviders": {
+          "type": "object",
+          "default": {},
+          "scope": "machine",
+          "markdownDescription": "Named API model providers (`wireApi`: `\"anthropic\"`, `\"openai-chat\"` or `\"openai-responses\"`), with `baseUrl`, `envKey` or `apiKey`, optional `headers` and default `model`.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "wireApi": {
+                "type": "string",
+                "enum": [
+                  "anthropic",
+                  "openai-chat",
+                  "openai-responses"
+                ]
+              },
+              "baseUrl": {
+                "type": "string"
+              },
+              "envKey": {
+                "type": "string"
+              },
+              "apiKey": {
+                "type": "string"
+              },
+              "headers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "model": {
+                "type": "string"
+              }
+            }
+          }
         },
         "warden.acpAllowedTools": {
           "type": "array",
@@ -317,14 +371,15 @@
           "markdownDescription": "Candidate agent slots launched in parallel when Multi-Run is enabled in the Workbench composer. Each slot chooses an ACP profile name from `warden.acpAgents` (or `\"anthropic\"`) and an optional per-slot `prompt` and `label`. Repeat an agent with different prompts or mix multiple agents. Configure only in User or Remote User settings.",
           "items": {
             "type": "object",
-            "required": [
-              "agent"
-            ],
             "additionalProperties": false,
             "properties": {
               "agent": {
                 "type": "string",
-                "description": "Named profile key in `warden.acpAgents`, or `\"anthropic\"`."
+                "description": "Named ACP profile key in `acpAgents` (or `\"anthropic\"`)."
+              },
+              "provider": {
+                "type": "string",
+                "description": "Named API provider key in `modelProviders` (e.g. `\"anthropic\"`, `\"openai\"`, `\"deepseek\"`)."
               },
               "label": {
                 "type": "string",
@@ -336,7 +391,7 @@
               },
               "model": {
                 "type": "string",
-                "description": "Optional Anthropic model override when `agent` is `\"anthropic\"`."
+                "description": "Optional model ID when targeting an API `provider`."
               }
             }
           },

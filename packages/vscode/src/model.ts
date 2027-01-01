@@ -19,6 +19,8 @@ export interface WorkbenchState {
   tasks: Task[];
   channel: AgentChannel;
   model: string;
+  providerId?: string;
+  providerLabel?: string;
   agentConfiguration: AgentConfiguration;
   agentReadiness: AgentReadiness;
   ready: boolean;

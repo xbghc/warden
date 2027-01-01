@@ -57,9 +57,11 @@ remains supported as a fallback):
   by default) and declines write and command requests without interactive prompts. It cannot stop
   an agent that writes without asking, so use the agent's read-only or ask-first mode. See
   [Configuring an ACP agent](docs/agent.md#configuring-an-acp-agent).
-- `anthropic`: set `"agent": "anthropic"` to call the Anthropic Messages API with your own
-  credentials. The model has only Warden's read tools and edit tools, so it cannot write.
-  `"anthropicModel"` chooses the model.
+- `api`: set `"agent": "api"` (with `"modelProvider"` and `"model"`) to call a configured API
+  provider directly (`"anthropic"` and `"openai"` exist out of the box, and `"modelProviders"` defines
+  any number of custom Anthropic Messages, OpenAI Chat Completions or OpenAI Responses endpoints
+  with `"envKey"` or `"apiKey"`). The model has only Warden's read tools and edit tools, so it
+  cannot write, and `multiRunAgents` can mix multiple providers, models and ACP agents in parallel.
 
 To build a local VSIX:
 

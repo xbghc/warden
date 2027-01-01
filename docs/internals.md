@@ -137,9 +137,11 @@ resolve against the home directory. If delta does not end with success, Warden p
 itself. Nothing is launched when the output is piped, colors are off or `--json` is passed, and
 neither `warden rpc` nor the VS Code extension launches it.
 
-**Credentials.** The `anthropic` channel uses the Anthropic SDK's default credential lookup in the
-extension host environment. Warden stores no key. ACP profile environment values are kept out of
-diagnostic logs.
+**Credentials.** Each entry in `modelProviders` resolves credentials from its configured `"apiKey"`
+first and then from the environment variable named by `"envKey"` (falling back to the Anthropic
+SDK's default lookup on the built-in `anthropic` provider, and allowing unauthenticated loopback
+endpoints such as local Ollama or vLLM when neither is set). Any `"apiKey"`, `"headers"` and ACP
+profile `"env"` values are automatically redacted from diagnostic logs.
 
 **Content sent to a model.** Task descriptions, `TODO` comments and file content the agent reads
 leave the machine through the chosen channel. Warden does not scan files for secrets.

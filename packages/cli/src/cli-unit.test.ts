@@ -6,12 +6,23 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseCliArgs } from './args.js';
 import { loadCliConfig, parseJsonc, resolveAcpProfile } from './config.js';
 import { countChangedLines, formatSubmissionDiffs, formatSubmissionOverview, formatSubmissionReview, formatUnifiedDiff } from './diff.js';
+import { DiagnosticLog } from '@warden/shared';
 import {
+  BUILTIN_MODEL_PROVIDERS,
+  ProviderApiError,
+  acpDiagnosticSecrets,
   ensureUserConfigFile,
   findExecutable,
   formatUserConfigTemplate,
   loadWardenUserConfigSync,
+  normalizeAnthropicBaseUrl,
+  normalizeUserConfigObject,
+  parseModelProviders,
+  resolveApiTargetFromConfig,
   resolveEditableUserConfigPathSync,
+  resolveMultiRunCandidateSpecs,
+  resolveProviderApiKey,
+  resolveWireEndpointUrl,
   trustedSearchPath,
 } from '@warden/engine';
 import { resolvePager, writeThroughPager } from './pager.js';
@@ -143,7 +154,9 @@ describe('CLI JSONC configuration parser', () => {
     const defaultParsed = parseJsonc(formatUserConfigTemplate()) as Record<string, unknown>;
     expect(defaultParsed).toEqual({
       agent: 'acp',
-      anthropicModel: 'claude-haiku-5-5',
+      modelProvider: 'anthropic',
+      model: 'claude-haiku-5-5',
+      modelProviders: {},
       acpAgents: {},
       acpAllowedTools: ['*'],
       multiRunAgents: [],
@@ -170,6 +183,131 @@ describe('CLI JSONC configuration parser', () => {
     const second = await ensureUserConfigFile(opts, { agent: 'acp' });
     expect(second).toEqual({ path: created.path, created: false });
     expect(loadWardenUserConfigSync(opts)?.channel).toBe('anthropic');
+  });
+
+  it('parses Codex-style modelProviders, isolates per-provider models in Multi-Run, resolves wire URLs and redacts secrets', () => {
+    const defaults = parseModelProviders(undefined);
+    expect(Object.keys(defaults)).toEqual(['anthropic', 'openai']);
+    expect(defaults.anthropic).toMatchObject(BUILTIN_MODEL_PROVIDERS.anthropic!);
+    expect(defaults.openai).toMatchObject(BUILTIN_MODEL_PROVIDERS.openai!);
+
+    const cfg = normalizeUserConfigObject(
+      {
+        agent: 'deepseek',
+        model: 'deepseek-reasoner',
+        modelProviders: {
+          openai: { model: 'gpt-5.4-mini' },
+          deepseek: {
+            name: 'DeepSeek',
+            wireApi: 'openai-chat',
+            baseUrl: 'https://api.deepseek.com/v1/',
+            envKey: 'DEEPSEEK_API_KEY',
+            apiKey: 'sk-direct-secret-value',
+            headers: { 'X-Gateway-Token': 'gw-secret-header' },
+            model: 'deepseek-chat',
+          },
+          ollama: {
+            name: 'Local Ollama',
+            wireApi: 'openai-chat',
+            baseUrl: 'http://127.0.0.1:11434/v1',
+            model: 'qwen2.5-coder',
+          },
+        },
+        acpAgents: {
+          codex: { command: '/usr/local/bin/codex', args: ['--acp'], label: 'Codex CLI' },
+        },
+        multiRunAgents: [
+          { provider: 'deepseek', label: 'DeepSeek' },
+          { provider: 'openai', label: 'OpenAI' },
+          { provider: 'ollama', model: 'llama3.3' },
+          { agent: 'codex', label: 'Codex ACP' },
+        ],
+      },
+      'config.jsonc',
+      'warden',
+    );
+
+    // Setting "agent" directly to a provider ID selects the API channel and that active provider.
+    expect(cfg.channel).toBe('anthropic');
+    expect(cfg.modelProvider).toBe('deepseek');
+    expect(cfg.anthropicModel).toBe('deepseek-reasoner');
+
+    // Top-level model applies to the active provider (deepseek), while sibling providers keep their own model defaults.
+    expect(resolveApiTargetFromConfig(cfg)).toMatchObject({
+      provider: { id: 'deepseek', wireApi: 'openai-chat' },
+      model: 'deepseek-reasoner',
+      agentLabel: 'DeepSeek · deepseek-reasoner',
+    });
+    expect(resolveApiTargetFromConfig(cfg, { providerId: 'openai' })).toMatchObject({
+      provider: { id: 'openai', wireApi: 'openai-responses' },
+      model: 'gpt-5.4-mini',
+      agentLabel: 'OpenAI · gpt-5.4-mini',
+    });
+
+    const specs = resolveMultiRunCandidateSpecs(cfg);
+    expect(specs.map((s) => [s.label, s.agentLabel, s.target])).toEqual([
+      ['DeepSeek', 'DeepSeek · deepseek-reasoner', { kind: 'anthropic', providerId: 'deepseek', model: 'deepseek-reasoner' }],
+      ['OpenAI', 'OpenAI · gpt-5.4-mini', { kind: 'anthropic', providerId: 'openai', model: 'gpt-5.4-mini' }],
+      ['llama3.3', 'Local Ollama · llama3.3', { kind: 'anthropic', providerId: 'ollama', model: 'llama3.3' }],
+      ['Codex ACP', 'Codex CLI', { kind: 'acp', profileId: 'codex' }],
+    ]);
+
+    // Wire URL normalization and API key precedence.
+    expect(normalizeAnthropicBaseUrl('https://proxy.example.com/v1/')).toBe('https://proxy.example.com');
+    expect(normalizeAnthropicBaseUrl('https://proxy.example.com/anthropic')).toBe('https://proxy.example.com/anthropic');
+    expect(resolveWireEndpointUrl('https://api.deepseek.com/v1/', 'openai-chat')).toBe('https://api.deepseek.com/v1/chat/completions');
+    expect(resolveWireEndpointUrl('https://api.deepseek.com/v1/chat/completions', 'openai-chat')).toBe('https://api.deepseek.com/v1/chat/completions');
+    expect(resolveWireEndpointUrl('https://api.openai.com', 'openai-responses')).toBe('https://api.openai.com/v1/responses');
+
+    expect(resolveProviderApiKey(cfg.modelProviders.deepseek!, { DEEPSEEK_API_KEY: 'sk-from-env' })).toBe('sk-direct-secret-value');
+    const envOnlyDeepseek = { ...cfg.modelProviders.deepseek!, apiKey: undefined };
+    expect(resolveProviderApiKey(envOnlyDeepseek, { DEEPSEEK_API_KEY: 'sk-from-env' })).toBe('sk-from-env');
+    expect(() => resolveProviderApiKey(envOnlyDeepseek, {})).toThrow(ProviderApiError);
+    // Unauthenticated loopback servers (Ollama / vLLM) work without apiKey or envKey.
+    expect(resolveProviderApiKey(cfg.modelProviders.ollama!, {})).toBeUndefined();
+
+    // Secret redaction covers direct apiKey and custom headers, including dynamic secret callbacks.
+    const lines: string[] = [];
+    let currentSecrets: readonly string[] = [];
+    const log = new DiagnosticLog(
+      (_level, line) => lines.push(line),
+      {},
+      () => currentSecrets,
+    );
+    const child = log.child({ component: 'test' });
+    currentSecrets = acpDiagnosticSecrets(undefined, cfg.modelProviders);
+    child.write('info', 'request.failed', { detail: 'Auth header sk-direct-secret-value and gw-secret-header rejected' });
+    expect(lines[0]).not.toContain('sk-direct-secret-value');
+    expect(lines[0]).not.toContain('gw-secret-header');
+    expect(lines[0]).toContain('[Redacted]');
+
+    // Validation errors on malformed provider definitions and Multi-Run slots.
+    expect(() => parseModelProviders({ bad: { wireApi: 'openai-chat' } })).toThrow(/baseUrl is required/);
+    expect(() => parseModelProviders({ bad: { wireApi: 'grpc', baseUrl: 'https://example.com' } })).toThrow(/wireApi must be/);
+    expect(() => parseModelProviders({ bad: { wireApi: 'openai-chat', baseUrl: 'ftp://example.com' } })).toThrow(/http:\/\/ or https:\/\//);
+    expect(() => parseModelProviders({ bad: { wireApi: 'openai-chat', baseUrl: 'https://example.com', envKey: '123-BAD' } })).toThrow(
+      /valid environment variable/,
+    );
+    expect(() =>
+      normalizeUserConfigObject(
+        {
+          agent: 'api',
+          modelProviders: { nomodel: { wireApi: 'openai-chat', baseUrl: 'https://example.com/v1' } },
+          multiRunAgents: [{ provider: 'nomodel' }],
+        },
+        'config.jsonc',
+        'warden',
+      ),
+    ).toThrow(/without a model/);
+    expect(() => normalizeUserConfigObject({ multiRunAgents: [{ agent: 'a', provider: 'openai' }] }, 'config.jsonc', 'warden')).toThrow(/not both/);
+
+    // VS Code User settings treat cleared empty string model fields as unset so provider defaults apply cleanly.
+    const vscodeDefaults = normalizeUserConfigObject({ 'warden.model': '' }, 'VS Code User settings', 'vscode');
+    expect(vscodeDefaults.channel).toBe('acp');
+    expect(vscodeDefaults.profiles).toEqual([]);
+    const vscodeOpenAi = normalizeUserConfigObject({ 'warden.agent': 'openai', 'warden.model': '' }, 'VS Code User settings', 'vscode');
+    expect(vscodeOpenAi.modelProvider).toBe('openai');
+    expect(vscodeOpenAi.anthropicModel).toBe(BUILTIN_MODEL_PROVIDERS.openai!.model);
   });
 });
 
@@ -247,6 +385,18 @@ describe('CLI argument parser', () => {
     expect(parseCliArgs(['rpc'], cwd, false).command).toEqual({
       kind: 'rpc',
     });
+    expect(parseCliArgs(['run', '--channel', 'api', '-P', 'deepseek', '-m', 'deepseek-chat', 'Fix bug'], cwd, false)).toMatchObject({
+      channel: 'anthropic',
+      providerId: 'deepseek',
+      model: 'deepseek-chat',
+      command: { kind: 'run', prompt: 'Fix bug' },
+    });
+    expect(parseCliArgs(['check', '--provider=openai'], cwd, false)).toMatchObject({
+      channel: 'anthropic',
+      providerId: 'openai',
+      command: { kind: 'check' },
+    });
+    expect(() => parseCliArgs(['--channel', 'acp', '--provider', 'openai', 'Fix bug'], cwd, false)).toThrow(/cannot be combined with --channel acp/);
     expect(() => parseCliArgs(['--clear'], cwd, false)).toThrow(/Unknown option/);
     expect(() => parseCliArgs(['--step', '1'], cwd, false)).toThrow(/Unknown option/);
     expect(() => parseCliArgs(['--step=1'], cwd, false)).toThrow(/Unknown option/);

@@ -46,12 +46,21 @@ export type { EditPreview, EditPreviewFile } from './edits/preview.js';
 export { ReviewFileWatcher, previewEditsSettled, previewSignature } from './edits/watcher.js';
 export { extractCommentSnippet, formatReviewComments } from './edits/review-comments-format.js';
 export type { ReviewCommentInput } from './edits/review-comments-format.js';
-export { AGENT_TOOLS, EditAgent } from './edits/agent.js';
+export { AGENT_TOOLS, AGENT_TOOL_SPECS, EditAgent } from './edits/agent.js';
 export type { EditAgentOptions, EditAgentOutcome } from './edits/agent.js';
+export {
+  ProviderApiError,
+  createOpenAiChatExchange,
+  createOpenAiResponsesExchange,
+  normalizeAnthropicBaseUrl,
+  resolveProviderApiKey,
+  resolveWireEndpointUrl,
+} from './edits/openai-transport.js';
+export type { AgentToolSpec, ParsedToolCall, WireTurnExchange } from './edits/openai-transport.js';
 export { ApiSession } from './edits/api-session.js';
 export type { ApiSessionOptions } from './edits/api-session.js';
 export { MAX_ACP_MESSAGE_BYTES } from './acp/contracts.js';
-export type { AcpProfile, AcpSessionOptions, AgentProcessInfo, MultiRunSlot } from './acp/contracts.js';
+export type { AcpProfile, AcpSessionOptions, AgentProcessInfo, ModelProviderConfig, ModelWireApi, MultiRunSlot } from './acp/contracts.js';
 export {
   configCandidates,
   defaultUserConfig,
@@ -62,12 +71,32 @@ export {
   normalizeUserConfigObject,
   parseJsonc,
   resolveAcpProfileFromConfig,
+  resolveApiTargetFromConfig,
   resolveEditableUserConfigPathSync,
+  resolveModelProviderFromConfig,
+  resolveMultiRunCandidateSpecs,
   wardenConfigCandidates,
   wardenConfigDirectory,
 } from './config.js';
-export type { LoadUserConfigOptions, UserAgentChannel, UserConfig, UserConfigCandidate, UserConfigSeed } from './config.js';
-export { MAX_MULTI_RUN_AGENTS, composeSlotPrompt, parseAcpProfiles, parseAllowedTools, parseMultiRunAgents, resolveMultiRunLabels } from './acp/profiles.js';
+export type {
+  LoadUserConfigOptions,
+  ResolvedApiTarget,
+  ResolvedCandidateSpec,
+  UserAgentChannel,
+  UserConfig,
+  UserConfigCandidate,
+  UserConfigSeed,
+} from './config.js';
+export {
+  BUILTIN_MODEL_PROVIDERS,
+  MAX_MULTI_RUN_AGENTS,
+  composeSlotPrompt,
+  parseAcpProfiles,
+  parseAllowedTools,
+  parseModelProviders,
+  parseMultiRunAgents,
+  resolveMultiRunLabels,
+} from './acp/profiles.js';
 export { decidePermission, declineMutation, mergeToolCallUpdate, toolMatchesAllowlist } from './acp/read-permissions.js';
 export type { PermissionDecision, PermissionOutcome } from './acp/read-permissions.js';
 export {

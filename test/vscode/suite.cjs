@@ -792,6 +792,59 @@ token -> refresh
     ['output', undefined],
   ]);
 
+  // Switching to a custom OpenAI-compatible modelProvider in config.jsonc updates VS Code and CLI in lockstep.
+  await replaceConfigText(
+    JSON.stringify(
+      {
+        agent: 'api',
+        modelProvider: 'deepseek',
+        modelProviders: {
+          deepseek: {
+            name: 'DeepSeek',
+            wireApi: 'openai-chat',
+            baseUrl: 'https://api.deepseek.com/v1',
+            apiKey: 'sk-test-deepseek-key',
+            model: 'deepseek-chat',
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  await eventually(
+    async () =>
+      workbench.state().channel === 'anthropic' &&
+      workbench.state().providerId === 'deepseek' &&
+      workbench.state().providerLabel === 'DeepSeek' &&
+      workbench.state().model === 'deepseek-chat' &&
+      workbench.state().ready === true,
+    'saving modelProvider: "deepseek" in config.jsonc to switch the active API provider live',
+  );
+  assert.deepEqual(agentRows(), [
+    ['config', 'DeepSeek · deepseek-chat'],
+    ['output', undefined],
+  ]);
+  await new Promise((resolveCheck, rejectCheck) => {
+    const child = spawn(fixture.node, [...fixture.cliArgs, 'check', '--json'], {
+      cwd: fixture.root,
+      env: { ...process.env, NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8').on('data', (d) => (out += d));
+    child.stderr.setEncoding('utf8').on('data', (d) => (err += d));
+    child.once('error', rejectCheck);
+    child.once('close', (code) => {
+      if (code !== 0) return rejectCheck(new Error(`CLI check --json exited ${code}: ${out}\n${err}`));
+      const parsed = JSON.parse(out);
+      return parsed.provider === 'deepseek' && parsed.wireApi === 'openai-chat' && parsed.hasApiKey === true
+        ? resolveCheck()
+        : rejectCheck(new Error(`Unexpected CLI check JSON: ${out}`));
+    });
+  });
+
   // Saving broken JSONC gates the workbench and announces the parse error once with Open Config.
   await replaceConfigText('{ "agent": \n');
   await eventually(

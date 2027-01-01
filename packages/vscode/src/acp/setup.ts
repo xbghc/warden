@@ -3,13 +3,16 @@ import { existsSync, statSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import {
   AcpReadinessCheck,
+  acpDiagnosticSecrets,
   acpErrorDiagnostic,
+  BUILTIN_MODEL_PROVIDERS,
   ensureUserConfigFile,
   loadWardenUserConfigSync,
   normalizeUserConfigObject,
+  resolveModelProviderFromConfig,
   wardenConfigCandidates,
 } from '@warden/engine';
-import type { AcpProfile, MultiRunSlot, PerformanceLog, UserAgentChannel, UserConfig, UserConfigSeed } from '@warden/engine';
+import type { AcpProfile, ModelProviderConfig, MultiRunSlot, PerformanceLog, UserAgentChannel, UserConfig, UserConfigSeed } from '@warden/engine';
 import { DiagnosticLog, diagnosticError } from '@warden/shared';
 
 export type EffectiveUserConfigInspection = { ok: true; config: UserConfig } | { ok: false; message: string };
@@ -19,7 +22,10 @@ export function readUserSettingsSeed(): UserConfigSeed {
   const globalVal = <T>(key: string): T | undefined => cfg.inspect<T>(key)?.globalValue;
   return {
     agent: globalVal('agent'),
+    modelProvider: globalVal('modelProvider'),
+    model: globalVal('model'),
     anthropicModel: globalVal('anthropicModel'),
+    modelProviders: globalVal('modelProviders'),
     acpAgents: globalVal('acpAgents'),
     acpAllowedTools: globalVal('acpAllowedTools'),
     multiRunAgents: globalVal('multiRunAgents'),
@@ -36,17 +42,17 @@ export function readEffectiveUserConfig(): UserConfig {
   if (fromFile) return fromFile;
 
   const cfg = vscode.workspace.getConfiguration('warden');
-  const pick = <T>(key: string) => {
-    const inspected = cfg.inspect<T>(key);
-    return inspected?.globalValue === undefined ? inspected?.defaultValue : inspected.globalValue;
-  };
+  const globalVal = <T>(key: string) => cfg.inspect<T>(key)?.globalValue;
   return normalizeUserConfigObject(
     {
-      'warden.agent': pick('agent'),
-      'warden.anthropicModel': pick('anthropicModel'),
-      'warden.acpAgents': pick('acpAgents'),
-      'warden.acpAllowedTools': pick('acpAllowedTools'),
-      'warden.multiRunAgents': pick('multiRunAgents'),
+      'warden.agent': globalVal('agent'),
+      'warden.modelProvider': globalVal('modelProvider'),
+      'warden.model': globalVal('model'),
+      'warden.anthropicModel': globalVal('anthropicModel'),
+      'warden.modelProviders': globalVal('modelProviders'),
+      'warden.acpAgents': globalVal('acpAgents'),
+      'warden.acpAllowedTools': globalVal('acpAllowedTools'),
+      'warden.multiRunAgents': globalVal('multiRunAgents'),
     },
     'VS Code User settings',
     'vscode',
@@ -69,6 +75,17 @@ export function readAgentChannel(): UserAgentChannel {
 export function readAnthropicModel(): string {
   const inspected = inspectEffectiveUserConfig();
   return inspected.ok ? inspected.config.anthropicModel : 'claude-haiku-5-5';
+}
+
+export function readActiveModelProvider(): ModelProviderConfig {
+  const inspected = inspectEffectiveUserConfig();
+  if (!inspected.ok) return BUILTIN_MODEL_PROVIDERS.anthropic!;
+  return resolveModelProviderFromConfig(inspected.config);
+}
+
+export function readConfiguredDiagnosticSecrets(): string[] {
+  const inspected = inspectEffectiveUserConfig();
+  return acpDiagnosticSecrets(undefined, inspected.ok ? inspected.config.modelProviders : undefined);
 }
 
 export function readDefaultAcpProfileId(): string | undefined {
@@ -97,8 +114,18 @@ export async function openUserConfigInEditor(): Promise<vscode.TextEditor> {
 
 function configSemanticSignature(result: EffectiveUserConfigInspection): string {
   if (!result.ok) return JSON.stringify({ ok: false, message: result.message });
-  const { channel, defaultProfileId, profiles, allowedTools, anthropicModel, multiRunAgents } = result.config;
-  return JSON.stringify({ ok: true, channel, defaultProfileId, profiles, allowedTools, anthropicModel, multiRunAgents });
+  const { channel, modelProvider, modelProviders, defaultProfileId, profiles, allowedTools, anthropicModel, multiRunAgents } = result.config;
+  return JSON.stringify({
+    ok: true,
+    channel,
+    modelProvider,
+    modelProviders,
+    defaultProfileId,
+    profiles,
+    allowedTools,
+    anthropicModel,
+    multiRunAgents,
+  });
 }
 
 function normalizeWatchPath(target: string): string {

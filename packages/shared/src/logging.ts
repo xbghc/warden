@@ -37,29 +37,41 @@ export function diagnosticOutcome(error: unknown): DiagnosticOutcome {
   return diagnosticError(error).code === -32000 ? 'authentication_required' : 'error';
 }
 
+export type DiagnosticSecretsSource = readonly string[] | (() => readonly string[]);
+
+function resolveSecrets(source: DiagnosticSecretsSource): readonly string[] {
+  return typeof source === 'function' ? source() : source;
+}
+
 /** A host-supplied, local sink. Callers select metadata explicitly instead of serializing requests. */
 export class DiagnosticLog {
   constructor(
     private readonly sink?: (level: DiagnosticLevel, line: string) => void,
     private readonly context: DiagnosticFields = {},
-    private readonly secrets: readonly string[] = [],
+    private readonly secrets: DiagnosticSecretsSource = [],
     private readonly sequence = { next: 0 },
   ) {}
 
-  child(context: DiagnosticFields, secrets: readonly string[] = []): DiagnosticLog {
-    return new DiagnosticLog(this.sink, { ...this.context, ...context }, [...this.secrets, ...secrets], this.sequence);
+  child(context: DiagnosticFields, secrets: DiagnosticSecretsSource = []): DiagnosticLog {
+    const parentSecrets = this.secrets;
+    const combined: DiagnosticSecretsSource =
+      typeof parentSecrets === 'function' || typeof secrets === 'function'
+        ? () => [...resolveSecrets(parentSecrets), ...resolveSecrets(secrets)]
+        : [...parentSecrets, ...secrets];
+    return new DiagnosticLog(this.sink, { ...this.context, ...context }, combined, this.sequence);
   }
 
   write(level: DiagnosticLevel, event: string, fields: DiagnosticFields = {}) {
     if (!this.sink) return;
     try {
+      const currentSecrets = resolveSecrets(this.secrets);
       const record = Object.fromEntries(
         Object.entries({ ...this.context, ...fields, timestamp: new Date().toISOString(), event }).map(([key, value]) => [
           key,
           privateKey.test(key)
             ? '[Redacted]'
             : typeof value === 'string'
-              ? redactDiagnostic(value, this.secrets).slice(0, key === 'diagnostic' ? 16_000 : 1_000)
+              ? redactDiagnostic(value, currentSecrets).slice(0, key === 'diagnostic' ? 16_000 : 1_000)
               : value,
         ]),
       );

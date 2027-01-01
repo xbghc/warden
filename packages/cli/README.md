@@ -39,12 +39,32 @@ exists, Warden automatically falls back to `warden.*` entries in your global VS 
 }
 ```
 
-Or use the Anthropic Messages API directly (`ANTHROPIC_API_KEY` or an `ant auth login` profile):
+Or configure named API providers (`wireApi`: `"anthropic"`, `"openai-chat"` or
+`"openai-responses"`, supporting both `"envKey"` and `"apiKey"`) and mix multiple providers and
+models in `multiRunAgents`:
 
-```json
+```jsonc
 {
-  "agent": "anthropic",
-  "anthropicModel": "claude-haiku-5-5"
+  "agent": "api",
+  "modelProvider": "deepseek",
+  "model": "deepseek-chat",
+  "modelProviders": {
+    "anthropic": {
+      "envKey": "ANTHROPIC_API_KEY" // or "apiKey": "sk-ant-..."
+    },
+    "deepseek": {
+      "name": "DeepSeek",
+      "wireApi": "openai-chat",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "envKey": "DEEPSEEK_API_KEY",
+      "model": "deepseek-chat"
+    }
+  },
+  "multiRunAgents": [
+    { "provider": "anthropic", "model": "claude-sonnet-4-6", "label": "Claude" },
+    { "provider": "openai", "model": "gpt-4.1", "label": "GPT" },
+    { "provider": "deepseek", "model": "deepseek-chat", "label": "DeepSeek" }
+  ]
 }
 ```
 

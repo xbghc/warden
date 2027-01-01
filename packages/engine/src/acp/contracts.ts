@@ -14,14 +14,29 @@ export interface AcpProfile {
   allowedTools?: string[];
 }
 
+export type ModelWireApi = 'anthropic' | 'openai-chat' | 'openai-responses';
+
+export interface ModelProviderConfig {
+  id: string;
+  name: string;
+  wireApi: ModelWireApi;
+  baseUrl?: string;
+  envKey?: string;
+  apiKey?: string;
+  headers?: Record<string, string>;
+  model?: string;
+}
+
 export interface MultiRunSlot {
-  /** Named profile ID in `warden.acpAgents`, or `"anthropic"` for the Messages API channel. */
-  agent: string;
-  /** Optional candidate tab label; derived from `agent` with automatic numbering when omitted. */
+  /** Named profile ID in `acpAgents`, or `"anthropic"` for the default Anthropic API provider. */
+  agent?: string;
+  /** Named API provider ID in `modelProviders` (e.g. `"anthropic"`, `"openai"`, `"deepseek"`). */
+  provider?: string;
+  /** Optional candidate tab label; derived from `agent` / `provider` with automatic numbering when omitted. */
   label?: string;
   /** Optional extra instructions appended to the task prompt for this candidate slot. */
   prompt?: string;
-  /** Optional Anthropic model ID when `agent` is `"anthropic"`. */
+  /** Optional model ID when targeting an API provider (`provider` or `agent: "anthropic"`). */
   model?: string;
 }
 

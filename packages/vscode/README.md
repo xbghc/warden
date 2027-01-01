@@ -20,9 +20,11 @@ WSL and Dev Containers.
      automatically, gives the agent its edit tools over MCP, approves configured read/search tools
      automatically and declines write and command requests. It cannot stop an agent that writes
      without asking, so use the agent's read-only or ask-first mode.
-   - `anthropic`: set `"agent": "anthropic"` and save. Warden calls the Anthropic Messages API with
-     your own credentials. The model has only Warden's read tools and edit tools, so it cannot
-     write. `"anthropicModel"` chooses the model.
+   - `api`: set `"agent": "api"` (with `"modelProvider"` and `"model"`) and save. Built-in
+     `"anthropic"` and `"openai"` exist out of the box, and `"modelProviders"` lets you add custom
+     `anthropic`, `openai-chat` or `openai-responses` endpoints with `"envKey"` or `"apiKey"`. The
+     model has only Warden's read tools and edit tools, so it cannot write, and `"multiRunAgents"`
+     can run different providers, models and ACP agents in parallel.
 
 **Warden: Configure Agent** holds authentication, reconnecting, **Open Config** and the agent
 processes Warden started. A failed connection or invalid configuration is announced once by a

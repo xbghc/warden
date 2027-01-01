@@ -98,17 +98,18 @@ Configure up to 8 candidate slots in `"multiRunAgents"` inside `~/.config/warden
 ```json
 {
   "multiRunAgents": [
-    { "agent": "local-agent", "label": "Minimal", "prompt": "Keep the diff minimal; add no new files." },
-    { "agent": "local-agent", "label": "Thorough", "prompt": "Cover edge cases and extract clean helpers." },
-    { "agent": "anthropic", "model": "claude-sonnet-4-6", "label": "Sonnet" }
+    { "provider": "anthropic", "model": "claude-sonnet-4-6", "label": "Claude" },
+    { "provider": "openai", "model": "gpt-4.1", "label": "GPT" },
+    { "provider": "deepseek", "model": "deepseek-chat", "label": "DeepSeek", "prompt": "Keep the diff minimal." },
+    { "agent": "local-agent", "label": "Local ACP" }
   ]
 }
 ```
 
-Each entry names an `agent` (a profile key from `acpAgents`, or `"anthropic"`), an optional
-`label`, an optional `prompt` appended to the task instructions for that candidate only, and an
-optional `model` when `agent` is `"anthropic"`. Repeating the same `agent` runs independent
-implementations in parallel against the same working tree without worktrees.
+Each entry names either `provider` (a key in `modelProviders`, such as `"anthropic"`, `"openai"` or
+a custom provider) with an optional `model`, or `agent` (a profile key from `acpAgents`), plus an
+optional `label` and `prompt`. Repeating a provider or agent runs independent implementations in
+parallel against the same working tree without worktrees.
 
 ### Branches
 
@@ -222,7 +223,7 @@ Set `"agent"` in `~/.config/warden/config.jsonc` (**Warden: Open Config**, or `w
 | Value | Meaning |
 | --- | --- |
 | `acp` (default) | Start the configured ACP agent in the user's folder. Warden offers it its five tools as an MCP server, approves configured tools automatically and declines write and command requests. |
-| `anthropic` | Call the Anthropic Messages API with the user's own credentials from the extension host environment. The model has only the tools Warden supplies. `"anthropicModel"` chooses the model, `claude-haiku-5-5` by default. |
+| `api` (or `anthropic` / a `modelProviders` key) | Call the selected provider in `"modelProviders"` (`"anthropic"`, `"openai"` or any custom `anthropic`, `openai-chat` or `openai-responses` endpoint) directly. The model has only the eight read and edit tools Warden supplies. `"modelProvider"` chooses the default provider and `"model"` chooses the default model. |
 
 A task keeps the channel, and on `anthropic` the model, it was created with. Saving `config.jsonc`
 applies immediately to new tasks.

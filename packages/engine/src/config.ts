@@ -2,19 +2,35 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { AcpProfile, MultiRunSlot } from './acp/contracts.js';
-import { parseAcpProfiles, parseAllowedTools, parseMultiRunAgents } from './acp/profiles.js';
+import type { AcpProfile, ModelProviderConfig, MultiRunSlot } from './acp/contracts.js';
+import {
+  BUILTIN_MODEL_PROVIDERS,
+  parseAcpProfiles,
+  parseAllowedTools,
+  parseModelProviders,
+  parseMultiRunAgents,
+  resolveMultiRunLabels,
+} from './acp/profiles.js';
+import type { CandidateTarget } from './runs.js';
 
 export type UserAgentChannel = 'acp' | 'anthropic';
 
 export interface UserConfig {
   /** Absolute path of the loaded user configuration file, or `'defaults'` when none exists. */
   source: string;
+  /** `'acp'` for an ACP agent process; `'anthropic'` for direct model-provider API requests. */
   channel: UserAgentChannel;
+  /** Active provider ID in `modelProviders` (defaults to `'anthropic'`). */
+  modelProvider: string;
+  /** Named model providers (always includes built-in `'anthropic'` and `'openai'` plus custom entries). */
+  modelProviders: Record<string, ModelProviderConfig>;
   defaultProfileId?: string;
   profiles: AcpProfile[];
   allowedTools: string[];
+  /** Effective default model ID for `modelProvider`. */
   anthropicModel: string;
+  /** Explicit top-level `model` or `anthropicModel` value when set by the user. */
+  configuredModel?: string;
   multiRunAgents: MultiRunSlot[];
 }
 
@@ -27,11 +43,28 @@ export interface LoadUserConfigOptions {
 
 export interface UserConfigSeed {
   agent?: unknown;
-  defaultAcpAgent?: unknown;
+  modelProvider?: unknown;
+  model?: unknown;
   anthropicModel?: unknown;
+  modelProviders?: unknown;
+  defaultAcpAgent?: unknown;
   acpAgents?: unknown;
   acpAllowedTools?: unknown;
   multiRunAgents?: unknown;
+}
+
+export interface ResolvedApiTarget {
+  provider: ModelProviderConfig;
+  model: string;
+  agentLabel: string;
+}
+
+export interface ResolvedCandidateSpec {
+  runId: string;
+  label: string;
+  agentLabel: string;
+  promptNote?: string;
+  target: CandidateTarget;
 }
 
 export type UserConfigCandidate = { file: string; kind: 'warden' | 'vscode' };
@@ -167,8 +200,8 @@ export function wardenConfigCandidates(options: LoadUserConfigOptions = {}): str
 }
 
 /**
- * Executable commands, agent channels, session options and tool approvals come only from user-level
- * configuration — never from a project folder's own files.
+ * Executable commands, agent channels, model providers, session options and tool approvals come
+ * only from user-level configuration — never from a project folder's own files.
  */
 export function configCandidates(options: LoadUserConfigOptions = {}): UserConfigCandidate[] {
   const home = options.homeDir ?? os.homedir();
@@ -198,16 +231,22 @@ export function configCandidates(options: LoadUserConfigOptions = {}): UserConfi
 const allowedWardenKeys = new Set([
   '$schema',
   'agent',
+  'modelProvider',
+  'model',
+  'anthropicModel',
+  'modelProviders',
   'defaultAcpAgent',
   'acpAgents',
   'acpAllowedTools',
-  'anthropicModel',
   'multiRunAgents',
   'warden.agent',
+  'warden.modelProvider',
+  'warden.model',
+  'warden.anthropicModel',
+  'warden.modelProviders',
   'warden.defaultAcpAgent',
   'warden.acpAgents',
   'warden.acpAllowedTools',
-  'warden.anthropicModel',
   'warden.multiRunAgents',
 ]);
 
@@ -220,18 +259,51 @@ export function normalizeUserConfigObject(value: unknown, source: string, kind: 
     const unknown = Object.keys(raw).filter((key) => !allowedWardenKeys.has(key));
     if (unknown.length > 0) {
       throw new Error(
-        `Unsupported configuration keys in ${source}: ${unknown.join(', ')}. Use agent, defaultAcpAgent, acpAgents, acpAllowedTools, anthropicModel and multiRunAgents.`,
+        `Unsupported configuration keys in ${source}: ${unknown.join(', ')}. Use agent, modelProvider, model, modelProviders, defaultAcpAgent, acpAgents, acpAllowedTools and multiRunAgents.`,
       );
     }
   }
 
   const pick = (shortKey: string, vscodeKey: string) => (kind === 'warden' && raw[shortKey] !== undefined ? raw[shortKey] : raw[vscodeKey]);
 
-  const rawAgent = pick('agent', 'warden.agent');
-  if (rawAgent !== undefined && rawAgent !== 'acp' && rawAgent !== 'anthropic') {
-    throw new Error(`Invalid agent channel "${String(rawAgent)}" in ${source}. Expected "acp" or "anthropic".`);
+  const rawModelProviders = pick('modelProviders', 'warden.modelProviders');
+  const modelProviders = parseModelProviders(rawModelProviders, kind === 'warden' ? 'modelProviders' : 'warden.modelProviders');
+
+  const rawModelProvider = pick('modelProvider', 'warden.modelProvider');
+  if (rawModelProvider !== undefined && (typeof rawModelProvider !== 'string' || !rawModelProvider.trim())) {
+    throw new Error(`modelProvider in ${source} must be a nonempty provider ID.`);
   }
-  const channel: UserAgentChannel = rawAgent === 'anthropic' ? 'anthropic' : 'acp';
+
+  const rawAgent = pick('agent', 'warden.agent');
+  let channel: UserAgentChannel = 'acp';
+  let modelProvider = rawModelProvider ? rawModelProvider.trim() : 'anthropic';
+
+  if (rawAgent !== undefined) {
+    if (typeof rawAgent !== 'string' || !rawAgent.trim()) {
+      throw new Error(`Invalid agent channel "${String(rawAgent)}" in ${source}. Expected "acp", "api" or a modelProvider ID.`);
+    }
+    const agentVal = rawAgent.trim();
+    if (agentVal === 'acp') {
+      channel = 'acp';
+    } else if (agentVal === 'api') {
+      channel = 'anthropic';
+    } else if (agentVal === 'anthropic') {
+      channel = 'anthropic';
+      if (rawModelProvider === undefined) modelProvider = 'anthropic';
+    } else if (modelProviders[agentVal]) {
+      channel = 'anthropic';
+      if (rawModelProvider === undefined) modelProvider = agentVal;
+    } else {
+      throw new Error(
+        `Invalid agent channel "${agentVal}" in ${source}. Expected "acp", "api", or a provider defined in modelProviders (${Object.keys(modelProviders).join(', ')}).`,
+      );
+    }
+  }
+
+  const selectedProvider = modelProviders[modelProvider];
+  if (!selectedProvider) {
+    throw new Error(`Unknown modelProvider "${modelProvider}" in ${source} (configured: ${Object.keys(modelProviders).join(', ')}).`);
+  }
 
   const rawProfiles = pick('acpAgents', 'warden.acpAgents');
   const profiles = parseAcpProfiles(rawProfiles);
@@ -248,26 +320,48 @@ export function normalizeUserConfigObject(value: unknown, source: string, kind: 
     defaultProfileId = rawDefaultProfile.trim();
   }
 
-  const rawModel = pick('anthropicModel', 'warden.anthropicModel');
-  let anthropicModel = 'claude-haiku-5-5';
-  if (rawModel !== undefined) {
+  const rawModelField = pick('model', 'warden.model');
+  const normalizedModelField = kind === 'vscode' && rawModelField === '' ? undefined : rawModelField;
+  const rawAnthropicModelField = pick('anthropicModel', 'warden.anthropicModel');
+  const normalizedAnthropicModelField = kind === 'vscode' && rawAnthropicModelField === '' ? undefined : rawAnthropicModelField;
+  const rawExplicitModel = normalizedModelField ?? normalizedAnthropicModelField;
+  let configuredModel: string | undefined;
+  if (rawExplicitModel !== undefined) {
     // biome-ignore lint/suspicious/noControlCharactersInRegex: Model identifiers are sent over HTTP headers/payloads.
-    if (typeof rawModel !== 'string' || !rawModel.trim() || rawModel.length > 200 || /[\x00-\x1f\x7f]/.test(rawModel)) {
-      throw new Error(`anthropicModel in ${source} must be a nonempty model ID.`);
+    if (typeof rawExplicitModel !== 'string' || !rawExplicitModel.trim() || rawExplicitModel.length > 200 || /[\x00-\x1f\x7f]/.test(rawExplicitModel)) {
+      throw new Error(`model in ${source} must be a nonempty model ID.`);
     }
-    anthropicModel = rawModel.trim();
+    configuredModel = rawExplicitModel.trim();
+  }
+  const anthropicModel = configuredModel ?? selectedProvider.model ?? 'claude-haiku-5-5';
+  if (channel === 'anthropic' && !configuredModel && !selectedProvider.model) {
+    throw new Error(`Specify a model for provider "${selectedProvider.id}" in ${source} (set "model" or "modelProviders.${selectedProvider.id}.model").`);
   }
 
   const rawMultiRun = pick('multiRunAgents', 'warden.multiRunAgents');
   const multiRunAgents = parseMultiRunAgents(rawMultiRun, kind === 'warden' ? 'multiRunAgents' : 'warden.multiRunAgents');
+  for (let i = 0; i < multiRunAgents.length; i++) {
+    const slot = multiRunAgents[i]!;
+    if (slot.provider && !modelProviders[slot.provider]) {
+      throw new Error(
+        `multiRunAgents[${i}] references unknown model provider "${slot.provider}" in ${source} (configured: ${Object.keys(modelProviders).join(', ')}).`,
+      );
+    }
+    if (slot.provider && !slot.model && !modelProviders[slot.provider]?.model && !(slot.provider === modelProvider && configuredModel)) {
+      throw new Error(`multiRunAgents[${i}] uses provider "${slot.provider}" without a model. Set "model" on the slot or on modelProviders.${slot.provider}.`);
+    }
+  }
 
   return {
     source,
     channel,
+    modelProvider,
+    modelProviders,
     ...(defaultProfileId ? { defaultProfileId } : {}),
     profiles,
     allowedTools,
     anthropicModel,
+    ...(configuredModel ? { configuredModel } : {}),
     multiRunAgents,
   };
 }
@@ -276,6 +370,11 @@ export function defaultUserConfig(): UserConfig {
   return {
     source: 'defaults',
     channel: 'acp',
+    modelProvider: 'anthropic',
+    modelProviders: {
+      anthropic: { ...BUILTIN_MODEL_PROVIDERS.anthropic! },
+      openai: { ...BUILTIN_MODEL_PROVIDERS.openai! },
+    },
     profiles: [],
     allowedTools: ['*'],
     anthropicModel: 'claude-haiku-5-5',
@@ -360,8 +459,8 @@ export function resolveAcpProfileFromConfig(config: UserConfig, requestedId?: st
   if (config.profiles.length === 0) {
     const hint =
       config.source === 'defaults'
-        ? 'Create ~/.config/warden/config.jsonc with an "acpAgents" entry (or set "agent": "anthropic").'
-        : `Add at least one agent entry to "acpAgents" in ${config.source} (or set "agent": "anthropic").`;
+        ? 'Create ~/.config/warden/config.jsonc with an "acpAgents" entry (or set "agent": "api").'
+        : `Add at least one agent entry to "acpAgents" in ${config.source} (or set "agent": "api").`;
     throw new Error(`No ACP agent is configured. ${hint}`);
   }
   const targetId = requestedId ?? config.defaultProfileId;
@@ -374,18 +473,79 @@ export function resolveAcpProfileFromConfig(config: UserConfig, requestedId?: st
   return found;
 }
 
+export function resolveModelProviderFromConfig(config: UserConfig, requestedId?: string): ModelProviderConfig {
+  const targetId = requestedId ?? config.modelProvider;
+  const provider = config.modelProviders[targetId];
+  if (!provider) {
+    const available = Object.keys(config.modelProviders).join(', ');
+    throw new Error(`Model provider "${targetId}" was not found (configured: ${available}).`);
+  }
+  return provider;
+}
+
+export function resolveApiTargetFromConfig(config: UserConfig, overrides: { providerId?: string; model?: string } = {}): ResolvedApiTarget {
+  const provider = resolveModelProviderFromConfig(config, overrides.providerId);
+  const topLevelMatches = !overrides.providerId || overrides.providerId === config.modelProvider;
+  const model = overrides.model ?? (topLevelMatches ? config.configuredModel : undefined) ?? provider.model;
+  if (!model) {
+    throw new Error(`Specify a model for provider "${provider.id}" (set "modelProviders.${provider.id}.model", top-level "model", or --model).`);
+  }
+  return {
+    provider,
+    model,
+    agentLabel: `${provider.name} · ${model}`,
+  };
+}
+
+export function resolveMultiRunCandidateSpecs(config: UserConfig, overrides: { model?: string } = {}): ResolvedCandidateSpec[] {
+  const labels = resolveMultiRunLabels(config.multiRunAgents);
+  return config.multiRunAgents.map((slot, index) => {
+    const runId = `run-${index + 1}`;
+    const label = labels[index]!;
+    if (slot.provider !== undefined || slot.agent === 'anthropic') {
+      const providerId = slot.provider ?? 'anthropic';
+      const apiTarget = resolveApiTargetFromConfig(config, {
+        providerId,
+        model: slot.model ?? (providerId === config.modelProvider ? overrides.model : undefined),
+      });
+      return {
+        runId,
+        label,
+        agentLabel: apiTarget.agentLabel,
+        ...(slot.prompt ? { promptNote: slot.prompt } : {}),
+        target: {
+          kind: 'anthropic',
+          model: apiTarget.model,
+          ...(apiTarget.provider.id !== 'anthropic' ? { providerId: apiTarget.provider.id } : {}),
+        },
+      };
+    }
+    const profile = resolveAcpProfileFromConfig(config, slot.agent);
+    return {
+      runId,
+      label,
+      agentLabel: profile.label,
+      ...(slot.prompt ? { promptNote: slot.prompt } : {}),
+      target: { kind: 'acp', profileId: profile.id },
+    };
+  });
+}
+
 function indentJsonValue(value: unknown): string {
   const formatted = JSON.stringify(value, null, 2);
   return formatted.replace(/\n/g, '\n  ');
 }
 
 /**
- * Generates a self-documented JSONC configuration file containing no agent presets.
- * Carries over any existing user values passed in `seed`.
+ * Generates a self-documented JSONC configuration file containing no ACP presets, with Codex-style
+ * `modelProvider` / `modelProviders` examples and Multi-Run slot examples.
  */
 export function formatUserConfigTemplate(seed: UserConfigSeed = {}): string {
-  const agent = seed.agent === 'anthropic' ? 'anthropic' : 'acp';
-  const anthropicModel = typeof seed.anthropicModel === 'string' && seed.anthropicModel.trim() ? seed.anthropicModel.trim() : 'claude-haiku-5-5';
+  const agent = seed.agent === 'anthropic' || seed.agent === 'api' ? seed.agent : 'acp';
+  const modelProvider = typeof seed.modelProvider === 'string' && seed.modelProvider.trim() ? seed.modelProvider.trim() : 'anthropic';
+  const rawModel = seed.model ?? seed.anthropicModel;
+  const model = typeof rawModel === 'string' && rawModel.trim() ? rawModel.trim() : 'claude-haiku-5-5';
+  const modelProviders = seed.modelProviders && typeof seed.modelProviders === 'object' && !Array.isArray(seed.modelProviders) ? seed.modelProviders : {};
   const acpAgents = seed.acpAgents && typeof seed.acpAgents === 'object' && !Array.isArray(seed.acpAgents) ? seed.acpAgents : {};
   const acpAllowedTools = Array.isArray(seed.acpAllowedTools) ? seed.acpAllowedTools : ['*'];
   const multiRunAgents = Array.isArray(seed.multiRunAgents) ? seed.multiRunAgents : [];
@@ -394,26 +554,53 @@ export function formatUserConfigTemplate(seed: UserConfigSeed = {}): string {
       ? `\n  // Default ACP profile key when multiple profiles are configured.\n  "defaultAcpAgent": ${JSON.stringify(seed.defaultAcpAgent.trim())},\n`
       : '';
 
+  const modelProvidersBody =
+    Object.keys(modelProviders).length > 0
+      ? indentJsonValue(modelProviders)
+      : `{
+    // "anthropic": {
+    //   "name": "Anthropic",
+    //   "wireApi": "anthropic",
+    //   "baseUrl": "https://api.anthropic.com",
+    //   "envKey": "ANTHROPIC_API_KEY" // or "apiKey": "sk-ant-..."
+    // },
+    // "openai": {
+    //   "name": "OpenAI",
+    //   "wireApi": "openai-responses",
+    //   "baseUrl": "https://api.openai.com/v1",
+    //   "envKey": "OPENAI_API_KEY",
+    //   "model": "gpt-4.1"
+    // },
+    // "deepseek": {
+    //   "name": "DeepSeek",
+    //   "wireApi": "openai-chat",
+    //   "baseUrl": "https://api.deepseek.com/v1",
+    //   "envKey": "DEEPSEEK_API_KEY", // or "apiKey": "sk-..."
+    //   "model": "deepseek-chat"
+    // }
+  }`;
+
   return `// Warden user configuration — shared by VS Code, the warden CLI and Neovim.
 // Save this file to apply changes immediately.
 {
-  // Channel for new tasks: "acp" (an ACP agent process) or "anthropic" (Anthropic Messages API).
+  // Channel for new tasks: "acp" (an ACP agent process) or "api" (a direct API provider below).
   "agent": ${JSON.stringify(agent)},
 
-  // Model ID used when "agent" is "anthropic" (reads ANTHROPIC_API_KEY from the environment).
-  "anthropicModel": ${JSON.stringify(anthropicModel)},${defaultProfileLine}
+  // Default API provider ID from "modelProviders" ("anthropic" and "openai" exist out of the box)
+  // and default model ID when "agent" is "api":
+  "modelProvider": ${JSON.stringify(modelProvider)},
+  "model": ${JSON.stringify(model)},
+
+  // Named API providers (wireApi: "anthropic" | "openai-chat" | "openai-responses").
+  // Supply credentials via "envKey" (environment variable name) or "apiKey" (redacted from logs):
+  "modelProviders": ${modelProvidersBody},${defaultProfileLine}
 
   // Named ACP agents. Warden ships no preset; add your own ACP executable or adapter:
   // "my-agent": {
   //   "label": "My ACP Agent",
   //   "command": "/absolute/path/to/acp-agent",
   //   "args": [],
-  //   "env": {},
-  //   "model": "agent-model-id",
-  //   "mode": "agent-mode-id",
-  //   "thoughtLevel": "agent-thought-level",
-  //   "configOptions": {},
-  //   "allowedTools": ["*"]
+  //   "env": {}
   // }
   "acpAgents": ${indentJsonValue(acpAgents)},
 
@@ -421,9 +608,12 @@ export function formatUserConfigTemplate(seed: UserConfigSeed = {}): string {
   // Write, delete, move and command requests are always declined.
   "acpAllowedTools": ${JSON.stringify(acpAllowedTools)},
 
-  // Parallel candidate slots launched when Multi-Run is toggled on (up to 8):
-  // { "agent": "my-agent", "label": "Minimal", "prompt": "Keep the diff minimal." },
-  // { "agent": "anthropic", "model": "claude-sonnet-4-6", "label": "Sonnet" }
+  // Parallel candidate slots launched when Multi-Run is toggled on (up to 8).
+  // Mix different providers, models and ACP agents side by side:
+  // { "provider": "anthropic", "model": "claude-sonnet-4-6", "label": "Claude" },
+  // { "provider": "openai", "model": "gpt-4.1", "label": "GPT" },
+  // { "provider": "deepseek", "model": "deepseek-chat", "label": "DeepSeek", "prompt": "Keep the diff minimal." },
+  // { "agent": "my-agent", "label": "Local ACP" }
   "multiRunAgents": ${indentJsonValue(multiRunAgents)}
 }
 `;

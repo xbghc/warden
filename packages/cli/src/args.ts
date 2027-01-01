@@ -34,6 +34,7 @@ export interface ParsedCliArgs {
   configPath?: string;
   channel?: CliAgentChannel;
   profileId?: string;
+  providerId?: string;
   model?: string;
   multi: boolean;
   wait: boolean;
@@ -64,11 +65,12 @@ Usage:
 
 Options:
   -C, --cwd <dir>          Project folder to work in (default: current directory)
-      --config <file>      User configuration file (default: ~/.config/warden/config.json,
+      --config <file>      User configuration file (default: ~/.config/warden/config.jsonc,
                            falling back to global VS Code User settings)
-      --channel <kind>     Agent channel for this command: acp or anthropic
+      --channel <kind>     Agent channel for this command: acp or api (alias: anthropic)
   -p, --profile <name>     Named ACP agent profile from acpAgents
-  -m, --model <id>         Anthropic model ID when using --channel anthropic
+  -P, --provider <id>      Named API model provider from modelProviders (implies --channel api)
+  -m, --model <id>         Model ID when using an API provider
   -M, --multi              Launch all candidate slots configured in multiRunAgents
   -w, --wait               Wait for the agent turn to finish submitting before exiting
       --run <id|label>     Target Multi-Run candidate (e.g. run-1, 1, or slot label)
@@ -85,8 +87,9 @@ Options:
 }
 
 function parseChannelValue(value: string): CliAgentChannel {
-  if (value === 'acp' || value === 'anthropic') return value;
-  throw new Error(`Invalid --channel "${value}". Expected "acp" or "anthropic".`);
+  if (value === 'acp') return 'acp';
+  if (value === 'anthropic' || value === 'api') return 'anthropic';
+  throw new Error(`Invalid --channel "${value}". Expected "acp", "api" or "anthropic".`);
 }
 
 function parseLineRange(raw: string): { startLine: number; endLine: number } {
@@ -108,6 +111,7 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
   let configPath: string | undefined;
   let channel: CliAgentChannel | undefined;
   let profileId: string | undefined;
+  let providerId: string | undefined;
   let model: string | undefined;
   let title: string | undefined;
   let runSelector: string | undefined;
@@ -182,6 +186,15 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
       const val = arg.slice('--profile='.length);
       if (!val) throw new Error('--profile requires a value.');
       profileId = val;
+    } else if (arg === '-P' || arg === '--provider') {
+      const [val, next] = takeValue(arg, i);
+      providerId = val.trim();
+      if (!providerId) throw new Error('--provider requires a value.');
+      i = next;
+    } else if (arg.startsWith('--provider=')) {
+      const val = arg.slice('--provider='.length).trim();
+      if (!val) throw new Error('--provider requires a value.');
+      providerId = val;
     } else if (arg === '-m' || arg === '--model') {
       const [val, next] = takeValue(arg, i);
       model = val;
@@ -248,11 +261,17 @@ export function parseCliArgs(argv: readonly string[], baseCwd = process.cwd(), d
     }
   }
 
+  if (providerId && channel === 'acp') {
+    throw new Error('--provider cannot be combined with --channel acp.');
+  }
+  const effectiveChannel = channel ?? (providerId ? 'anthropic' : undefined);
+
   const base = {
     cwd,
     ...(configPath ? { configPath } : {}),
-    ...(channel ? { channel } : {}),
+    ...(effectiveChannel ? { channel: effectiveChannel } : {}),
     ...(profileId ? { profileId } : {}),
+    ...(providerId ? { providerId } : {}),
     ...(model ? { model } : {}),
     multi,
     wait,

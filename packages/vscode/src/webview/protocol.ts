@@ -617,7 +617,7 @@ export function buildWorkbenchViewModel(
       continue;
     }
 
-    const channelLabel = task.agent.kind === 'anthropic' ? `Anthropic · ${task.agent.model}` : 'ACP';
+    const channelLabel = task.agent.kind === 'anthropic' ? `${task.agent.providerLabel ?? 'Anthropic'} · ${task.agent.model}` : 'ACP';
     const reviewing = state.reviewing.includes(task.id);
     const running = state.running.includes(task.id);
     const activity = state.activity[task.id];

@@ -12,6 +12,7 @@ import {
   rejectPersistedCandidate,
   removePersistedQueuedComment,
   resolveAcpBinding,
+  resolveModelProviderFromConfig,
   startStaleRevisionIfReview,
   stopPersistedTask,
 } from '@warden/engine';
@@ -29,14 +30,14 @@ import type {
 } from '@warden/engine';
 import { DiagnosticLog } from '@warden/shared';
 import type { AcpBinding, AcpConfiguration, AcpStatus, EditFailure, Task } from '@warden/shared';
-import { inspectEffectiveUserConfig, readAcpProfiles, readAllowedTools } from './setup.js';
+import { inspectEffectiveUserConfig, readAcpProfiles, readAllowedTools, readEffectiveUserConfig } from './setup.js';
 
 export interface TaskCandidateSpec {
   runId: string;
   label: string;
   agentLabel: string;
   promptNote?: string;
-  target: { kind: 'acp'; profileId: string } | { kind: 'anthropic'; model: string };
+  target: { kind: 'acp'; profileId: string } | { kind: 'anthropic'; model: string; providerId?: string };
 }
 
 export interface TaskLiveProgress {
@@ -127,9 +128,7 @@ export class AcpConversations {
     private readonly connectionFailed: (profile: AcpProfile, message: string) => void,
     private readonly defaultProfileId: () => string | undefined,
     private readonly log = new DiagnosticLog(),
-    private readonly client: () => Anthropic = () => {
-      throw new Error('The Anthropic API client is unavailable.');
-    },
+    private readonly client?: () => Anthropic,
     private readonly taskChanged: () => void = () => {},
   ) {
     this.subscriptions.push(
@@ -242,8 +241,9 @@ export class AcpConversations {
       tasks: stores.tasks,
       runs: stores.runs,
       resolveProfile: (profileId) => this.profile(profileId),
+      resolveModelProvider: (providerId) => resolveModelProviderFromConfig(readEffectiveUserConfig(), providerId),
       allowedTools: () => readAllowedTools(),
-      client: this.client,
+      ...(this.client ? { client: this.client } : {}),
       signal: abort.signal,
       log: this.log,
       onChanged: () => this.taskChanged(),
@@ -319,8 +319,12 @@ export class AcpConversations {
               ? {
                   runId: 'run-1',
                   label: '#1',
-                  agentLabel: `Anthropic · ${task.agent.model}`,
-                  target: { kind: 'anthropic', model: task.agent.model },
+                  agentLabel: `${task.agent.providerLabel ?? 'Anthropic'} · ${task.agent.model}`,
+                  target: {
+                    kind: 'anthropic',
+                    model: task.agent.model,
+                    ...(task.agent.providerId ? { providerId: task.agent.providerId } : {}),
+                  },
                 }
               : {
                   runId: 'run-1',

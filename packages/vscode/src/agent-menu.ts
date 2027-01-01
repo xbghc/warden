@@ -64,7 +64,8 @@ export function agentMenu(state: WorkbenchState, processes: AgentProcess[]): Age
     const status = configuration.status === 'invalid' ? 'Invalid Configuration' : 'Not Configured';
     items.push({ action: 'config', label: 'Open Config', description: status });
   } else {
-    const status = configuration.status === 'invalid' ? 'Invalid Configuration' : `Anthropic API · ${state.model}`;
+    const providerTitle = !state.providerId || state.providerId === 'anthropic' ? 'Anthropic API' : (state.providerLabel ?? state.providerId);
+    const status = configuration.status === 'invalid' ? 'Invalid Configuration' : `${providerTitle} · ${state.model}`;
     items.push({ action: 'config', label: 'Open Config', description: status });
   }
   if (processes.length) items.push({ action: 'processes', label: 'Agent Processes', description: `${processes.length} running` });

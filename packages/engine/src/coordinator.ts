@@ -6,7 +6,7 @@ import type Anthropic from '@anthropic-ai/sdk';
 import { DiagnosticLog, diagnosticError, emptyEditList } from '@warden/shared';
 import type { AcpBinding, EditFailure, Task } from '@warden/shared';
 import { resolveAcpBinding, validateAcpBinding } from './acp/binding.js';
-import type { AcpProfile } from './acp/contracts.js';
+import type { AcpProfile, ModelProviderConfig } from './acp/contracts.js';
 import { acpErrorMessage } from './acp/diagnostics.js';
 import { composeSlotPrompt } from './acp/profiles.js';
 import { AcpSession } from './acp/session.js';
@@ -71,8 +71,10 @@ export interface ExecuteCandidateTurnOptions {
   tasks: TaskStore;
   runs: RunStore;
   resolveProfile(profileId?: string): AcpProfile;
+  resolveModelProvider?(providerId?: string): ModelProviderConfig;
+  env?: NodeJS.ProcessEnv;
   allowedTools(): readonly string[];
-  client(): Anthropic;
+  client?(): Anthropic;
   signal?: AbortSignal;
   log?: DiagnosticLog;
   onChanged?(): void;
@@ -399,12 +401,15 @@ async function runCandidateTurnLoop(
       };
 
       if (claimed.cand.target.kind === 'anthropic') {
+        const provider = options.resolveModelProvider?.(claimed.cand.target.providerId ?? 'anthropic');
         const apiSession = new ApiSession({
           binding,
           model: claimed.cand.target.model,
+          ...(provider ? { provider } : {}),
+          ...(options.env ? { env: options.env } : {}),
           edits,
           instructions,
-          client: options.client,
+          ...(options.client ? { client: options.client } : {}),
           validate,
           changed: () => options.onChanged?.(),
           fileActivity: (relativePath) => {

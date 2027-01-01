@@ -12,7 +12,7 @@ import { dataDirectory } from './tasks.js';
 
 export type CandidatePhase = 'running' | 'review' | 'stopped' | 'rejected' | 'no_submission' | 'failed';
 
-export type CandidateTarget = { kind: 'acp'; profileId?: string } | { kind: 'anthropic'; model: string };
+export type CandidateTarget = { kind: 'acp'; profileId?: string } | { kind: 'anthropic'; model: string; providerId?: string };
 
 export interface PersistedWorkerOwner {
   pid: number;
@@ -107,7 +107,10 @@ function parseCandidate(raw: unknown): PersistedCandidateState {
     !!cand.target &&
     typeof cand.target === 'object' &&
     ((cand.target.kind === 'acp' && (cand.target.profileId === undefined || typeof cand.target.profileId === 'string')) ||
-      (cand.target.kind === 'anthropic' && typeof cand.target.model === 'string' && cand.target.model.length > 0));
+      (cand.target.kind === 'anthropic' &&
+        typeof cand.target.model === 'string' &&
+        cand.target.model.length > 0 &&
+        (cand.target.providerId === undefined || typeof cand.target.providerId === 'string')));
   const validSubmission =
     cand.submission === undefined ||
     (!!cand.submission &&

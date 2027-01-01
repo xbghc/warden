@@ -1,5 +1,5 @@
 /** How a task reaches its model. Chosen when the task is created and kept for its lifetime. */
-export type TaskAgent = { kind: 'acp' } | { kind: 'anthropic'; model: string };
+export type TaskAgent = { kind: 'acp' } | { kind: 'anthropic'; model: string; providerId?: string; providerLabel?: string };
 
 export interface Task {
   id: string;

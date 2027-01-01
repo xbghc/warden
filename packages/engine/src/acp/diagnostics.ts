@@ -1,5 +1,5 @@
 import { redactDiagnostic } from '@warden/shared';
-import type { AcpProfile } from './contracts.js';
+import type { AcpProfile, ModelProviderConfig } from './contracts.js';
 
 const sensitiveKey = /authorization|cookie|token|api.?key|secret|password|credential/i;
 const privatePayload = /^(?:env|args|command|prompt|messages|content|rawInput|rawOutput)$/i;
@@ -7,12 +7,20 @@ const limit = (value: string, size = 8_000) => (value.length > size ? `${value.s
 
 export const redactAcpDiagnostic = redactDiagnostic;
 
-export function acpDiagnosticSecrets(profile?: AcpProfile): string[] {
+export function acpDiagnosticSecrets(profile?: AcpProfile, providers?: Readonly<Record<string, ModelProviderConfig>>): string[] {
+  const providerSecrets: string[] = [];
+  if (providers) {
+    for (const provider of Object.values(providers)) {
+      if (provider.apiKey) providerSecrets.push(provider.apiKey);
+      if (provider.headers) providerSecrets.push(...Object.values(provider.headers));
+    }
+  }
   return [
     ...Object.entries(process.env)
       .filter(([key, value]) => value && sensitiveKey.test(key))
       .map(([, value]) => value!),
     ...Object.values(profile?.env ?? {}),
+    ...providerSecrets,
   ].sort((a, b) => b.length - a.length);
 }
 
